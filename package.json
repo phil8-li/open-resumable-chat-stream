@@ -20,5 +20,21 @@
   },
   "devDependencies": {
     "typescript": "5.9.3"
+  },
+  "description": "Resume NDJSON chat streams after a disconnect. A dependency-free TypeScript reader handles split UTF-8, skips replayed frames, and detects gaps.",
+  "keywords": [
+    "ndjson",
+    "typescript",
+    "streaming",
+    "chat",
+    "utf-8"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/phil8-li/open-resumable-chat-stream.git"
+  },
+  "homepage": "https://github.com/phil8-li/open-resumable-chat-stream#readme",
+  "bugs": {
+    "url": "https://github.com/phil8-li/open-resumable-chat-stream/issues"
   }
 }
