@@ -46,7 +46,8 @@ function prepare<T>(line: string, position: Cursor, parse: (data: unknown) => T,
   const frame: Frame<T> = { stream, sequence, data: parse(data) }
   if (cursor !== undefined) frame.cursor = cursor
   const next = { ...position, afterSequence: sequence }
-  if (cursor !== undefined) next.cursor = cursor
+  // Preserve the legacy cursorless wire shape; afterSequence is its implicit cursor.
+  if (cursor !== undefined || position.cursor !== undefined) next.cursor = state.lastCursor
   return { frame, next }
 }
 
@@ -113,6 +114,7 @@ export async function* readFrames<T>(source: AsyncIterable<Uint8Array>, options:
   const input = source[Symbol.asyncIterator]()
   let ended = false
   let closed = false
+  let failed = false
   try {
     while (!ended) {
       const result = await pull(input, signal)
@@ -137,12 +139,17 @@ export async function* readFrames<T>(source: AsyncIterable<Uint8Array>, options:
         signal?.throwIfAborted()
       }
     }
+  } catch (error) {
+    failed = true
+    throw error
   } finally {
     closed = true
-    if (!ended && input.return) {
+    if (!ended) {
+      const cleanup = Promise.resolve().then(() => input.return?.())
       // A generator blocked in next() may never resolve return() after abort.
-      if (signal?.aborted) void Promise.resolve().then(() => input.return!()).catch(() => {})
-      else await input.return()
+      if (signal?.aborted) void cleanup.catch(() => {})
+      else if (failed) await cleanup.catch(() => {}) // preserve the original failure
+      else await cleanup
     }
   }
 }

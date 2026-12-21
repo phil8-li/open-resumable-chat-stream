@@ -50,13 +50,13 @@ export function applySequence(event, state) {
     if (event.sequence <= state.lastSequence)
         return false;
     if (event.cursor !== undefined &&
-        event.cursor <= (state.lastCursor ?? 0)) {
+        event.cursor <= (state.lastCursor ?? state.lastSequence)) {
         throw new ChatProtocolError("The chat stream returned an invalid cursor.");
     }
     if (event.sequence !== state.lastSequence + 1) {
         throw new IncompleteChatStreamError("The chat stream skipped an event.");
     }
-    const lastCursor = event.cursor ?? state.lastCursor ?? event.sequence;
+    const lastCursor = event.cursor ?? Math.max(state.lastCursor ?? 0, event.sequence);
     state.sawSequencedEvent = true;
     state.lastSequence = event.sequence;
     state.lastCursor = lastCursor;

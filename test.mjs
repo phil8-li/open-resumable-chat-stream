@@ -231,3 +231,44 @@ test('an undrained decoder bounds input references without discarding accepted b
   assert.throws(() => d.push(Buffer.from('3\n')), ChatProtocolError)
   assert.deepEqual([...d.finish()], ['1', '2'])
 })
+
+test('implicit cursor parity across direct, sync and async reconnects', async () => {
+  for (const first of [undefined, 2, 10]) {
+    const state = createSequenceState()
+    let sync = start, asyncPosition = start
+    for (let sequence = 1; sequence <= 3; sequence++) {
+      const cursor = sequence === 1 ? first : undefined
+      const bytes = wire(sequence, cursor)
+      applySequence({ sequence, cursor }, state)
+      assert.equal(state.lastCursor, Math.max(sequence, first ?? 0))
+      const r = open(sync)
+      r.push(bytes, noop)
+      sync = r.cursor()
+      assert.equal(sync.cursor ?? sync.afterSequence, state.lastCursor)
+      if (first === undefined) assert.deepEqual(sync, { stream: 'a', afterSequence: sequence })
+      for await (const { ack } of readFrames(source(bytes), { ...options, cursor: asyncPosition })) {
+        asyncPosition = ack()
+      }
+      assert.deepEqual(asyncPosition, sync)
+    }
+    for (const cursor of [1, state.lastCursor]) {
+      assert.throws(() => applySequence({ sequence: 4, cursor }, state), ChatProtocolError)
+      assert.throws(() => open(sync).push(wire(4, cursor), noop), ChatProtocolError)
+      await assert.rejects(readFrames(source(wire(4, cursor)), { ...options, cursor: asyncPosition }).next(), ChatProtocolError)
+    }
+  }
+})
+
+test('producer cleanup rejection never masks protocol or parser errors', async () => {
+  let closed = 0
+  const cleanup = Error('cleanup'), parse = Error('parse')
+  async function* bad(chunk) {
+    try { yield chunk } finally { closed++; throw cleanup }
+  }
+  await assert.rejects(readFrames(bad(Buffer.from('{\n')), options).next(), ChatProtocolError)
+  await assert.rejects(readFrames(bad(wire(1)), { ...options, parse() { throw parse } }).next(), e => e === parse)
+  const good = readFrames(bad(wire(1)), options)
+  await good.next()
+  await assert.rejects(good.return(), e => e === cleanup)
+  assert.equal(closed, 3)
+})

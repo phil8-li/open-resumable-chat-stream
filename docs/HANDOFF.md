@@ -11,7 +11,7 @@ npm run typecheck && npm test && node example.mjs && node bench.mjs && npm pack 
 git diff --exit-code -- dist
 ```
 
-All 16 tests passed (baseline 4), including the loopback disconnect test. The example, dry run, offline installation, public imports and strict declaration checks passed. See [testing](TESTING.md) for fresh setup.
+The implementation passed 16 tests (baseline 4); the review follow-up passed 18 tests, adding cursor parity across reconnects and producer cleanup failure coverage. The suite includes the loopback disconnect test. The example, dry run, offline installation, public imports and strict declaration checks passed. See [testing](TESTING.md) for fresh setup.
 
 Seed `0x51eed`: 10,000 exact ordered deliveries, 18 synthetic reconnects, 110.47 ms elapsed, 1.36 ms mean / 2.61 ms maximum from catching a disconnect to first new acknowledgement (includes regenerating replay data). Process peak RSS 69.14 MiB; sampled peak heap used 7.43 MiB, sampled every 100 deliveries. No network, storage or backoff time in this benchmark.
 
