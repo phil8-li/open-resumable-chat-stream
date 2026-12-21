@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.build/
+.swiftpm/
+.DS_Store
+__pycache__/
+*.pyc
+DerivedData/
