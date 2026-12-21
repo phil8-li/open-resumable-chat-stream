@@ -1,18 +1,21 @@
 # Open Resumable Chat Stream handoff
 
-The /decoder entry is the bounded UTF-8 reader. The /sequence entry checks ordered frames independently of a transport. Log cursors may skip positions. Delivery sequence numbers must be consecutive.
+Read [requirements](REQUIREMENTS.md), [architecture](ARCHITECTURE.md) and the [roadmap](ROADMAP.md). Start with [sequence](../src/sequence.ts), [decoder](../src/decoder.ts) and [reader](../src/index.ts). Apply transitions to a copy until delivery succeeds. Checkpoint per authorized stream; after a disconnect replay the last committed frame and continue with the next one. Use idempotent host handling for crashes before persistence.
 
-## Start here
+## Verification record
 
-Read [requirements](REQUIREMENTS.md) and [architecture](ARCHITECTURE.md). Exercise `applySequence(event, state)` before changing the implementation.
+Implementation `f4709c6e3152156a6b7c129014435b204108b2c0` (base `2ab1e77`), Linux x86_64, Node v24.23.0, TypeScript 5.9.3. With dependencies already installed:
 
-After a broken connection, replay the last delivered message then send the next one. The reader should display each logical message once.
+```sh
+npm run typecheck && npm test && node example.mjs && node bench.mjs && npm pack --dry-run && sh test-pack.sh
+git diff --exit-code -- dist
+```
 
-## Next change
+All 16 tests passed (baseline 4), including the loopback disconnect test. The example, dry run, offline installation, public imports and strict declaration checks passed. See [testing](TESTING.md) for fresh setup.
 
-Feed positions (1,10), (2,14), (2,14), (3,21). Suppress the duplicate. Reject a gap, cursor regression, mixed modes or invalid UTF-8.
+Seed `0x51eed`: 10,000 exact ordered deliveries, 18 synthetic reconnects, 110.47 ms elapsed, 1.36 ms mean / 2.61 ms maximum from catching a disconnect to first new acknowledgement (includes regenerating replay data). Process peak RSS 69.14 MiB; sampled peak heap used 7.43 MiB, sampled every 100 deliveries. No network, storage or backoff time in this benchmark.
 
-See [the roadmap](ROADMAP.md) and [verification steps](TESTING.md). Record the commit, operating system, exact command and any unverified case when handing work to the next maintainer. Pass only public, reproducible examples between projects.
+Unverified: Node 22, other OSes, remote CI, production transports and durable storage. The server is a loopback fixture only. No crash-proof exactly-once side effects are promised.
 
 ## Related library
 

@@ -1,20 +1,16 @@
 # Verification
 
-Run from the repository root with Node 24. Use a virtual environment for Python. Apple builds require Xcode and XcodeGen. See [setup instructions](../README.md) for additional prerequisites.
+Use Node 24 and npm from the repository root. The package targets Node 22+; CI uses Node 24.
 
 ```sh
 npm ci
-npm run typecheck
-npm test
+npm run typecheck && npm test
 node example.mjs
+node bench.mjs
+npm pack --dry-run && sh test-pack.sh
+git diff --exit-code -- dist
 ```
 
-## Acceptance scenario
+[Tests](../test.mjs) include ordered replay, protocol error types and unchanged state, partial UTF-8, early iteration exit, crash before ack, abort while waiting for bytes and outstanding delivery limits. The HTTP test binds a temporary loopback port and verifies reconnect after a truncated frame. The seeded benchmark checks every sequence, cursor and payload; timing and memory are observations, not thresholds.
 
-After a broken connection, replay the last delivered message then send the next one. The reader should display each logical message once.
-
-Feed positions (1,10), (2,14), (2,14), (3,21). Suppress the duplicate. Reject a gap, cursor regression, mixed modes or invalid UTF-8.
-
-## Distribution check
-
-Run `npm pack --dry-run`, inspect the file list, then install the actual archive outside this checkout. Check `applySequence(event, state)` through the public export. Verify the example without parent dependencies. Record skips separately from successful checks. For repositories with tracked dist output compare a fresh build to the checked-in files.
+[Archive verification](../test-pack.sh) builds the real tarball, installs it offline in a new temporary directory and runs the example by package name. It uses the checkout's TypeScript compiler for strict NodeNext resolution of the installed root, decoder and sequence declarations, then exercises the imports at runtime. CI also checks tracked `dist` for drift.

@@ -1,15 +1,13 @@
 # Roadmap
 
-## P0 · Before integrating a change
+## P0 · Ordered replay — implemented
 
-Feed positions (1,10), (2,14), (2,14), (3,21). Suppress the duplicate. Reject a gap, cursor regression, mixed modes or invalid UTF-8.
+[Sequence validation](../src/sequence.ts), [strict decoding](../src/decoder.ts) and [readers](../src/index.ts) share protocol errors. [Tests](../test.mjs) cover the exact `(1,10), (2,14), (2,14), (3,21)` log, atomic failures, missing cursors, both mixed modes, early iteration exit and corrupt input. Replay suppresses old sequence numbers; it does not compare historical payloads.
 
-## P1 · Before enabling by default
+## P1 · Interaction and failure — implemented
 
-Add an async acknowledgement iterator, bounded buffering and abort support. Simulate a crash between delivery and saving a cursor.
+[readFrames](../src/index.ts) offers ordered acknowledgements, bounded outstanding delivery and abort. [Crash, backpressure and stalled-pull tests](../test.mjs) verify recovery. Durable storage, idempotent effects, retry policy, authorization and transport cancellation remain host responsibilities.
 
-## P2 · Follow-up work
+## P2 · Reproducible recovery — implemented locally
 
-Ship a local replay server and a deterministic random-split test over 10,000 frames. Report memory and recovery time.
-
-For each milestone, link the implementation, tests, and remaining limitations. The list describes targets and does not certify completion.
+[Replay server](../examples/replay-server.mjs), [seeded harness](../bench.mjs) and [HTTP and 10,000-frame tests](../test.mjs) exercise deterministic failures. [Results](HANDOFF.md) measure synthetic local work, not production network latency or long-running memory use.

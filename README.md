@@ -28,18 +28,50 @@ input.finish(accept)
 console.log(input.cursor()) // { stream: "news", afterSequence: 1 }
 ```
 
-## Reconnect
+## Reconnect and acknowledge asynchronously
 
-Start sequences at 1. Send frames shaped like `{"stream":"news","sequence":1,"data":"Hello"}`, one per line. Call reader with a cursor and a payload validator, then push each Uint8Array with a synchronous callback returning undefined. Call finish on normal EOF. Store cursor() after delivery. On transport failure, discard the reader and create a new one from the saved cursor. Ask your server for the same stream after afterSequence. Duplicate frames are ignored. A gap, corrupt frame, handler failure or mismatched stream closes the reader.
+`readFrames` accepts an `AsyncIterable<Uint8Array>` such as a successful `fetch` response body. Pass the saved checkpoint into **a new reader per connection**. Ask the server for that same authorized stream after `afterSequence`. Replaying the last acknowledged frame is safe.
 
-The sender owns replay storage and access control. Scope cursors to a single authorized stream and make handlers idempotent across crashes. Use ChatNdjsonDecoder directly for asynchronous processing.
+```js
+import { readFrames } from '@phil8-li/open-resumable-chat-stream'
+
+async function consume(body, saved, signal, deliver, save) {
+  for await (const { frame, ack } of readFrames(body, {
+    cursor: saved, parse: String, maxQueuedFrames: 1, signal,
+  })) {
+    await deliver(frame) // use (stream, sequence) as the idempotency key
+    await save(ack())    // persist before requesting another frame
+  }
+}
+```
+
+The host owns authorization, replay storage, retries, durable checkpoints and side effects. Start at `{ stream: 'news', afterSequence: 0 }`. `ack()` commits only in memory and returns a fresh checkpoint without mutating the input. A repeated acknowledgement returns that frame's checkpoint; persist in order. Stop on save failure. Breaking before `ack()` or crashing before a successful save causes redelivery from the last durable checkpoint. **Delivery is at least once across crashes**: make effects idempotent or store effects and position in the same transaction.
+
+`readFrames` pulls on demand, retaining the current source chunk rather than eagerly parsing a queue. `maxQueuedFrames` (positive integer, default 1) limits delivered but unacknowledged frames. Acknowledge in order before exiting the loop; requesting another new frame beyond the window fails. Pass `signal` to the transport too: abort interrupts a pending pull but cannot force an arbitrary producer to release resources or cancel application work.
+
+## API and wire format
+
+All exports are available at `@phil8-li/open-resumable-chat-stream`. The `/decoder` and `/sequence` subpaths also work independently.
+
+- `encode({ stream, sequence, cursor?, data })` returns a `Uint8Array` containing one UTF-8 JSON line. Use a nonempty string stream, positive safe integer positions and JSON data. Sequence starts at 1 and advances by one. Optional log cursors can skip forward; omitting one preserves the last explicit cursor. Keep the entire returned `{ stream, afterSequence, cursor? }` when reconnecting.
+- `reader(initial, parse, maxBytes?, signal?)` exposes `push(bytes, accept)`, `finish(accept)` and `cursor()`. `parse` converts or validates the payload synchronously. `accept` must synchronously return `undefined`; only then does the reader commit. Use `readFrames` for async handlers. Call `finish` only on clean EOF; it accepts a final line without LF. Blank lines are ignored.
+- `new ChatNdjsonDecoder(maxBytes?)` yields strict UTF-8 strings via `push` and `finish`. The default limit is 8 MiB per line excluding LF. Drain each generator before reusing the chunk buffer. A break retains unread bytes for the next call. At most two undrained chunk references are accepted; drain before retrying a rejected third push. Bound transport chunk sizes separately.
+- `createSequenceState(initial?)` validates and copies a checkpoint. `applySequence(event, state)` returns `false` for replay, `true` for new delivery and changes state only on success. It also supports a stream of unsequenced events, never mixed modes. For deferred commit, apply to a copy and install that copy only after success. Without a log cursor the helper uses the first sequence as its initial fallback.
+
+## Errors and recovery
+
+| Failure | Recovery |
+| --- | --- |
+| `IncompleteChatStreamError` (a `ChatProtocolError`): sequence gap | Reconnect from the saved checkpoint or request a fresh snapshot if history expired. |
+| `ChatProtocolError`: wrong stream, invalid positions, regression, mixed modes, invalid JSON/UTF-8, oversize frame, bad callback or ack window | Fix producer, configuration or consumer; never skip the bad frame. Discard failed readers and decoders. |
+| Abort (`signal.reason`), transport, parser or handler exception | Stop this connection. Retry only as appropriate from durable state, with a fresh signal if aborted. |
+
+## Replay fixture and measurement
+
+From the checkout run `node examples/replay-server.mjs`. Request `http://127.0.0.1:8080/?after=0&drop=3` for three messages and a truncated fourth. Resume with `?after=3` to finish the ten-message synthetic log. No authentication or persistence is provided.
+
+`node bench.mjs` checks all 10,000 messages with seeded random byte splits and 18 simulated reconnects. One Linux/Node 24 run measured 69.14 MiB peak RSS, 7.43 MiB sampled peak heap and 1.36 ms mean recovery (2.61 ms max). These are in-memory fixture results, not network guarantees. See the [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md) and [test guide](docs/TESTING.md).
 
 ## License
 
 Released under the [MIT License](LICENSE).
-
-## Maintainer handoff
-
-The /decoder entry is the bounded UTF-8 reader. The /sequence entry checks ordered frames independently of a transport. Log cursors may skip positions. Delivery sequence numbers must be consecutive.
-
-Read the [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md) and [test guide](docs/TESTING.md).
