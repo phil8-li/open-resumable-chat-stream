@@ -34,3 +34,15 @@ test("a failed handler never advances the cursor", () => {
   )
   assert.deepEqual(r.cursor(), start)
 })
+
+import {applySequence, IncompleteChatStreamError} from "./dist/sequence.js"
+test("log positions may skip but delivery numbers may not",()=>{
+  const s={lastSequence:0,sawSequencedEvent:false,sawUnsequencedEvent:false}
+  assert.ok(applySequence({sequence:1,cursor:10},s))
+  assert.ok(applySequence({sequence:2,cursor:14},s))
+  assert.equal(applySequence({sequence:2,cursor:14},s),false)
+  assert.throws(()=>applySequence({sequence:4,cursor:22},s),IncompleteChatStreamError)
+  assert.throws(()=>applySequence({sequence:3,cursor:13},s))
+  assert.throws(()=>applySequence({},s))
+  assert.deepEqual([s.lastSequence,s.lastCursor],[2,14])
+})

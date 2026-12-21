@@ -9,7 +9,16 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./decoder": {
+      "types": "./dist/decoder.d.ts",
+      "default": "./dist/decoder.js"
+    },
+    "./sequence": {
+      "types": "./dist/sequence.d.ts",
+      "default": "./dist/sequence.js"
     }
   },
   "scripts": {

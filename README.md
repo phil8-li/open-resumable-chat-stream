@@ -37,3 +37,9 @@ The sender owns replay storage and access control. Scope cursors to a single aut
 ## License
 
 Released under the [MIT License](LICENSE).
+
+## Maintainer handoff
+
+The /decoder entry is the bounded UTF-8 reader. The /sequence entry checks ordered frames independently of a transport. Log cursors may skip positions. Delivery sequence numbers must be consecutive.
+
+Read the [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md) and [test guide](docs/TESTING.md).
