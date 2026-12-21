@@ -7,8 +7,12 @@ export declare class ChatNdjsonDecoder {
     private bytes;
     private readonly maxFrameBytes;
     constructor(maxFrameBytes?: number);
+    private readonly pending;
+    private failed;
     push(chunk: Uint8Array): Generator<string>;
     finish(): Generator<string>;
+    private drain;
+    private fail;
     private append;
     private take;
 }

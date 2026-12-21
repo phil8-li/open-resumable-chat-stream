@@ -1,4 +1,4 @@
-import { ChatProtocolError } from "./decoder.ts"
+import { ChatProtocolError } from "./decoder.js"
 
 export type SequenceState = {
   lastSequence: number
@@ -7,11 +7,34 @@ export type SequenceState = {
   sawUnsequencedEvent: boolean
 }
 
-export class IncompleteChatStreamError extends Error {
+export class IncompleteChatStreamError extends ChatProtocolError {
   constructor(message = "The chat stream ended without a completed answer.") {
     super(message)
     this.name = "IncompleteChatStreamError"
   }
+}
+
+function validateState(state: SequenceState) {
+  if (!state || !Number.isSafeInteger(state.lastSequence) || state.lastSequence < 0 ||
+      typeof state.sawUnsequencedEvent !== "boolean" ||
+      state.sawSequencedEvent !== (state.lastSequence > 0) ||
+      (state.sawSequencedEvent && state.sawUnsequencedEvent) ||
+      (state.lastCursor !== undefined && (!state.sawSequencedEvent ||
+        !Number.isSafeInteger(state.lastCursor) || state.lastCursor < 1))) {
+    throw new ChatProtocolError("Invalid sequence state.")
+  }
+}
+
+export function createSequenceState(initial: Partial<SequenceState> = {}): SequenceState {
+  if (!initial || typeof initial !== "object") throw new ChatProtocolError("Invalid sequence state.")
+  const state = {
+    lastSequence: 0,
+    sawSequencedEvent: (initial.lastSequence ?? 0) > 0,
+    sawUnsequencedEvent: false,
+    ...initial,
+  }
+  validateState(state)
+  return state
 }
 
 /** Use a copy when acknowledgement must wait for an asynchronous consumer. */
@@ -19,6 +42,11 @@ export function applySequence(
   event: { sequence?: number; cursor?: number },
   state: SequenceState,
 ): boolean {
+  validateState(state)
+  if (!event || typeof event !== "object" || (event.cursor !== undefined && (event.sequence === undefined ||
+      !Number.isSafeInteger(event.cursor) || event.cursor < 1))) {
+    throw new ChatProtocolError("The chat stream returned an invalid cursor.")
+  }
   if (event.sequence === undefined) {
     if (state.sawSequencedEvent) {
       throw new ChatProtocolError("The chat stream mixed sequenced and unsequenced events.")
@@ -32,20 +60,19 @@ export function applySequence(
   if (state.sawUnsequencedEvent) {
     throw new ChatProtocolError("The chat stream mixed sequenced and unsequenced events.")
   }
-  state.sawSequencedEvent = true
   if (event.sequence <= state.lastSequence) return false
   if (
     event.cursor !== undefined &&
-    (!Number.isSafeInteger(event.cursor) ||
-      event.cursor < 1 ||
-      event.cursor <= (state.lastCursor ?? 0))
+    event.cursor <= (state.lastCursor ?? 0)
   ) {
     throw new ChatProtocolError("The chat stream returned an invalid cursor.")
   }
   if (event.sequence !== state.lastSequence + 1) {
     throw new IncompleteChatStreamError("The chat stream skipped an event.")
   }
+  const lastCursor = event.cursor ?? state.lastCursor ?? event.sequence
+  state.sawSequencedEvent = true
   state.lastSequence = event.sequence
-  state.lastCursor = event.cursor ?? event.sequence
+  state.lastCursor = lastCursor
   return true
 }

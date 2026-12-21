@@ -45,5 +45,8 @@
   "homepage": "https://github.com/phil8-li/open-resumable-chat-stream#readme",
   "bugs": {
     "url": "https://github.com/phil8-li/open-resumable-chat-stream/issues"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }
