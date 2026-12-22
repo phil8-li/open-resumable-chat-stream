@@ -94,20 +94,40 @@ export function serializeFrameLine(frame) {
                 typeof data === "symbol") {
                 throw new ChatProtocolError("Invalid stream frame");
             }
-            let dataJson;
+            const streamJson = JSON.stringify(stream);
+            const prefix = cursor === undefined
+                ? `{"stream":${streamJson},"sequence":${sequence}`
+                : `{"stream":${streamJson},"sequence":${sequence},"cursor":${cursor}`;
+            // Primitive data cannot define custom toJSON(key), so serialize directly without envelope allocation.
+            if (data === null || typeof data !== "object") {
+                let dataJson;
+                try {
+                    dataJson = JSON.stringify(data);
+                }
+                catch {
+                    throw new ChatProtocolError("Invalid stream frame");
+                }
+                if (dataJson === undefined) {
+                    throw new ChatProtocolError("Invalid stream frame");
+                }
+                return `${prefix},"data":${dataJson}}`;
+            }
+            // Object data may define toJSON(key) expecting key === "data".
+            // Serialize a fresh validated envelope once and verify "data" was not omitted.
+            const envelope = cursor === undefined
+                ? { stream, sequence, data }
+                : { stream, sequence, cursor, data };
+            let json;
             try {
-                dataJson = JSON.stringify(data);
+                json = JSON.stringify(envelope);
             }
             catch {
                 throw new ChatProtocolError("Invalid stream frame");
             }
-            if (dataJson === undefined) {
+            if (json.length <= prefix.length + 1 || !json.startsWith(',"data":', prefix.length)) {
                 throw new ChatProtocolError("Invalid stream frame");
             }
-            const streamJson = JSON.stringify(stream);
-            return cursor === undefined
-                ? `{"stream":${streamJson},"sequence":${sequence},"data":${dataJson}}`
-                : `{"stream":${streamJson},"sequence":${sequence},"cursor":${cursor},"data":${dataJson}}`;
+            return json;
         }
     }
     // Fallback for non-plain objects, custom frame.toJSON(), extra keys, or prototype properties:

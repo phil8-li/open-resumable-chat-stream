@@ -431,6 +431,24 @@ test('encode handles mutating getters safely and returns exact standalone Uint8A
   assert.equal(Object.getPrototypeOf(batch), Uint8Array.prototype)
   assert.equal(batch.byteOffset, 0)
   assert.equal(batch.buffer.byteLength, batch.byteLength)
+
+  // Preserve data.toJSON('data') key context across encode, encodeBatch, and createReplayBuffer
+  const keyAware = { toJSON(k) { return k === 'data' ? 'payload' : 'wrong' } }
+  const omitForData = { toJSON(k) { return k === 'data' ? undefined : 'wrong' } }
+  const encKey = encode({ stream: 's', sequence: 1, data: keyAware })
+  assert.equal(JSON.parse(new TextDecoder().decode(encKey)).data, 'payload')
+  assert.throws(() => encode({ stream: 's', sequence: 1, data: omitForData }), ChatProtocolError)
+
+  const batchKey = encodeBatch([{ stream: 's', sequence: 1, cursor: 5, data: keyAware }])
+  assert.equal(JSON.parse(new TextDecoder().decode(batchKey)).data, 'payload')
+  assert.throws(() => encodeBatch([{ stream: 's', sequence: 1, data: omitForData }]), ChatProtocolError)
+
+  const rb = createReplayBuffer({ stream: 's', maxFrames: 4 })
+  const appended = rb.append(keyAware)
+  assert.equal(appended.frame.data, 'payload')
+  assert.equal(rb.replayAfter(0).frames[0].data, 'payload')
+  assert.throws(() => rb.append(omitForData), ChatProtocolError)
+  assert.equal(rb.size, 1)
 })
 
 test('replay buffer guards reentrant append and isolates retained history from external mutations', () => {
