@@ -1059,3 +1059,252 @@ test('200,000-frame random-split stress test with forced reconnects has 0 gaps, 
   // Bounded heap sanity check (steady-state heap growth stays far below proportional 200k-frame retention)
   assert.ok((heapPeak - heapBefore) < 256 * 1024 * 1024)
 })
+
+// --- Round 3: Performance Fast-Path Parity & Edge-Case Tests ---
+
+test('direct UTF-8 encoder matches TextEncoder(JSON.stringify) byte-for-byte across all 65,536 BMP code units and surrogates', () => {
+  const enc = new TextEncoder()
+  const dec = new TextDecoder('utf-8', { fatal: true })
+
+  // Group all 65,536 BMP code units into 256 strings of 256 code units each
+  // (covers every control char 0x00..0x1F, quote, backslash, ASCII, 2-byte, 3-byte, and lone surrogates 0xD800..0xDFFF).
+  const batch = []
+  for (let block = 0; block < 256; block++) {
+    let s = ''
+    for (let j = 0; j < 256; j++) s += String.fromCharCode(block * 256 + j)
+    const f = { stream: 'bmp', sequence: block + 1, data: s }
+    const got = encode(f)
+    const want = enc.encode(JSON.stringify(f) + '\n')
+    assert.equal(Object.getPrototypeOf(got), Uint8Array.prototype)
+    assert.equal(got.byteOffset, 0)
+    assert.equal(got.buffer.byteLength, got.byteLength)
+    assert.deepEqual(got, want, `mismatch in BMP block ${block}`)
+    assert.deepEqual(JSON.parse(dec.decode(got)), f)
+    batch.push(f)
+  }
+  const batchGot = encodeBatch(batch)
+  const batchWant = Buffer.concat(batch.map(f => enc.encode(JSON.stringify(f) + '\n')))
+  assert.equal(Object.getPrototypeOf(batchGot), Uint8Array.prototype)
+  assert.equal(batchGot.byteOffset, 0)
+  assert.equal(batchGot.buffer.byteLength, batchGot.byteLength)
+  assert.deepEqual(Buffer.from(batchGot), batchWant)
+
+  // Surrogate edge cases: valid astral pairs, double high + low, low + high, boundary lone surrogates
+  const trickyStrings = [
+    '\uD800\uDC00',           // U+10000
+    '\uD83C\uDF0D',           // 🌍
+    '\uDBFF\uDFFF',           // U+10FFFF
+    '\uD800\uD83C\uDF0D',     // lone high + valid pair
+    '\uD83C\uDF0D\uDC00',     // valid pair + lone low
+    '\uDC00\uD800',           // reversed surrogates (both lone)
+    'prefix\uD83D',           // trailing lone high
+    '\uDC00suffix',           // leading lone low
+    '\u0000\b\t\n\u000b\f\r\u001f"\\/\x7f\u2028\u2029\uFEFF',
+  ]
+  for (let i = 0; i < trickyStrings.length; i++) {
+    const f = { stream: trickyStrings[i] || 's', sequence: i + 1, cursor: i + 10, data: trickyStrings[i] }
+    const got = encode(f)
+    const want = enc.encode(JSON.stringify(f) + '\n')
+    assert.deepEqual(got, want)
+    // Round-trip through reader()
+    const r = reader({ stream: f.stream, afterSequence: i }, v => v)
+    let out
+    r.push(got, fr => { out = fr })
+    assert.deepEqual(out, f)
+  }
+})
+
+test('encode and encodeBatch handle boundary integers, primitives, huge payloads, null proto, and prototype pollution', () => {
+  const enc = new TextEncoder()
+  const samples = [
+    { stream: 'p', sequence: 1, data: '' },
+    { stream: 'p', sequence: 9, cursor: 10, data: 0 },
+    { stream: 'p', sequence: 10, cursor: 99, data: -0 },
+    { stream: 'p', sequence: 100, cursor: 2147483647, data: -9007199254740991 },
+    { stream: 'p', sequence: 2147483648, cursor: 9007199254740991, data: 9007199254740991 },
+    { stream: 'p', sequence: 9007199254740991, data: 3.141592653589793 },
+    { stream: 'p', sequence: 1, data: 1e-25 },
+    { stream: 'p', sequence: 1, data: NaN },
+    { stream: 'p', sequence: 1, data: Infinity },
+    { stream: 'p', sequence: 1, data: -Infinity },
+    { stream: 'p', sequence: 1, data: true },
+    { stream: 'p', sequence: 1, data: false },
+    { stream: 'p', sequence: 1, data: null },
+    { stream: 'p', sequence: 1, cursor: undefined, data: 'no-cursor' },
+    { stream: 'p', sequence: 1, data: 'x'.repeat(2500) },
+    { stream: 's'.repeat(2500), sequence: 1, data: 'big-stream-雨' },
+    { stream: 'p', sequence: 1, data: 'y'.repeat(20000) },
+    { stream: 'p', sequence: 1, data: 'extra-key', extra: 42 },
+  ]
+
+  const nullProto = Object.assign(Object.create(null), { stream: 'np', sequence: 1, data: 'ok' })
+  samples.push(nullProto)
+
+  for (const f of samples) {
+    const got = encode(f)
+    const want = enc.encode(JSON.stringify(f) + '\n')
+    assert.equal(Object.getPrototypeOf(got), Uint8Array.prototype)
+    assert.equal(got.byteOffset, 0)
+    assert.equal(got.buffer.byteLength, got.byteLength)
+    assert.deepEqual(got, want)
+  }
+
+  const batchGot = encodeBatch(samples)
+  const batchWant = Buffer.concat(samples.map(f => enc.encode(JSON.stringify(f) + '\n')))
+  assert.equal(Object.getPrototypeOf(batchGot), Uint8Array.prototype)
+  assert.equal(batchGot.byteOffset, 0)
+  assert.equal(batchGot.buffer.byteLength, batchGot.byteLength)
+  assert.deepEqual(Buffer.from(batchGot), batchWant)
+
+  // Mutating getter on huge (>2048 char) payload still read exactly once in encode & encodeBatch
+  for (const fn of [f => encode(f), f => encodeBatch([f])]) {
+    let reads = 0
+    const bigGetterFrame = {
+      stream: 'g',
+      sequence: 1,
+      get data() { return ++reads === 1 ? 'z'.repeat(3000) : undefined },
+    }
+    const bytes = fn(bigGetterFrame)
+    assert.equal(reads, 1)
+    assert.equal(JSON.parse(new TextDecoder().decode(bytes)).data.length, 3000)
+  }
+
+  // Enumerable property on Object.prototype must not poison plain-frame fast path
+  Object.defineProperty(Object.prototype, '__orcs_test_proto_prop__', {
+    value: 'inherited',
+    enumerable: true,
+    configurable: true,
+  })
+  try {
+    const clean = encode({ stream: 'p', sequence: 1, data: 'ok' })
+    assert.equal(new TextDecoder().decode(clean), '{"stream":"p","sequence":1,"data":"ok"}\n')
+    assert.throws(() => encode({ stream: 'p', sequence: 1 }), ChatProtocolError)
+  } finally {
+    delete Object.prototype.__orcs_test_proto_prop__
+  }
+})
+
+test('canonical decoder fast path rejects all invalid JSON/frame shapes and matches fallback on non-canonical frames', () => {
+  const invalidLines = [
+    '{"stream":"a","sequence":1,"data":"ctrl\x01char"}\n',
+    '{"stream":"a\tb","sequence":1,"data":"ok"}\n',
+    '{"stream":"a","sequence":01,"data":"ok"}\n',
+    '{"stream":"a","sequence":1,"cursor":05,"data":"ok"}\n',
+    '{"stream":"a","sequence":0,"data":"ok"}\n',
+    '{"stream":"a","sequence":1,"cursor":0,"data":"ok"}\n',
+    '{"stream":"a","sequence":9007199254740992,"data":"ok"}\n',
+    '{"stream":"a","sequence":1,"cursor":9007199254740992,"data":"ok"}\n',
+    '{"stream":"a","sequence":1,"data":"ok","stream":""}\n',
+    '{"stream":"","sequence":1,"data":"ok"}\n',
+    '{"stream":"a","sequence":1,"data":"}\n',
+    '{"stream":"a","sequence":1,"data":"ok"} trailing\n',
+  ]
+  for (const line of invalidLines) {
+    assert.throws(() => reader({ stream: 'a', afterSequence: 0 }, v => v).push(Buffer.from(line), noop), ChatProtocolError, `should reject: ${JSON.stringify(line)}`)
+  }
+
+  // Valid non-canonical frames must parse identically via fallback
+  const nonCanonical = [
+    '{"data":"escaped\\n\\"\\\\\\u0041","sequence":1,"stream":"a"}\n',
+    ' { "stream" : "a" , "sequence" : 2 , "cursor" : 10 , "data" : "spaced" } \n',
+    '{"stream":"a","sequence":3,"data":"with-extra","extra":true}\n',
+    '{"stream":"a","sequence":4,"data":{"nested":[1,true,null]}}\n',
+  ]
+  const seen = []
+  const r = reader({ stream: 'a', afterSequence: 0 }, v => v)
+  r.push(Buffer.from(nonCanonical.join('')), f => { seen.push([f.sequence, f.cursor, f.data]) })
+  assert.deepEqual(seen, [
+    [1, undefined, 'escaped\n"\\A'],
+    [2, 10, 'spaced'],
+    [3, undefined, 'with-extra'],
+    [4, undefined, { nested: [1, true, null] }],
+  ])
+})
+
+test('decoder partial-line buffer grows cleanly past 512 B and large batch BOM/UTF-8 fallback stay exact', () => {
+  for (const len of [511, 512, 513, 1500, 9000]) {
+    const payload = 'a'.repeat(len)
+    const bytes = Buffer.from(payload + '\n')
+    const d = new ChatNdjsonDecoder()
+    const out = []
+    // Feed in 300-byte chunks to force partial-line buffer allocation and growth
+    for (let off = 0; off < bytes.length; off += 300) {
+      d.pushEach(bytes.subarray(off, Math.min(bytes.length, off + 300)), l => out.push(l))
+    }
+    assert.deepEqual(out, [payload])
+    assert.equal(d.bufferedBytes, 0)
+    assert.equal(d.decodedBytes, len + 1)
+  }
+
+  // Large batch (> 1 KiB) with per-line BOMs on first, middle, and final line + double BOM
+  const lines = Array.from({ length: 30 }, (_, i) => `line-${i}-雨-${'x'.repeat(40)}`)
+  const bomWire = Buffer.from(
+    '\uFEFF' + lines[0] + '\n' +
+    '\uFEFF\uFEFF' + lines[1] + '\n' +
+    lines.slice(2, 29).join('\n') + '\n' +
+    '\uFEFF' + lines[29] + '\n',
+  )
+  const dBatch = new ChatNdjsonDecoder()
+  const gotBatch = []
+  dBatch.pushEach(bomWire, l => gotBatch.push(l))
+  assert.equal(gotBatch[0], lines[0])
+  assert.equal(gotBatch[1], '\uFEFF' + lines[1])
+  assert.equal(gotBatch[29], lines[29])
+  assert.equal(gotBatch.length, 30)
+})
+
+test('replayBuffer primitive fast path matches JSON semantics and chunked replayAfter handles >64 KiB and oversized frames', () => {
+  const rb = createReplayBuffer({ stream: 'prim', maxFrames: 32 })
+  const eNegZero = rb.append(-0)
+  assert.ok(Object.is(eNegZero.frame.data, 0))
+  const eNaN = rb.append(NaN)
+  assert.equal(eNaN.frame.data, null)
+  const eInf = rb.append(Infinity)
+  assert.equal(eInf.frame.data, null)
+  const eLone = rb.append('\uD800')
+  assert.equal(eLone.frame.data, '\uD800')
+  const eEmoji = rb.append('雨 🌍')
+  assert.equal(eEmoji.frame.data, '雨 🌍')
+  const eBool = rb.append(false)
+  assert.equal(eBool.frame.data, false)
+  const eNull = rb.append(null)
+  assert.equal(eNull.frame.data, null)
+  assert.throws(() => rb.append(1n), ChatProtocolError)
+  assert.throws(() => rb.append(() => {}), ChatProtocolError)
+  assert.throws(() => rb.append(Symbol('x')), ChatProtocolError)
+  assert.equal(rb.size, 7)
+
+  const replayed = rb.replayAfter(0)
+  assert.equal(replayed.gap, false)
+  assert.deepEqual(
+    replayed.frames.map(f => f.data),
+    [0, null, null, '\uD800', '雨 🌍', false, null],
+  )
+  assert.ok(Object.is(replayed.frames[0].data, 0))
+
+  // Test replayAfter across multiple 64 KiB decode scratch chunks AND a >64 KiB single frame
+  const bigRb = createReplayBuffer({ stream: 'big', maxFrames: 500 })
+  const expectedData = []
+  for (let i = 1; i <= 250; i++) {
+    const val = i === 125 ? 'H'.repeat(70_000) : `chunk-${i}-雨-${'z'.repeat(600)}`
+    expectedData.push(val)
+    bigRb.append(val, i * 10)
+  }
+  const bigReplay = bigRb.replayAfter(0)
+  assert.equal(bigReplay.gap, false)
+  assert.equal(bigReplay.frames.length, 250)
+  assert.equal(bigReplay.encoded.length, 250)
+  for (let i = 0; i < 250; i++) {
+    assert.equal(bigReplay.frames[i].sequence, i + 1)
+    assert.equal(bigReplay.frames[i].cursor, (i + 1) * 10)
+    assert.equal(bigReplay.frames[i].data, expectedData[i])
+    assert.equal(Object.getPrototypeOf(bigReplay.encoded[i]), Uint8Array.prototype)
+  }
+  // Mutating returned replay copies never corrupts subsequent replayAfter
+  bigReplay.encoded[0][0] = 0
+  bigReplay.encoded[124][0] = 0
+  const bigReplay2 = bigRb.replayAfter(0)
+  assert.equal(bigReplay2.encoded[0][0], 123)
+  assert.equal(bigReplay2.encoded[124][0], 123)
+  assert.equal(bigReplay2.frames[124].data.length, 70_000)
+})

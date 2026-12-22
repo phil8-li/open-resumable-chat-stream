@@ -1,7 +1,9 @@
 import { ChatProtocolError } from "./decoder.js";
 import { checkNextSequence } from "./sequence.js";
-import { checkpointCursor, decodeFrameLine, encodeLineUtf8, serializeFrameLine, } from "./wire.js";
+import { checkpointCursor, decodeFrameLine, encodeLineUtf8, encodeValidatedPrimitiveFrame, serializeFrameLine, serializeValidatedObjectFrame, } from "./wire.js";
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+const REPLAY_DECODE_SCRATCH_BYTES = 65536;
+let replayDecodeScratch;
 export const DEFAULT_REPLAY_MAX_FRAMES = 1024;
 /**
  * Bounded O(1) circular ring-buffer replay log for a single stream.
@@ -37,7 +39,7 @@ export function createReplayBuffer(options) {
         count--;
         totalEvicted++;
         if (oldest !== undefined)
-            totalBytes -= oldest.bytes;
+            totalBytes -= oldest.byteLength;
     }
     function growIfNeeded() {
         if (count < slots.length || slots.length >= maxFrames)
@@ -59,11 +61,34 @@ export function createReplayBuffer(options) {
         try {
             const nextSeq = latestSeq + 1;
             const effectiveCursor = checkNextSequence(nextSeq, cursor, latestSeq, lastCursor);
-            const frame = cursor === undefined
-                ? { stream, sequence: nextSeq, data }
-                : { stream, sequence: nextSeq, cursor, data };
-            const json = serializeFrameLine(frame);
-            const privateEncoded = encodeLineUtf8(json);
+            const isJsonPrimitive = data === null ||
+                typeof data === "string" ||
+                typeof data === "boolean" ||
+                typeof data === "number";
+            let privateEncoded;
+            let detachedFrame;
+            if (isJsonPrimitive) {
+                privateEncoded = encodeValidatedPrimitiveFrame(stream, nextSeq, cursor, data);
+                // Normalize -0 -> +0 and non-finite numbers -> null to match JSON round-trip semantics.
+                const detachedData = (typeof data === "number" ? (Number.isFinite(data) ? (data === 0 ? 0 : data) : null) : data);
+                detachedFrame =
+                    cursor === undefined
+                        ? { stream, sequence: nextSeq, data: detachedData }
+                        : { stream, sequence: nextSeq, cursor, data: detachedData };
+            }
+            else if (typeof data === "object" && data !== null) {
+                const json = serializeValidatedObjectFrame(stream, nextSeq, cursor, data);
+                privateEncoded = encodeLineUtf8(json);
+                detachedFrame = decodeFrameLine(json);
+            }
+            else {
+                const frame = cursor === undefined
+                    ? { stream, sequence: nextSeq, data }
+                    : { stream, sequence: nextSeq, cursor, data };
+                const json = serializeFrameLine(frame);
+                privateEncoded = encodeLineUtf8(json);
+                detachedFrame = decodeFrameLine(json);
+            }
             const bytes = privateEncoded.byteLength;
             if (maxBytes !== undefined && bytes > maxBytes) {
                 throw new ChatProtocolError("Replay frame exceeds maxBytes");
@@ -75,7 +100,7 @@ export function createReplayBuffer(options) {
             }
             growIfNeeded();
             const tail = (head + count) % slots.length;
-            slots[tail] = { encoded: privateEncoded, bytes };
+            slots[tail] = privateEncoded;
             count++;
             totalBytes += bytes;
             latestSeq = nextSeq;
@@ -88,7 +113,7 @@ export function createReplayBuffer(options) {
             if (totalBytes > peakBytes)
                 peakBytes = totalBytes;
             return {
-                frame: decodeFrameLine(json),
+                frame: detachedFrame,
                 encoded: privateEncoded.slice(),
                 bytes,
             };
@@ -153,11 +178,55 @@ export function createReplayBuffer(options) {
         const frames = new Array(n);
         const encoded = new Array(n);
         const cap = slots.length;
-        for (let i = 0; i < n; i++) {
-            const entry = slots[(head + startOffset + i) % cap];
-            const line = UTF8_DECODER.decode(entry.encoded.subarray(0, entry.bytes - 1));
-            frames[i] = decodeFrameLine(line);
-            encoded[i] = entry.encoded.slice();
+        if (n === 1) {
+            const entry = slots[(head + startOffset) % cap];
+            const line = UTF8_DECODER.decode(entry.subarray(0, entry.byteLength - 1));
+            frames[0] = decodeFrameLine(line);
+            encoded[0] = entry.slice();
+        }
+        else {
+            let scratch = replayDecodeScratch;
+            if (scratch === undefined) {
+                scratch = new Uint8Array(REPLAY_DECODE_SCRATCH_BYTES);
+                replayDecodeScratch = scratch;
+            }
+            const scratchCap = scratch.byteLength;
+            let i = 0;
+            while (i < n) {
+                const firstEntry = slots[(head + startOffset + i) % cap];
+                if (firstEntry.byteLength > scratchCap) {
+                    const line = UTF8_DECODER.decode(firstEntry.subarray(0, firstEntry.byteLength - 1));
+                    frames[i] = decodeFrameLine(line);
+                    encoded[i] = firstEntry.slice();
+                    i++;
+                    continue;
+                }
+                const batchStart = i;
+                let packedBytes = 0;
+                while (i < n) {
+                    const entry = slots[(head + startOffset + i) % cap];
+                    if (packedBytes + entry.byteLength > scratchCap)
+                        break;
+                    scratch.set(entry, packedBytes);
+                    packedBytes += entry.byteLength;
+                    encoded[i] = entry.slice();
+                    i++;
+                }
+                // Stored frames are always valid NDJSON lines ending in LF without leading BOM.
+                const text = UTF8_DECODER.decode(scratch.subarray(0, packedBytes - 1));
+                let pos = 0;
+                const batchEnd = i;
+                for (let k = batchStart; k < batchEnd; k++) {
+                    if (k + 1 < batchEnd) {
+                        const nl = text.indexOf("\n", pos);
+                        frames[k] = decodeFrameLine(text.slice(pos, nl));
+                        pos = nl + 1;
+                    }
+                    else {
+                        frames[k] = decodeFrameLine(pos === 0 ? text : text.slice(pos));
+                    }
+                }
+            }
         }
         return {
             frames,

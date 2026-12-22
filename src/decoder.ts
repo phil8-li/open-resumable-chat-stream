@@ -3,6 +3,8 @@ export const CHAT_STREAM_MAX_FRAME_BYTES = 8 * 1024 * 1024
 // Stateless single-shot UTF-8 decoder (fatal: true resets automatically per call).
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
 
+const INITIAL_PARTIAL_BUFFER_BYTES = 512
+
 export class ChatProtocolError extends Error {
   constructor(message: string) {
     super(message)
@@ -26,6 +28,7 @@ export class ChatNdjsonDecoder {
   private batchText: string | undefined
   private batchCharPos = 0
   private batchIsAscii = false
+  private batchHasBom = false
   private batchByteEnd = 0
 
   private failed = false
@@ -122,8 +125,8 @@ export class ChatNdjsonDecoder {
         this.appendSlice(chunk, offset, len)
         continue
       }
-      // Optimistic batch UTF-8 decode when multiple complete lines sit in headChunk.
-      if (this.bytes === 0 && this.tryStartBatch(chunk, offset, len, newline)) {
+      // Optimistic batch UTF-8 decode only when bytes remain after the first newline.
+      if (this.bytes === 0 && newline + 1 < len && this.tryStartBatch(chunk, offset, len, newline)) {
         return this.consumeBatchLine()
       }
       const lineLen = newline - offset
@@ -171,9 +174,9 @@ export class ChatNdjsonDecoder {
   private drainEach(final: boolean, onLine: (line: string) => void): void {
     while (true) {
       if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
-      while (this.batchText !== undefined) {
-        onLine(this.consumeBatchLine())
-        if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+      if (this.batchText !== undefined) {
+        this.drainBatch(onLine)
+        continue
       }
       const chunk = this.headChunk
       if (chunk === undefined) break
@@ -185,7 +188,8 @@ export class ChatNdjsonDecoder {
         this.appendSlice(chunk, offset, len)
         continue
       }
-      if (this.bytes === 0 && this.tryStartBatch(chunk, offset, len, newline)) {
+      if (this.bytes === 0 && newline + 1 < len && this.tryStartBatch(chunk, offset, len, newline)) {
+        this.drainBatch(onLine)
         continue
       }
       const lineLen = newline - offset
@@ -238,11 +242,78 @@ export class ChatNdjsonDecoder {
     } catch {
       return false
     }
+    const isAscii = text.length === span
     this.batchText = text
     this.batchCharPos = 0
-    this.batchIsAscii = text.length === span
+    this.batchIsAscii = isAscii
+    this.batchHasBom = !isAscii && text.indexOf("\uFEFF") >= 0
     this.batchByteEnd = windowEnd
     return true
+  }
+
+  private drainBatch(onLine: (line: string) => void): void {
+    const text = this.batchText!
+    const chunk = this.headChunk!
+    const isAscii = this.batchIsAscii
+    const hasBom = this.batchHasBom
+    const byteEnd = this.batchByteEnd
+    const textLen = text.length
+    let startChar = this.batchCharPos
+    let offset = this.headOffset
+    let pending = this.pendingBytes
+    let decoded = this._decodedBytes
+
+    while (true) {
+      const nlChar = text.indexOf("\n", startChar)
+      if (nlChar >= 0) {
+        const bomSkip =
+          hasBom && startChar > 0 && startChar < nlChar && text.charCodeAt(startChar) === 0xfeff
+            ? 1
+            : 0
+        const lineStart = startChar + bomSkip
+        const line = lineStart === nlChar ? "" : text.slice(lineStart, nlChar)
+        const lineBytes = isAscii
+          ? nlChar - startChar
+          : chunk.indexOf(10, offset) - offset
+        startChar = nlChar + 1
+        offset += lineBytes + 1
+        pending -= lineBytes + 1
+        decoded += lineBytes + 1
+        this.batchCharPos = startChar
+        this.headOffset = offset
+        this.pendingBytes = pending
+        this._lastLineBytes = lineBytes
+        this._decodedBytes = decoded
+        onLine(line)
+        if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+        if (this.batchText !== text) return
+      } else {
+        const bomSkip =
+          hasBom && startChar > 0 && startChar < textLen && text.charCodeAt(startChar) === 0xfeff
+            ? 1
+            : 0
+        const lineStart = startChar + bomSkip
+        const line = lineStart === textLen ? "" : text.slice(lineStart)
+        const lineBytes = byteEnd - offset
+        const nextOffset = byteEnd + 1
+        this.batchText = undefined
+        this.batchHasBom = false
+        if (nextOffset === chunk.byteLength) {
+          this.pendingBytes = pending - (chunk.byteLength - offset)
+          this.headChunk = this.nextChunk
+          this.headOffset = 0
+          this.nextChunk = undefined
+        } else {
+          this.headOffset = nextOffset
+          this.pendingBytes = pending - (lineBytes + 1)
+        }
+        this._lastLineBytes = lineBytes
+        this._decodedBytes = decoded + lineBytes + 1
+        onLine(line)
+        if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+        return
+      }
+    }
   }
 
   private consumeBatchLine(): string {
@@ -255,7 +326,7 @@ export class ChatNdjsonDecoder {
     if (nlChar >= 0) {
       // TextDecoder already stripped at most one BOM at startChar === 0; match per-line BOM stripping on subsequent lines.
       const bomSkip =
-        !this.batchIsAscii && startChar > 0 && startChar < nlChar && text.charCodeAt(startChar) === 0xfeff
+        this.batchHasBom && startChar > 0 && startChar < nlChar && text.charCodeAt(startChar) === 0xfeff
           ? 1
           : 0
       const lineStart = startChar + bomSkip
@@ -273,7 +344,7 @@ export class ChatNdjsonDecoder {
 
     // Final line in the batch window, terminated at batchByteEnd.
     const bomSkip =
-      !this.batchIsAscii && startChar > 0 && startChar < text.length && text.charCodeAt(startChar) === 0xfeff
+      this.batchHasBom && startChar > 0 && startChar < text.length && text.charCodeAt(startChar) === 0xfeff
         ? 1
         : 0
     const lineStart = startChar + bomSkip
@@ -281,6 +352,7 @@ export class ChatNdjsonDecoder {
     const lineBytes = this.batchByteEnd - offset
     const nextOffset = this.batchByteEnd + 1
     this.batchText = undefined
+    this.batchHasBom = false
     if (nextOffset === chunk.byteLength) {
       this.advanceHeadToNext()
     } else {
@@ -294,6 +366,7 @@ export class ChatNdjsonDecoder {
 
   private advanceHeadToNext(): void {
     this.batchText = undefined
+    this.batchHasBom = false
     if (this.headChunk !== undefined) {
       this.pendingBytes -= this.headChunk.byteLength - this.headOffset
     }
@@ -305,6 +378,7 @@ export class ChatNdjsonDecoder {
   private fail(message: string): never {
     this.failed = true
     this.batchText = undefined
+    this.batchHasBom = false
     this.headChunk = undefined
     this.headOffset = 0
     this.nextChunk = undefined
@@ -322,7 +396,7 @@ export class ChatNdjsonDecoder {
     const required = this.bytes + len
     let buf = this.buffer
     if (buf === undefined) {
-      buf = new Uint8Array(Math.min(this.maxFrameBytes, Math.max(required, 4096)))
+      buf = new Uint8Array(Math.min(this.maxFrameBytes, Math.max(required, INITIAL_PARTIAL_BUFFER_BYTES)))
       this.buffer = buf
     } else if (required > buf.byteLength) {
       const next = new Uint8Array(
