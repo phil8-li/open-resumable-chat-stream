@@ -82,7 +82,7 @@ export function createMemoryTransport(options) {
                 continue;
             const earliestSequence = log[0].sequence;
             const latestSequence = log[log.length - 1].sequence;
-            if (afterSequence < earliestSequence - 1) {
+            if (afterSequence < earliestSequence - 1 || afterSequence > latestSequence) {
                 throw new ReplayWindowExpiredError({ stream, requestedAfterSequence: afterSequence, earliestSequence, latestSequence });
             }
             active.push({ log, index: Math.max(0, afterSequence - earliestSequence + 1 - replayOverlap) });

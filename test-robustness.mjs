@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import {
   ChatProtocolError, IncompleteChatStreamError, ReplayWindowExpiredError,
   classifyStreamError, isRecoverableStreamError, isResyncRequiredError,
-  createMemoryTransport, createStreamMultiplexer, encode, encodeBatch,
+  createMemoryTransport, createReplayBuffer, createStreamMultiplexer, encode, encodeBatch,
   readFrames, readResumableFrames,
 } from './dist/index.js'
 import { createMemoryTransport as subpath } from '@phil8-li/open-resumable-chat-stream/transport'
@@ -337,7 +337,9 @@ test('FIFO cancellation tombstones are bounded; re-register never revives an old
   assert.ok(!mux.isCancelled('a'))
   mux.push(encode(line(1)))
   assert.throws(stale.ack, { code: 'STREAM_CANCELLED' })
+  assert.throws(() => mux.ack('a'), { code: 'INVALID_ACK' })
   assert.equal(mux.cursor('a').afterSequence, 0)
+  assert.equal(mux.drain('a').length, 1)
   assert.equal(mux.ack('a').afterSequence, 1)
   mux.cancel('a')
   for (const stream of ['b', 'c']) mux.register({ stream, afterSequence: 0 }, { signal: AbortSignal.abort() })
@@ -354,6 +356,7 @@ test('cancellation during parse drops only that stream; unregister, cancel and c
   mux.register(cursor, { signal: ac.signal })
   assert.equal(mux.push(encodeBatch([line(1), line(1, 'b'), line(2)])), 1)
   assert.equal(mux.stats().cancelledFramesDropped, 2)
+  assert.equal(mux.drain('b').length, 1)
   assert.equal(mux.ack('b').afterSequence, 1)
   for (const operation of ['unregister', 'cancel', 'close']) {
     const { signal } = new AbortController()
@@ -397,4 +400,69 @@ test('abort while suspended at delivery releases the backlog before the next pul
   assert.throws(first.ack, e => e === ac.signal.reason)
   await assert.rejects(input.next(), e => e === ac.signal.reason)
   assert.equal(input.stats().reconnects, 0)
+})
+
+test('createReplayBuffer.replayOrThrow throws ReplayWindowExpiredError on evicted or ahead cursors', () => {
+  const rb = createReplayBuffer({ stream: 'hist', maxFrames: 2 })
+  rb.append('m1', 10)
+  rb.append('m2', 20)
+  rb.append('m3', 30)
+  const ok = rb.replayOrThrow(1)
+  assert.equal(ok.gap, false)
+  assert.deepEqual(ok.frames.map(f => f.sequence), [2, 3])
+  assert.throws(() => rb.replayOrThrow(0), e => {
+    assert.ok(e instanceof ReplayWindowExpiredError)
+    assert.equal(e.code, 'REPLAY_WINDOW_EXPIRED')
+    assert.equal(e.stream, 'hist')
+    assert.equal(e.requestedAfterSequence, 0)
+    assert.equal(e.earliestSequence, 2)
+    assert.equal(e.latestSequence, 3)
+    assert.equal(isResyncRequiredError(e), true)
+    return true
+  })
+  assert.throws(() => rb.replayOrThrow({ stream: 'hist', afterSequence: 9 }), ReplayWindowExpiredError)
+})
+
+test('transport rejects future checkpoints with ReplayWindowExpiredError', async () => {
+  const transport = createMemoryTransport({ frames })
+  const future = { stream: 'a', afterSequence: 99 }
+  await assert.rejects(
+    readFrames(transport.open(future), { cursor: future, parse: String }).next(),
+    e => {
+      assert.ok(e instanceof ReplayWindowExpiredError)
+      assert.equal(e.code, 'REPLAY_WINDOW_EXPIRED')
+      assert.equal(e.requestedAfterSequence, 99)
+      assert.equal(e.earliestSequence, 1)
+      assert.equal(e.latestSequence, 3)
+      return true
+    },
+  )
+})
+
+test('iterator return() interrupts a stalled transport pull without an AbortSignal', timed, async () => {
+  let returned = false
+  const stalled = {
+    [Symbol.asyncIterator]() { return this },
+    next() { return new Promise(() => {}) },
+    async return() { returned = true; return { value: undefined, done: true } },
+  }
+  const stream = readResumableFrames(() => stalled, { cursor, parse: String })
+  const pullPromise = stream.next()
+  await delay(5)
+  const end = await stream.return()
+  assert.equal(end.done, true)
+  assert.equal((await pullPromise).done, true)
+  assert.equal(returned, true)
+})
+
+test('multiplexer ack() refuses to commit an undelivered buffered frame', () => {
+  const mux = createStreamMultiplexer({ parse: String })
+  mux.push(encodeBatch([line(1), line(2)]))
+  assert.throws(() => mux.ack('a'), { code: 'INVALID_ACK' })
+  assert.throws(() => mux.ack('a', 1), { code: 'INVALID_ACK' })
+  assert.equal(mux.cursor('a').afterSequence, 0)
+  const items = mux.drain('a')
+  assert.equal(items.length, 2)
+  assert.equal(mux.ack('a', 1).afterSequence, 1)
+  assert.equal(mux.ack('a', 2).afterSequence, 2)
 })

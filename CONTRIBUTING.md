@@ -22,13 +22,16 @@ Run the full verification suite before opening a pull request:
 ```sh
 npm run build && npm run typecheck && npm test
 node example.mjs
+node examples/browser-readable-stream.mjs
+node examples/node-async-consumer.mjs
+npm run stress
 node bench.mjs
 npm pack --dry-run && sh test-pack.sh
 git diff --exit-code -- dist
 ```
 
-- `npm test` builds `dist/` and runs all 36 tests in `test.mjs` covering split UTF-8 decoding, ordered replay, crash-before-ack recovery, abort handling, backpressure, live HTTP replay, 50,000-frame ring-buffer eviction, 100-stream multiplexing, and 200,000-frame random-split stress.
-- `sh test-pack.sh` creates the real npm tarball, installs it offline in a temporary directory, verifies strict `NodeNext` TypeScript declarations across all five exports (`.`, `/decoder`, `/sequence`, `/replay`, `/multiplexer`), and runs runtime checks.
+- `npm test` builds `dist/` and runs all 70 tests across `test.mjs` (41) and `test-robustness.mjs` (29) covering split UTF-8 decoding, ordered replay, crash-before-ack recovery, abort handling, pull-based `backpressure: "wait"`, payload-free diagnostics, error classification, replay window expiry, deterministic fault transport, live HTTP replay, 50,000-frame ring-buffer eviction, independent per-stream multiplexer cancellation, 100-stream multiplexing, and 200,000-frame random-split stress.
+- `sh test-pack.sh` creates the real npm tarball, installs it offline in a temporary directory, verifies strict `NodeNext` TypeScript declarations (`--exactOptionalPropertyTypes --noUncheckedIndexedAccess`) across all six exports (`.`, `/decoder`, `/sequence`, `/replay`, `/multiplexer`, `/transport`), and runs runtime checks.
 - Tracked `dist/` files are shipped in Git archives; if your change modifies `src/`, rebuild with `npm run build` and commit the updated `dist/` output so `git diff --exit-code -- dist` passes cleanly.
 
 ## Landing page and documentation checks

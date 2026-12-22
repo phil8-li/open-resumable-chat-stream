@@ -68,13 +68,15 @@ async function run10kReconnects(mod, useBatch = false) {
     }
   }
   assert.equal(delivered, count)
+  const rawRss = process.resourceUsage().maxRSS
+  const peakRssMiB = process.platform === 'darwin' ? rawRss / 2 ** 20 : rawRss / 1024
   return {
     delivered,
     reconnects: recoveries.length,
     elapsedMs: performance.now() - start,
     meanRecoveryMs: recoveries.reduce((a, b) => a + b, 0) / recoveries.length,
     maxRecoveryMs: Math.max(...recoveries),
-    peakRssMiB: process.resourceUsage().maxRSS / 1024,
+    peakRssMiB,
     sampledPeakHeapMiB: heapPeak / 2 ** 20,
   }
 }
@@ -109,7 +111,7 @@ function measureSync(fn, warmup = true) {
   return { ms, value }
 }
 
-function run200kSuite(mod, isAfter) {
+function run200kSuite(mod) {
   const count = 200_000
   const frames = new Array(count)
   for (let i = 0; i < count; i++) {
@@ -122,7 +124,7 @@ function run200kSuite(mod, isAfter) {
     return Buffer.concat(out)
   })
 
-  const encBatch = isAfter && typeof mod.encodeBatch === 'function'
+  const encBatch = typeof mod.encodeBatch === 'function'
     ? measureSync(() => mod.encodeBatch(frames))
     : null
 
@@ -133,7 +135,7 @@ function run200kSuite(mod, isAfter) {
   const decRandom = measureSync(() => {
     const d = new mod.ChatNdjsonDecoder()
     let lines = 0
-    if (isAfter && typeof d.pushEach === 'function') {
+    if (typeof d.pushEach === 'function') {
       const onLine = () => { lines++ }
       for (let i = 0; i < randomChunks.length; i++) d.pushEach(randomChunks[i], onLine)
       d.finishEach(onLine)
@@ -148,7 +150,7 @@ function run200kSuite(mod, isAfter) {
   const dec16k = measureSync(() => {
     const d = new mod.ChatNdjsonDecoder()
     let lines = 0
-    if (isAfter && typeof d.pushEach === 'function') {
+    if (typeof d.pushEach === 'function') {
       const onLine = () => { lines++ }
       for (let i = 0; i < netChunks.length; i++) d.pushEach(netChunks[i], onLine)
       d.finishEach(onLine)
@@ -266,8 +268,8 @@ async function runAll() {
   const after10kBatch = await median10k(current, true)
   const before10k = baseline ? await median10k(baseline, false) : null
 
-  const after200k = run200kSuite(current, true)
-  const before200k = baseline ? run200kSuite(baseline, false) : null
+  const after200k = run200kSuite(current)
+  const before200k = baseline ? run200kSuite(baseline) : null
 
   const mux100k = runMultiplex100x1000(current)
 

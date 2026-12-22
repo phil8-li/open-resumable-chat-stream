@@ -1,12 +1,10 @@
 // Platform-decoupled Web Standards example (zero `node:*` imports, no `Buffer`).
 // Runs identically in modern browsers (including Safari), Workers, Deno, Bun, and Node 22+.
-import * as chatStream from "../dist/index.js"
-
-const {
+import {
   encode,
   readFrames,
   readResumableFrames,
-} = chatStream
+} from "../dist/index.js"
 
 const UTF8_ENCODER = new TextEncoder()
 
@@ -177,7 +175,6 @@ function createBrowserDurableStore(stream, writeDelayMs = 8) {
 }
 
 export async function runBrowserExample() {
-  const hasBackpressureWait = typeof chatStream.classifyStreamError === "function"
   const streamName = "browser-chat"
   const payloads = [
     "Hello from Web Streams! 🌍",
@@ -231,13 +228,9 @@ export async function runBrowserExample() {
     maxQueuedFrames: 1,
     maxQueuedBytes: 4096,
     backoffMs: 5,
-    ...(hasBackpressureWait
-      ? {
-          backpressure: "wait",
-          highWaterMarkFrames: 1,
-          onDiagnostic: (event) => diagnostics.push(event),
-        }
-      : {}),
+    backpressure: "wait",
+    highWaterMarkFrames: 1,
+    onDiagnostic: (event) => diagnostics.push(event),
   }
 
   const resumable = readResumableFrames(
@@ -272,10 +265,10 @@ export async function runBrowserExample() {
   assertCondition(resumableStats.duplicatesSuppressed >= 1, "overlap replay duplicate suppressed")
   assertCondition(resumableStats.bufferedBytes === 0, "decoder buffer released at end")
 
-  // Part 2b: Demonstrate pull-based `backpressure: "wait"` when supported by the library.
+  // Part 2b: Demonstrate pull-based `backpressure: "wait"`.
   // Pulling frame 2 while frame 1 is still persisting pauses the reader until frame 1 calls ack().
   let backpressureWaitObserved = 0
-  if (hasBackpressureWait) {
+  {
     const bpDiagnostics = []
     const bpStore = createBrowserDurableStore("browser-bp", 15)
     const bpRecords = payloads.slice(0, 3).map((data, i) =>
@@ -347,12 +340,8 @@ export async function runBrowserExample() {
       parse: String,
       maxReconnects: 3,
       signal: controller.signal,
-      ...(hasBackpressureWait
-        ? {
-            backpressure: "wait",
-            onDiagnostic: (event) => cancelDiagnostics.push(event),
-          }
-        : {}),
+      backpressure: "wait",
+      onDiagnostic: (event) => cancelDiagnostics.push(event),
     },
   )
 
@@ -401,7 +390,7 @@ export async function runBrowserExample() {
   return {
     example: "browser-readable-stream",
     webStandardsOnly: true,
-    backpressureWaitEnabled: hasBackpressureWait,
+    backpressureWaitEnabled: true,
     directReadFramesDelivered: directDelivered.length,
     resumable: {
       committedCount: store.messages().length,

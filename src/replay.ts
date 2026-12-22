@@ -12,7 +12,7 @@ import {
 } from "./wire.js"
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
-const REPLAY_DECODE_SCRATCH_BYTES = 65536
+const REPLAY_DECODE_SCRATCH_BYTES = 8192
 let replayDecodeScratch: Uint8Array | undefined
 
 export const DEFAULT_REPLAY_MAX_FRAMES = 1024

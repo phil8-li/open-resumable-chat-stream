@@ -602,6 +602,9 @@ export function createStreamMultiplexer<T>(
       throw new ChatProtocolError("No unacknowledged frames for stream", "INVALID_ACK")
     }
     const head = slot.queue[slot.qHead]!
+    if (!head.delivered) {
+      throw new ChatProtocolError("Expected frame to be delivered before acknowledgement", "INVALID_ACK")
+    }
     return ackEntry(slot, head.seq, head.nextCursor)
   }
 

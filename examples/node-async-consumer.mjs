@@ -9,15 +9,12 @@ import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import * as chatStream from "../dist/index.js"
-
-const {
-  ChatProtocolError,
-  IncompleteChatStreamError,
+import {
+  classifyStreamError,
   createReplayBuffer,
   encode,
   readResumableFrames,
-} = chatStream
+} from "../dist/index.js"
 
 function delay(ms, signal) {
   if (ms <= 0) {
@@ -42,53 +39,6 @@ function delay(ms, signal) {
       signal.addEventListener("abort", onAbort, { once: true })
     }
   })
-}
-
-function classifyError(error, signal) {
-  if (typeof chatStream.classifyStreamError === "function") {
-    return chatStream.classifyStreamError(error, signal)
-  }
-  if (signal?.aborted || (error && typeof error === "object" && error.name === "AbortError")) {
-    return { kind: "aborted", recoverable: false, resyncRequired: false }
-  }
-  if (
-    error &&
-    typeof error === "object" &&
-    (error.resyncRequired === true || error.name === "ReplayWindowExpiredError")
-  ) {
-    return {
-      kind: "resync_required",
-      recoverable: false,
-      resyncRequired: true,
-      code: "REPLAY_WINDOW_EXPIRED",
-    }
-  }
-  if (error instanceof ChatProtocolError) {
-    return { kind: "protocol", recoverable: false, resyncRequired: false, code: "PROTOCOL_ERROR" }
-  }
-  return { kind: "recoverable", recoverable: true, resyncRequired: false }
-}
-
-function createReplayWindowExpiredError(stream, requestedAfterSequence, earliestSequence, latestSequence) {
-  if (typeof chatStream.ReplayWindowExpiredError === "function") {
-    return new chatStream.ReplayWindowExpiredError({
-      stream,
-      requestedAfterSequence,
-      earliestSequence,
-      latestSequence,
-    })
-  }
-  const error = new IncompleteChatStreamError(
-    `Replay window expired for "${stream}": requested after ${requestedAfterSequence}, retained ${earliestSequence}..${latestSequence}.`,
-  )
-  error.name = "ReplayWindowExpiredError"
-  error.stream = stream
-  error.requestedAfterSequence = requestedAfterSequence
-  error.earliestSequence = earliestSequence
-  error.latestSequence = latestSequence
-  error.resyncRequired = true
-  error.code = "REPLAY_WINDOW_EXPIRED"
-  return error
 }
 
 /**
@@ -143,9 +93,15 @@ async function createAtomicDiskStore(dir, stream, writeLatencyMs = 12) {
     async persistAndAck(frame, ack, signal) {
       signal?.throwIfAborted()
       const alreadyCommitted = state.seenSequences.has(frame.sequence)
-      const prospectiveCursor =
+      const effectiveCursor =
         frame.cursor !== undefined
-          ? { stream: frame.stream, afterSequence: frame.sequence, cursor: frame.cursor }
+          ? frame.cursor
+          : state.cursor.cursor !== undefined
+            ? Math.max(state.cursor.cursor, frame.sequence)
+            : undefined
+      const prospectiveCursor =
+        effectiveCursor !== undefined
+          ? { stream: frame.stream, afterSequence: frame.sequence, cursor: effectiveCursor }
           : { stream: frame.stream, afterSequence: frame.sequence }
 
       if (!alreadyCommitted) {
@@ -190,15 +146,7 @@ function connectFromReplayBuffer({
   return async function* connect(cursor, signal) {
     attempt++
     signal?.throwIfAborted()
-    const replay = buffer.replayAfter(cursor)
-    if (replay.gap) {
-      throw createReplayWindowExpiredError(
-        cursor.stream,
-        cursor.afterSequence,
-        replay.earliestSequence,
-        replay.latestSequence,
-      )
-    }
+    const replay = buffer.replayOrThrow(cursor)
 
     // Re-send an overlap frame on reconnect to verify duplicate suppression.
     const wireParts = [Buffer.from("\n  \n")]
@@ -240,7 +188,6 @@ function connectFromReplayBuffer({
 
 export async function runNodeConsumerExample() {
   const workDir = await mkdtemp(join(tmpdir(), "orcs-node-consumer-"))
-  const hasEnhancedApi = typeof chatStream.classifyStreamError === "function"
 
   try {
     // -------------------------------------------------------------------------
@@ -287,16 +234,12 @@ export async function runNodeConsumerExample() {
             attempt: info.attempt,
             afterSequence: info.cursor.afterSequence,
             delayMs: info.delayMs,
-            classification: classifyError(info.error).kind,
+            classification: classifyStreamError(info.error).kind,
           })
         },
-        ...(hasEnhancedApi
-          ? {
-              backpressure: "wait",
-              highWaterMarkFrames: 1,
-              onDiagnostic: (event) => diagnostics.push(event),
-            }
-          : {}),
+        backpressure: "wait",
+        highWaterMarkFrames: 1,
+        onDiagnostic: (event) => diagnostics.push(event),
       },
     )
 
@@ -350,7 +293,7 @@ export async function runNodeConsumerExample() {
       }
       assert.fail("Expected replay window expiry error")
     } catch (error) {
-      resyncClassification = classifyError(error)
+      resyncClassification = classifyStreamError(error)
       assert.equal(resyncClassification.kind, "resync_required")
       assert.equal(resyncClassification.recoverable, false)
       assert.equal(resyncClassification.resyncRequired, true)
@@ -387,7 +330,7 @@ export async function runNodeConsumerExample() {
       }
       assert.fail("Expected fatal protocol error")
     } catch (error) {
-      protocolClassification = classifyError(error)
+      protocolClassification = classifyStreamError(error)
       assert.equal(protocolClassification.kind, "protocol")
       assert.equal(protocolClassification.recoverable, false)
       assert.equal(protocolStream.stats().reconnects, 0, "fatal protocol error must never retry")
@@ -429,7 +372,7 @@ export async function runNodeConsumerExample() {
     }
 
     assert.equal(caughtCancel, userStopReason)
-    assert.equal(classifyError(caughtCancel, abortController.signal).kind, "aborted")
+    assert.equal(classifyStreamError(caughtCancel, abortController.signal).kind, "aborted")
     assert.equal(cancelReader.stats().reconnects, 0)
     assert.equal(cancelReader.stats().bufferedBytes, 0)
 
@@ -455,7 +398,7 @@ export async function runNodeConsumerExample() {
 
     return {
       example: "node-async-consumer",
-      enhancedApiDetected: hasEnhancedApi,
+      enhancedApiDetected: true,
       durableReconnect: {
         committedCount: persisted.messages.length,
         finalCursor: persisted.cursor,

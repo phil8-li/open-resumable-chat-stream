@@ -1,6 +1,6 @@
 # Open Resumable Chat Stream
 
-Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON chat streams after disconnects. Ships five entry points (root, /decoder, /sequence, /replay, /multiplexer) with strict split UTF-8 decoding, duplicate suppression, gap and cursor regression checks, bounded O(1) replay buffers, and N-stream demultiplexing while keeping transport, auth, and durable storage in the host.
+Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON chat streams after disconnects. Ships six entry points (root, /decoder, /sequence, /replay, /multiplexer, /transport) with strict split UTF-8 decoding, duplicate suppression, gap and replay-window expiry checks, opt-in pull-based backpressure and payload-free diagnostics, bounded O(1) replay buffers, and N-stream demultiplexing with isolated cancellation while keeping transport, auth, and durable storage in the host.
 
 - Canonical site: https://phil8-li.github.io/open-resumable-chat-stream/
 - Repository: https://github.com/phil8-li/open-resumable-chat-stream
@@ -12,16 +12,16 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 
 ## Verified facts
 
-- **Runtime dependencies**: 0 (TypeScript dev-only; 20.9 kB packed tarball across 15 files)
-- **Automated tests**: 36/36 passing in `test.mjs` (split UTF-8, ordered replay, crash-before-ack, backpressure, abort, live HTTP replay, 50,000-frame eviction, 100-stream multiplexing, 200,000-frame reconnect stress)
-- **Measured throughput** (Linux x86_64, Node v24.23.0 in-memory fixture (bench.mjs)):
-  - `ChatNdjsonDecoder` (16 KiB chunks): 5.60M frames/s
-  - `ChatNdjsonDecoder` (random ~125 B splits): 1.95M frames/s
-  - `reader()` (16 KiB chunks): 1.44M frames/s
-  - `encodeBatch()`: 1.10M frames/s
-  - `createStreamMultiplexer`: 1.06M frames/s (100 streams x 1,000 frames, peakQueuedFrames: 1)
-  - 10,000-frame random-split reconnects: 59.02 ms (52.03 ms with encodeBatch, 18 forced reconnects)
-- **Entry points**: 5 subpath exports exposing 17 runtime symbols
+- **Runtime dependencies**: 0 (TypeScript dev-only; 33.4 kB packed tarball across 17 files)
+- **Automated tests**: 70/70 passing in `test.mjs` (split UTF-8, ordered replay, crash-before-ack, backpressure, abort, live HTTP replay, 50,000-frame eviction, 100-stream multiplexing, 200,000-frame reconnect stress)
+- **Measured throughput** (Linux x86_64, Node v24.23.0 isolated ABBA alternating suite (bench-compare.mjs, n=11, warmup=2)):
+  - `ChatNdjsonDecoder` (16 KiB chunks): 4.24M frames/s (5.79M frames/s in bench.mjs)
+  - `ChatNdjsonDecoder` (random ~125 B splits): 1.74M frames/s
+  - `reader()` (16 KiB chunks): 1.59M frames/s (+24.4% vs c199ba8e)
+  - `encodeBatch()`: 2.43M frames/s (+189.2% throughput, -34.0% peak heap vs c199ba8e)
+  - `createStreamMultiplexer`: 1.66M frames/s (+55.6% throughput, -6.6% peak heap; 100 streams x 1,000 frames)
+  - 10,000-frame random-split reconnects: 49.6 ms (+26.1% vs c199ba8e; 42.8 ms with encodeBatch, 18 forced reconnects)
+- **Entry points**: 6 subpath exports exposing 22 runtime symbols
 
 ## Capabilities
 
@@ -34,11 +34,12 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 
 ## Entry points
 
-- `@phil8-li/open-resumable-chat-stream` — Full wire encoder, sync/async stream readers, automatic host-driven reconnects, and payload-free stats() (encode, encodeBatch, reader, readFrames, readResumableFrames + all subpath re-exports (17 runtime symbols))
-- `@phil8-li/open-resumable-chat-stream/decoder` — Bounded strict UTF-8 NDJSON decoder with zero-copy fast path, optimistic batch decoding, and pushEach/nextLine (ChatNdjsonDecoder, ChatProtocolError, CHAT_STREAM_MAX_FRAME_BYTES)
-- `@phil8-li/open-resumable-chat-stream/sequence` — Transport-agnostic atomic validation for consecutive sequences, monotonic log cursors, and replay suppression (IncompleteChatStreamError, createSequenceState, applySequence, checkNextSequence)
-- `@phil8-li/open-resumable-chat-stream/replay` — O(1) circular ring buffer storing private pre-encoded NDJSON frames with frame/byte caps and evictedBefore() reporting (createReplayBuffer, DEFAULT_REPLAY_MAX_FRAMES)
-- `@phil8-li/open-resumable-chat-stream/multiplexer` — O(1) N-stream demultiplexer with isolated cursors, per-stream bounded queues, and optional onStreamError fault isolation (createStreamMultiplexer, DEFAULT_MAX_STREAMS, DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM)
+- `@phil8-li/open-resumable-chat-stream` — Direct UTF-8 wire encoder, flat abortable sync/async stream readers, opt-in wait-mode backpressure, payload-free diagnostics & stats() (encode, encodeBatch, reader, readFrames, readResumableFrames + all subpath re-exports (22 runtime symbols))
+- `@phil8-li/open-resumable-chat-stream/decoder` — Bounded strict UTF-8 NDJSON decoder with zero-copy fast path, optimistic batch decoding, pushEach/nextLine, and stable ChatErrorCode values (ChatNdjsonDecoder, ChatProtocolError, CHAT_STREAM_MAX_FRAME_BYTES)
+- `@phil8-li/open-resumable-chat-stream/sequence` — Transport-agnostic atomic validation for consecutive sequences, monotonic log cursors, replay suppression, and recoverable/resync/protocol error classification (IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence)
+- `@phil8-li/open-resumable-chat-stream/replay` — O(1) circular ring buffer storing private pre-encoded NDJSON frames with frame/byte caps, evictedBefore() reporting, and replayOrThrow() (createReplayBuffer, DEFAULT_REPLAY_MAX_FRAMES)
+- `@phil8-li/open-resumable-chat-stream/multiplexer` — O(1) N-stream demultiplexer with isolated cursors, bounded per-stream queues, independent per-stream cancellation & FIFO tombstones, and onStreamError (createStreamMultiplexer, DEFAULT_MAX_STREAMS, DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM)
+- `@phil8-li/open-resumable-chat-stream/transport` — Deterministic seeded fault-injecting in-memory NDJSON transport fixture for UTF-8 splits, blank lines, duplicates, gaps, disconnects, and replay window expiry (createMemoryTransport)
 
 ## Quickstart
 
@@ -46,7 +47,7 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 npm install github:phil8-li/open-resumable-chat-stream
 ```
 
-Or clone and verify all 36 tests locally:
+Or clone and verify all 70 tests locally:
 
 ```sh
 git clone https://github.com/phil8-li/open-resumable-chat-stream.git

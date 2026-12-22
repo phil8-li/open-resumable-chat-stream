@@ -10,7 +10,7 @@
   "title": "Open Resumable Chat Stream — Dependency-free NDJSON resume reader",
   "description": "Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
   "githubDescription": "Dependency-free MIT TypeScript NDJSON chat stream reader with split UTF-8 decoding, atomic cursor checkpoints, O(1) replay buffer, gap detection, and N-stream multiplexing.",
-  "disambiguatingDescription": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON chat streams after disconnects. Ships five entry points (root, /decoder, /sequence, /replay, /multiplexer) with strict split UTF-8 decoding, duplicate suppression, gap and cursor regression checks, bounded O(1) replay buffers, and N-stream demultiplexing while keeping transport, auth, and durable storage in the host.",
+  "disambiguatingDescription": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON chat streams after disconnects. Ships six entry points (root, /decoder, /sequence, /replay, /multiplexer, /transport) with strict split UTF-8 decoding, duplicate suppression, gap and replay-window expiry checks, opt-in pull-based backpressure and payload-free diagnostics, bounded O(1) replay buffers, and N-stream demultiplexing with isolated cancellation while keeping transport, auth, and durable storage in the host.",
   "applicationCategory": "DeveloperApplication",
   "applicationSubCategory": "Streaming protocol library",
   "operatingSystem": "Web, Node.js",
@@ -32,50 +32,55 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 36,
-    "entryPoints": 5,
-    "runtimeExports": 17,
-    "packedFiles": 15,
-    "packedSizeKb": 20.9,
+    "tests": 70,
+    "entryPoints": 6,
+    "runtimeExports": 22,
+    "packedFiles": 17,
+    "packedSizeKb": 33.4,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,
     "defaultMaxQueuedFramesPerStream": 64
   },
   "benchmarks": {
-    "environment": "Linux x86_64, Node v24.23.0 in-memory fixture (bench.mjs)",
-    "decoder16kFps": "5.60M frames/s",
-    "decoderRandomSplitFps": "1.95M frames/s",
-    "reader16kFps": "1.44M frames/s",
-    "encodeBatchFps": "1.10M frames/s",
-    "mux100StreamsFps": "1.06M frames/s (100 streams x 1,000 frames, peakQueuedFrames: 1)",
-    "reconnect10kMs": "59.02 ms (52.03 ms with encodeBatch, 18 forced reconnects)"
+    "environment": "Linux x86_64, Node v24.23.0 isolated ABBA alternating suite (bench-compare.mjs, n=11, warmup=2)",
+    "decoder16kFps": "4.24M frames/s (5.79M frames/s in bench.mjs)",
+    "decoderRandomSplitFps": "1.74M frames/s",
+    "reader16kFps": "1.59M frames/s (+24.4% vs c199ba8e)",
+    "encodeBatchFps": "2.43M frames/s (+189.2% throughput, -34.0% peak heap vs c199ba8e)",
+    "mux100StreamsFps": "1.66M frames/s (+55.6% throughput, -6.6% peak heap; 100 streams x 1,000 frames)",
+    "reconnect10kMs": "49.6 ms (+26.1% vs c199ba8e; 42.8 ms with encodeBatch, 18 forced reconnects)"
   },
   "entryPoints": [
     {
       "path": "@phil8-li/open-resumable-chat-stream",
-      "exports": "encode, encodeBatch, reader, readFrames, readResumableFrames + all subpath re-exports (17 runtime symbols)",
-      "role": "Full wire encoder, sync/async stream readers, automatic host-driven reconnects, and payload-free stats()"
+      "exports": "encode, encodeBatch, reader, readFrames, readResumableFrames + all subpath re-exports (22 runtime symbols)",
+      "role": "Direct UTF-8 wire encoder, flat abortable sync/async stream readers, opt-in wait-mode backpressure, payload-free diagnostics & stats()"
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/decoder",
       "exports": "ChatNdjsonDecoder, ChatProtocolError, CHAT_STREAM_MAX_FRAME_BYTES",
-      "role": "Bounded strict UTF-8 NDJSON decoder with zero-copy fast path, optimistic batch decoding, and pushEach/nextLine"
+      "role": "Bounded strict UTF-8 NDJSON decoder with zero-copy fast path, optimistic batch decoding, pushEach/nextLine, and stable ChatErrorCode values"
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/sequence",
-      "exports": "IncompleteChatStreamError, createSequenceState, applySequence, checkNextSequence",
-      "role": "Transport-agnostic atomic validation for consecutive sequences, monotonic log cursors, and replay suppression"
+      "exports": "IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence",
+      "role": "Transport-agnostic atomic validation for consecutive sequences, monotonic log cursors, replay suppression, and recoverable/resync/protocol error classification"
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/replay",
       "exports": "createReplayBuffer, DEFAULT_REPLAY_MAX_FRAMES",
-      "role": "O(1) circular ring buffer storing private pre-encoded NDJSON frames with frame/byte caps and evictedBefore() reporting"
+      "role": "O(1) circular ring buffer storing private pre-encoded NDJSON frames with frame/byte caps, evictedBefore() reporting, and replayOrThrow()"
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/multiplexer",
       "exports": "createStreamMultiplexer, DEFAULT_MAX_STREAMS, DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM",
-      "role": "O(1) N-stream demultiplexer with isolated cursors, per-stream bounded queues, and optional onStreamError fault isolation"
+      "role": "O(1) N-stream demultiplexer with isolated cursors, bounded per-stream queues, independent per-stream cancellation & FIFO tombstones, and onStreamError"
+    },
+    {
+      "path": "@phil8-li/open-resumable-chat-stream/transport",
+      "exports": "createMemoryTransport",
+      "role": "Deterministic seeded fault-injecting in-memory NDJSON transport fixture for UTF-8 splits, blank lines, duplicates, gaps, disconnects, and replay window expiry"
     }
   ],
   "featureList": [

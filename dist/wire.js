@@ -7,12 +7,14 @@ const DIRECT_STRING_MAX_CHARS = 2048;
 const MAX_CACHED_STREAM_CHARS = 256;
 const BATCH_SLAB_SIZE = 65536;
 const gBuffer = globalThis.Buffer;
-const FAST_BUFFER = gBuffer && typeof gBuffer.from === "function" && typeof gBuffer.byteLength === "function"
+const rawFastBuffer = gBuffer && typeof gBuffer.from === "function" && typeof gBuffer.byteLength === "function"
     ? gBuffer
     : undefined;
-const ENCODE_SCRATCH_BUF = FAST_BUFFER
-    ? FAST_BUFFER.from(ENCODE_SCRATCH.buffer, 0, ENCODE_SCRATCH.byteLength)
+const rawScratchBuf = rawFastBuffer
+    ? rawFastBuffer.from(ENCODE_SCRATCH.buffer, 0, ENCODE_SCRATCH.byteLength)
     : undefined;
+const FAST_BUFFER = rawScratchBuf && typeof rawScratchBuf.write === "function" ? rawFastBuffer : undefined;
+const ENCODE_SCRATCH_BUF = FAST_BUFFER ? rawScratchBuf : undefined;
 const HAS_AB_TRANSFER = typeof ArrayBuffer.prototype.transfer === "function";
 // Lowercase hex ASCII codes for \u00xx / \udxxx JSON escapes.
 const HEX_ASCII = new Uint8Array(16);
@@ -25,9 +27,75 @@ let cachedStreamStrKey = "";
 let cachedStreamPrefixStr = '{"stream":"","sequence":';
 let cachedStreamBytesKey = "";
 let cachedStreamPrefixBytes = UTF8_ENCODER.encode('{"stream":"","sequence":');
-// Deterministic, linear-time (zero-backtracking) regex for canonical wire frames with
-// unescaped string payloads: {"stream":"...","sequence":N[,"cursor":M],"data":"..."}
-const CANONICAL_STR_FRAME_RE = /^\{"stream":"([^\x00-\x1f"\\]+)","sequence":([1-9]\d*)(?:,"cursor":([1-9]\d*))?,"data":"([^\x00-\x1f"\\]*)"\}$/;
+// SIMD boolean check (zero RegExpExecArray allocation) for characters requiring JSON escaping.
+const HAS_JSON_ESCAPE_OR_CTRL_RE = /[\x00-\x1f"\\]/;
+// Zero-allocation canonical fast path helper for decodeFrameLine:
+// {"stream":"<plain>","sequence":<safeInt>[,"cursor":<safeInt>],"data":"<plain>"}
+function tryDecodeCanonicalStringFrame(line, len) {
+    // Minimum valid: {"stream":"a","sequence":1,"data":""} (len 37)
+    if (!line.startsWith('{"stream":"'))
+        return undefined;
+    const streamEnd = line.indexOf('","sequence":', 11);
+    if (streamEnd <= 11)
+        return undefined;
+    const stream = line.slice(11, streamEnd);
+    if (HAS_JSON_ESCAPE_OR_CTRL_RE.test(stream))
+        return undefined;
+    let i = streamEnd + 13;
+    const seqStart = i;
+    if (i >= len)
+        return undefined;
+    const firstSeq = line.charCodeAt(i);
+    if (firstSeq < 49 || firstSeq > 57)
+        return undefined; // must be '1'..'9'
+    let sequence = firstSeq - 48;
+    i++;
+    while (i < len) {
+        const c = line.charCodeAt(i);
+        if (c >= 48 && c <= 57) {
+            sequence = sequence * 10 + (c - 48);
+            i++;
+        }
+        else
+            break;
+    }
+    if (i - seqStart > 16 || !Number.isSafeInteger(sequence))
+        return undefined;
+    let cursor;
+    if (line.charCodeAt(i + 2) === 99 && line.startsWith(',"cursor":', i)) {
+        i += 10;
+        if (i >= len)
+            return undefined;
+        const curStart = i;
+        const firstCur = line.charCodeAt(i);
+        if (firstCur < 49 || firstCur > 57)
+            return undefined;
+        let curVal = firstCur - 48;
+        i++;
+        while (i < len) {
+            const c = line.charCodeAt(i);
+            if (c >= 48 && c <= 57) {
+                curVal = curVal * 10 + (c - 48);
+                i++;
+            }
+            else
+                break;
+        }
+        if (i - curStart > 16 || !Number.isSafeInteger(curVal))
+            return undefined;
+        cursor = curVal;
+    }
+    if (!line.startsWith(',"data":"', i))
+        return undefined;
+    const dataStart = i + 9;
+    const dataEnd = len - 2;
+    if (dataStart > dataEnd)
+        return undefined;
+    const data = dataStart === dataEnd ? "" : line.slice(dataStart, dataEnd);
+    if (data.length > 0 && HAS_JSON_ESCAPE_OR_CTRL_RE.test(data))
+        return undefined;
+    return cursor === undefined ? { stream, sequence, data } : { stream, sequence, cursor, data };
+}
 function hasPrototypeEnumerableKeys() {
     for (const _ in Object.prototype)
         return true;
@@ -416,20 +484,9 @@ export function decodeFrameLine(line) {
         line.charCodeAt(len - 1) === 125 &&
         line.charCodeAt(len - 2) === 34 &&
         line.charCodeAt(0) === 123) {
-        const match = CANONICAL_STR_FRAME_RE.exec(line);
-        if (match !== null) {
-            const sequence = +match[2];
-            if (Number.isSafeInteger(sequence)) {
-                const cursorStr = match[3];
-                if (cursorStr === undefined) {
-                    return { stream: match[1], sequence, data: match[4] };
-                }
-                const cursor = +cursorStr;
-                if (Number.isSafeInteger(cursor)) {
-                    return { stream: match[1], sequence, cursor, data: match[4] };
-                }
-            }
-        }
+        const fast = tryDecodeCanonicalStringFrame(line, len);
+        if (fast !== undefined)
+            return fast;
     }
     let value;
     try {

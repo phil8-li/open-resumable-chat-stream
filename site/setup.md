@@ -40,7 +40,7 @@ git diff --exit-code -- dist
 
 Expected results:
 - `npm run typecheck`: 0 errors
-- `npm test`: 36 passing tests, 0 failures
+- `npm test`: 70 passing tests, 0 failures
 - `sh test-pack.sh`: offline tarball install passes strict NodeNext typechecks and runtime checks for root, `/decoder`, `/sequence`, `/replay`, and `/multiplexer`
 
 ## Step 3: Minimal host integration (resumable async reader)

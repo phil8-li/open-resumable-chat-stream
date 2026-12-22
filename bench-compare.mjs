@@ -12,6 +12,15 @@ const DEFAULT_RUNS = 11
 const DEFAULT_WARMUP = 2
 const MIB = 1024 * 1024
 
+export const BENCH_GROUPS = Object.freeze([
+  "reconnects",
+  "encode",
+  "decode",
+  "replay",
+  "mux",
+  "resumable",
+])
+
 function createRng(seedInput) {
   let state = (Number(seedInput) >>> 0) || 1
   return {
@@ -20,17 +29,45 @@ function createRng(seedInput) {
       return state
     },
     int(limit) {
-      return this.next() % limit
+      return Math.floor((this.next() / 0x100000000) * limit)
     },
   }
 }
 
-function sha256Hex(bytes) {
-  return createHash("sha256").update(bytes).digest("hex")
+function parseStrictInt(raw, flagName, minValue) {
+  if (raw === undefined || raw.startsWith("--")) {
+    throw new Error(`Missing value for ${flagName}`)
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`Invalid integer for ${flagName}: ${raw}`)
+  }
+  const value = Number.parseInt(raw, 10)
+  if (!Number.isSafeInteger(value) || value < minValue) {
+    throw new Error(`Invalid ${flagName}: ${raw} (expected integer >= ${minValue})`)
+  }
+  return value
 }
 
-function getRssMiB() {
-  return process.memoryUsage().rss / MIB
+function parseStrictSeed(raw) {
+  if (raw === undefined || raw.startsWith("--")) {
+    throw new Error("Missing value for --seed")
+  }
+  let parsed
+  if (/^0[xX][0-9a-fA-F]+$/.test(raw)) {
+    parsed = Number.parseInt(raw.slice(2), 16)
+  } else if (/^\d+$/.test(raw)) {
+    parsed = Number.parseInt(raw, 10)
+  } else {
+    throw new Error(`Invalid --seed value: ${raw} (expected non-negative decimal or 0x hex)`)
+  }
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(`Invalid --seed value: ${raw}`)
+  }
+  return parsed >>> 0
+}
+
+function sha256Hex(bytes) {
+  return createHash("sha256").update(bytes).digest("hex")
 }
 
 function getMaxRssMiB() {
@@ -38,19 +75,79 @@ function getMaxRssMiB() {
   return process.platform === "darwin" ? raw / MIB : raw / 1024
 }
 
-function getHeapMiB() {
-  return process.memoryUsage().heapUsed / MIB
-}
-
-function getArrayBuffersMiB() {
-  return process.memoryUsage().arrayBuffers / MIB
-}
-
 function maybeGc() {
   if (typeof globalThis.gc === "function") {
     globalThis.gc()
     globalThis.gc()
   }
+}
+
+function createMemorySampler() {
+  const start = process.memoryUsage()
+  const beforeHeap = start.heapUsed / MIB
+  const beforeAb = start.arrayBuffers / MIB
+  return {
+    beforeHeap,
+    beforeAb,
+    peakHeap: beforeHeap,
+    peakAb: beforeAb,
+    sample() {
+      const m = process.memoryUsage()
+      const h = m.heapUsed / MIB
+      const ab = m.arrayBuffers / MIB
+      if (h > this.peakHeap) this.peakHeap = h
+      if (ab > this.peakAb) this.peakAb = ab
+    },
+    finish(frames, elapsedMs, extra = {}) {
+      this.sample()
+      const end = process.memoryUsage()
+      return {
+        frames,
+        elapsedMs,
+        peakHeapMiB: this.peakHeap,
+        deltaHeapMiB: Math.max(0, this.peakHeap - this.beforeHeap),
+        peakArrayBuffersMiB: this.peakAb,
+        deltaArrayBuffersMiB: Math.max(0, this.peakAb - this.beforeAb),
+        rssMiB: end.rss / MIB,
+        maxRssMiB: getMaxRssMiB(),
+        ...extra,
+      }
+    },
+  }
+}
+
+function encodeBatchCompat(mod, frames) {
+  if (typeof mod.encodeBatch === "function") {
+    return mod.encodeBatch(frames)
+  }
+  const parts = []
+  for (const frame of frames) parts.push(mod.encode(frame))
+  return Buffer.concat(parts)
+}
+
+// Neutral NDJSON fixture encoders (independent of baseline/candidate `encode` implementations).
+function encodeNeutralFrameLine(frame) {
+  return frame.cursor === undefined
+    ? `{"stream":${JSON.stringify(frame.stream)},"sequence":${frame.sequence},"data":${JSON.stringify(frame.data)}}`
+    : `{"stream":${JSON.stringify(frame.stream)},"sequence":${frame.sequence},"cursor":${frame.cursor},"data":${JSON.stringify(frame.data)}}`
+}
+
+function encodeNeutralFrame(frame) {
+  return Buffer.from(`${encodeNeutralFrameLine(frame)}\n`, "utf8")
+}
+
+function encodeNeutralNdjson(frames) {
+  const chunkSize = 8192
+  const parts = []
+  for (let start = 0; start < frames.length; start += chunkSize) {
+    const end = Math.min(frames.length, start + chunkSize)
+    const lines = new Array(end - start)
+    for (let i = start; i < end; i++) {
+      lines[i - start] = encodeNeutralFrameLine(frames[i])
+    }
+    parts.push(Buffer.from(`${lines.join("\n")}\n`, "utf8"))
+  }
+  return parts.length === 1 ? parts[0] : Buffer.concat(parts)
 }
 
 function resolveTarget(inputPath) {
@@ -125,7 +222,7 @@ function measureArtifactSizes(repoDir) {
 }
 
 // ============================================================================
-// Benchmark Suite (runs inside isolated child process `--worker --mode bench`)
+// Isolated Benchmark Groups (`--worker --mode bench --group <name>`)
 // ============================================================================
 
 const benchMessage = (seq) => `Message ${seq}: 雨 🌍`
@@ -147,62 +244,9 @@ function buildChunks(wire, mode, seed) {
   return chunks
 }
 
-async function jitWarmup(mod) {
-  const count = 1_000
-  const frames = new Array(count)
-  for (let i = 0; i < count; i++) {
-    frames[i] = { stream: "warm", sequence: i + 1, cursor: (i + 1) * 3, data: benchMessage(i + 1) }
-  }
-  const single = frames.map((f) => mod.encode(f))
-  const wire = typeof mod.encodeBatch === "function" ? mod.encodeBatch(frames) : Buffer.concat(single)
-  const chunks = buildChunks(wire, "random", DEFAULT_SEED)
-
-  const d = new mod.ChatNdjsonDecoder()
-  if (typeof d.pushEach === "function") {
-    for (const c of chunks) d.pushEach(c, () => {})
-    d.finishEach(() => {})
-  } else {
-    for (const c of chunks) for (const _ of d.push(c)) {}
-    for (const _ of d.finish()) {}
-  }
-
-  const r = mod.reader({ stream: "warm", afterSequence: 0 }, String)
-  for (const c of chunks) r.push(c, () => {})
-  r.finish(() => {})
-
-  const rb = mod.createReplayBuffer({ stream: "warm", maxFrames: 128 })
-  for (let i = 0; i < 200; i++) rb.append(benchMessage(i + 1), i + 1)
-  rb.replayAfter(100)
-
-  const mux = mod.createStreamMultiplexer({ parse: String, maxStreams: 16 })
-  mux.push(wire, (del) => del.ack())
-  mux.finish((del) => del.ack())
-
-  const rs = mod.readResumableFrames(
-    async function* () {
-      for (const c of chunks) yield c
-    },
-    { cursor: { stream: "warm", afterSequence: 0 }, parse: String },
-  )
-  for await (const { ack } of rs) ack()
-
-  const rf = mod.readFrames(
-    (async function* () {
-      for (const c of chunks) yield c
-    })(),
-    { cursor: { stream: "warm", afterSequence: 0 }, parse: String },
-  )
-  for await (const { ack } of rf) ack()
-}
-
-async function bench10kReconnects(mod, seed, useBatch) {
-  maybeGc()
-  const beforeHeap = getHeapMiB()
-  let peakHeap = beforeHeap
-  let peakAb = getArrayBuffersMiB()
-
+async function run10kReconnectsOnce(mod, seed, useBatch, count, measure) {
+  const sampler = measure ? createMemorySampler() : null
   const rng = createRng(seed)
-  const count = 10_000
   const disconnect = new Error("synthetic disconnect")
   const frameObj = (sequence) => ({
     stream: "bench",
@@ -215,10 +259,10 @@ async function bench10kReconnects(mod, seed, useBatch) {
   async function* connection(after) {
     const end = Math.min(count, after + 300 + rng.int(500))
     let bytes
-    if (useBatch && typeof mod.encodeBatch === "function") {
+    if (useBatch) {
       const batch = []
       for (let i = Math.max(1, after); i <= end; i++) batch.push(frameObj(i))
-      const mainBytes = mod.encodeBatch(batch)
+      const mainBytes = encodeBatchCompat(mod, batch)
       if (end !== count) {
         const partial = record(end + 1).subarray(0, 1 + rng.int(40))
         bytes = Buffer.concat([mainBytes, partial])
@@ -242,7 +286,8 @@ async function bench10kReconnects(mod, seed, useBatch) {
   let cursor = { stream: "bench", afterSequence: 0 }
   let delivered = 0
   let failedAt
-  const recoveries = []
+  let recoveryCount = 0
+  let recoverySum = 0
   const t0 = performance.now()
 
   while (cursor.afterSequence < count) {
@@ -251,18 +296,16 @@ async function bench10kReconnects(mod, seed, useBatch) {
         cursor,
         parse: String,
       })) {
-        assert.equal(frame.sequence, ++delivered)
+        if (frame.sequence !== ++delivered) {
+          throw new Error(`reconnects sequence mismatch: got ${frame.sequence}, expected ${delivered}`)
+        }
         cursor = ack()
         if (failedAt !== undefined) {
-          recoveries.push(performance.now() - failedAt)
+          recoverySum += performance.now() - failedAt
+          recoveryCount++
           failedAt = undefined
         }
-        if (delivered % 250 === 0) {
-          const h = getHeapMiB()
-          if (h > peakHeap) peakHeap = h
-          const ab = getArrayBuffersMiB()
-          if (ab > peakAb) peakAb = ab
-        }
+        if (sampler && (delivered & 255) === 0) sampler.sample()
       }
     } catch (err) {
       if (err !== disconnect) throw err
@@ -270,243 +313,200 @@ async function bench10kReconnects(mod, seed, useBatch) {
     }
   }
   const elapsedMs = performance.now() - t0
-  const endHeap = getHeapMiB()
-  if (endHeap > peakHeap) peakHeap = endHeap
-  peakAb = Math.max(peakAb, getArrayBuffersMiB())
-  assert.equal(delivered, count)
+  if (delivered !== count) {
+    throw new Error(`reconnects delivered ${delivered}, expected ${count}`)
+  }
+  if (!sampler) return null
+  return sampler.finish(count, elapsedMs, {
+    reconnects: recoveryCount,
+    meanRecoveryMs: recoverySum / Math.max(1, recoveryCount),
+  })
+}
 
-  return {
-    frames: count,
-    elapsedMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    peakArrayBuffersMiB: peakAb,
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
-    reconnects: recoveries.length,
-    meanRecoveryMs: recoveries.reduce((a, b) => a + b, 0) / Math.max(1, recoveries.length),
+async function benchGroupReconnects(mod, seed) {
+  // Scale-matched untimed warmup of both same-API and batch paths.
+  await run10kReconnectsOnce(mod, seed, false, 10_000, false)
+  maybeGc()
+  const reconnects_10k_same_api = await run10kReconnectsOnce(mod, seed, false, 10_000, true)
+
+  await run10kReconnectsOnce(mod, seed, true, 10_000, false)
+  maybeGc()
+  const reconnects_10k_batch = await run10kReconnectsOnce(mod, seed, true, 10_000, true)
+
+  return { reconnects_10k_same_api, reconnects_10k_batch }
+}
+
+function benchGroupEncode(mod) {
+  const count = 200_000
+  const warmCount = 50_000
+  const frames = new Array(count)
+  for (let i = 0; i < count; i++) {
+    frames[i] = { stream: "high", sequence: i + 1, cursor: (i + 1) * 3, data: benchMessage(i + 1) }
+  }
+  const warmFrames = frames.slice(0, warmCount)
+
+  // Run encodeBatch BEFORE encode_200k so encodeBatch RSS is unaffected by 200k individual Uint8Array allocs.
+  let warmWire = encodeBatchCompat(mod, warmFrames)
+  if (warmWire.byteLength === 0) throw new Error("encodeBatch warmup failed")
+  warmWire = null
+  maybeGc()
+
+  const batchSampler = createMemorySampler()
+  let t0 = performance.now()
+  let batchWire = encodeBatchCompat(mod, frames)
+  const batchMs = performance.now() - t0
+  if (batchWire.byteLength === 0) throw new Error("encodeBatch produced empty output")
+  const encodeBatch_200k = batchSampler.finish(count, batchMs)
+  batchWire = null
+
+  // Scale-matched warmup for single-frame encode()
+  {
+    const wOut = new Array(warmCount)
+    for (let i = 0; i < warmCount; i++) wOut[i] = mod.encode(warmFrames[i])
+    if (wOut[warmCount - 1].byteLength === 0) throw new Error("encode warmup failed")
+  }
+  maybeGc()
+
+  const singleSampler = createMemorySampler()
+  t0 = performance.now()
+  let outSingle = new Array(count)
+  for (let i = 0; i < count; i++) {
+    outSingle[i] = mod.encode(frames[i])
+    if ((i & 16383) === 0) singleSampler.sample()
+  }
+  let wireSingle = Buffer.concat(outSingle)
+  const encodeMs = performance.now() - t0
+  if (wireSingle.byteLength === 0) throw new Error("encode produced empty output")
+  const encode_200k = singleSampler.finish(count, encodeMs)
+  outSingle = null
+  wireSingle = null
+
+  return { encode_200k, encodeBatch_200k }
+}
+
+function runDecoderPass(mod, chunks, expectedCount, sampler) {
+  const d = new mod.ChatNdjsonDecoder()
+  let lines = 0
+  if (typeof d.pushEach === "function") {
+    const onLine = () => {
+      lines++
+    }
+    const sampleMask = chunks.length > 4096 ? 16383 : 127
+    for (let i = 0; i < chunks.length; i++) {
+      d.pushEach(chunks[i], onLine)
+      if (sampler && (i & sampleMask) === 0) sampler.sample()
+    }
+    d.finishEach(onLine)
+  } else {
+    const sampleMask = chunks.length > 4096 ? 16383 : 127
+    for (let i = 0; i < chunks.length; i++) {
+      for (const _ of d.push(chunks[i])) lines++
+      if (sampler && (i & sampleMask) === 0) sampler.sample()
+    }
+    for (const _ of d.finish()) lines++
+  }
+  if (lines !== expectedCount) {
+    throw new Error(`decoder emitted ${lines} lines, expected ${expectedCount}`)
   }
 }
 
-function bench200kSuite(mod, seed) {
+function runReaderPass(mod, chunks, expectedCount, sampler) {
+  const r = mod.reader({ stream: "high", afterSequence: 0 }, String)
+  let delivered = 0
+  const accept = () => {
+    delivered++
+  }
+  const sampleMask = chunks.length > 4096 ? 16383 : 127
+  for (let i = 0; i < chunks.length; i++) {
+    r.push(chunks[i], accept)
+    if (sampler && (i & sampleMask) === 0) sampler.sample()
+  }
+  r.finish(accept)
+  if (delivered !== expectedCount || r.cursor().afterSequence !== expectedCount) {
+    throw new Error(`reader delivered ${delivered}/${r.cursor().afterSequence}, expected ${expectedCount}`)
+  }
+}
+
+function benchGroupDecode(mod, seed) {
   const count = 200_000
+  const warmCount = 50_000
   let frames = new Array(count)
   for (let i = 0; i < count; i++) {
     frames[i] = { stream: "high", sequence: i + 1, cursor: (i + 1) * 3, data: benchMessage(i + 1) }
   }
-
-  // 2a. encode()
-  maybeGc()
-  let beforeHeap = getHeapMiB()
-  let peakHeap = beforeHeap
-  let peakAb = getArrayBuffersMiB()
-  let t0 = performance.now()
-  let outSingle = new Array(count)
-  for (let i = 0; i < count; i++) {
-    outSingle[i] = mod.encode(frames[i])
-    if ((i & 16383) === 0) {
-      peakHeap = Math.max(peakHeap, getHeapMiB())
-      peakAb = Math.max(peakAb, getArrayBuffersMiB())
-    }
-  }
-  let wireSingle = Buffer.concat(outSingle)
-  const encodeMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-  peakAb = Math.max(peakAb, getArrayBuffersMiB())
-  const encodeMetric = {
-    frames: count,
-    elapsedMs: encodeMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    peakArrayBuffersMiB: peakAb,
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
-  }
-  outSingle = null
-  wireSingle = null
-
-  // 2b. encodeBatch()
-  maybeGc()
-  beforeHeap = getHeapMiB()
-  peakHeap = beforeHeap
-  peakAb = getArrayBuffersMiB()
-  t0 = performance.now()
-  let wire = mod.encodeBatch(frames)
-  const encodeBatchMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-  peakAb = Math.max(peakAb, getArrayBuffersMiB())
-  const encodeBatchMetric = {
-    frames: count,
-    elapsedMs: encodeBatchMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    peakArrayBuffersMiB: peakAb,
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
-  }
-
-  // Release 200k Frame objects before decode/reader benchmarks so their heap is isolated.
+  // Neutral fixture encoding — independent of baseline/candidate encoder.
+  const wire = encodeNeutralNdjson(frames)
+  const warmWire = encodeNeutralNdjson(frames.slice(0, warmCount))
   frames = null
+
   const netChunks = buildChunks(wire, "16kb", seed)
   const randomChunks = buildChunks(wire, "random", seed)
+  const warmNetChunks = buildChunks(warmWire, "16kb", seed)
+  const warmRandomChunks = buildChunks(warmWire, "random", seed)
 
-  // 2c. ChatNdjsonDecoder 16k
+  // Warm up BOTH 16 KiB and random chunks for decoder before measuring either.
+  runDecoderPass(mod, warmNetChunks, warmCount, null)
+  runDecoderPass(mod, warmRandomChunks, warmCount, null)
+
   maybeGc()
-  beforeHeap = getHeapMiB()
-  peakHeap = beforeHeap
-  peakAb = getArrayBuffersMiB()
-  t0 = performance.now()
-  {
-    const d = new mod.ChatNdjsonDecoder()
-    let lines = 0
-    if (typeof d.pushEach === "function") {
-      const onLine = () => {
-        lines++
-      }
-      for (let i = 0; i < netChunks.length; i++) d.pushEach(netChunks[i], onLine)
-      d.finishEach(onLine)
-    } else {
-      for (let i = 0; i < netChunks.length; i++) for (const _ of d.push(netChunks[i])) lines++
-      for (const _ of d.finish()) lines++
-    }
-    assert.equal(lines, count)
-  }
-  const dec16kMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-  peakAb = Math.max(peakAb, getArrayBuffersMiB())
-  const dec16kMetric = {
-    frames: count,
-    elapsedMs: dec16kMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    peakArrayBuffersMiB: peakAb,
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
-  }
+  let sampler = createMemorySampler()
+  let t0 = performance.now()
+  runDecoderPass(mod, netChunks, count, sampler)
+  const decoder_16k_200k = sampler.finish(count, performance.now() - t0)
 
-  // 2d. ChatNdjsonDecoder random splits
   maybeGc()
-  beforeHeap = getHeapMiB()
-  peakHeap = beforeHeap
-  peakAb = getArrayBuffersMiB()
+  sampler = createMemorySampler()
   t0 = performance.now()
-  {
-    const d = new mod.ChatNdjsonDecoder()
-    let lines = 0
-    if (typeof d.pushEach === "function") {
-      const onLine = () => {
-        lines++
-      }
-      for (let i = 0; i < randomChunks.length; i++) {
-        d.pushEach(randomChunks[i], onLine)
-        if ((i & 16383) === 0) peakHeap = Math.max(peakHeap, getHeapMiB())
-      }
-      d.finishEach(onLine)
-    } else {
-      for (let i = 0; i < randomChunks.length; i++) for (const _ of d.push(randomChunks[i])) lines++
-      for (const _ of d.finish()) lines++
-    }
-    assert.equal(lines, count)
-  }
-  const decRandomMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-  peakAb = Math.max(peakAb, getArrayBuffersMiB())
-  const decRandomMetric = {
-    frames: count,
-    elapsedMs: decRandomMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    peakArrayBuffersMiB: peakAb,
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
-  }
+  runDecoderPass(mod, randomChunks, count, sampler)
+  const decoder_random_200k = sampler.finish(count, performance.now() - t0)
 
-  // 2e. reader() 16k
+  // Warm up BOTH 16 KiB and random chunks for reader() before measuring either.
+  runReaderPass(mod, warmNetChunks, warmCount, null)
+  runReaderPass(mod, warmRandomChunks, warmCount, null)
+
   maybeGc()
-  beforeHeap = getHeapMiB()
-  peakHeap = beforeHeap
-  peakAb = getArrayBuffersMiB()
+  sampler = createMemorySampler()
   t0 = performance.now()
-  {
-    const r = mod.reader({ stream: "high", afterSequence: 0 }, String)
-    let delivered = 0
-    const accept = () => {
-      delivered++
-    }
-    for (let i = 0; i < netChunks.length; i++) {
-      r.push(netChunks[i], accept)
-      if ((i & 255) === 0) peakHeap = Math.max(peakHeap, getHeapMiB())
-    }
-    r.finish(accept)
-    assert.equal(delivered, count)
-    assert.equal(r.cursor().afterSequence, count)
-  }
-  const reader16kMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-  peakAb = Math.max(peakAb, getArrayBuffersMiB())
-  const reader16kMetric = {
-    frames: count,
-    elapsedMs: reader16kMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    peakArrayBuffersMiB: peakAb,
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
-  }
+  runReaderPass(mod, netChunks, count, sampler)
+  const reader_16k_200k = sampler.finish(count, performance.now() - t0)
 
-  // 2f. reader() random splits
   maybeGc()
-  beforeHeap = getHeapMiB()
-  peakHeap = beforeHeap
-  peakAb = getArrayBuffersMiB()
+  sampler = createMemorySampler()
   t0 = performance.now()
-  {
-    const r = mod.reader({ stream: "high", afterSequence: 0 }, String)
-    let delivered = 0
-    const accept = () => {
-      delivered++
-    }
-    for (let i = 0; i < randomChunks.length; i++) {
-      r.push(randomChunks[i], accept)
-      if ((i & 16383) === 0) peakHeap = Math.max(peakHeap, getHeapMiB())
-    }
-    r.finish(accept)
-    assert.equal(delivered, count)
-    assert.equal(r.cursor().afterSequence, count)
-  }
-  const readerRandomMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-  peakAb = Math.max(peakAb, getArrayBuffersMiB())
-  const readerRandomMetric = {
-    frames: count,
-    elapsedMs: readerRandomMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    peakArrayBuffersMiB: peakAb,
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
-  }
+  runReaderPass(mod, randomChunks, count, sampler)
+  const reader_random_200k = sampler.finish(count, performance.now() - t0)
 
-  wire = null
   return {
-    encode_200k: encodeMetric,
-    encodeBatch_200k: encodeBatchMetric,
-    decoder_16k_200k: dec16kMetric,
-    decoder_random_200k: decRandomMetric,
-    reader_16k_200k: reader16kMetric,
-    reader_random_200k: readerRandomMetric,
+    decoder_16k_200k,
+    decoder_random_200k,
+    reader_16k_200k,
+    reader_random_200k,
   }
 }
 
-function benchReplay50k(mod) {
+function benchGroupReplay(mod) {
   const count = 50_000
   const payloads = new Array(count)
   for (let i = 0; i < count; i++) payloads[i] = benchMessage(i + 1)
 
+  // Scale-matched warmup hitting maxFrames + maxBytes eviction AND 1,000-frame replayAfter.
+  {
+    const warmBuf = mod.createReplayBuffer({
+      stream: "replay-warm",
+      maxFrames: 1024,
+      maxBytes: 256 * 1024,
+    })
+    for (let i = 0; i < 10_000; i++) warmBuf.append(payloads[i], (i + 1) * 2)
+    const warmBatch = Math.min(1000, warmBuf.size)
+    for (let i = 0; i < 5; i++) {
+      const r = warmBuf.replayAfter(10_000 - warmBatch)
+      if (r.gap || r.frames.length !== warmBatch) throw new Error("replay warmup mismatch")
+    }
+  }
+
   // 3a. 50k append + eviction
   maybeGc()
-  let beforeHeap = getHeapMiB()
-  let peakHeap = beforeHeap
+  const appendSampler = createMemorySampler()
   const buf = mod.createReplayBuffer({
     stream: "replay-bench",
     maxFrames: 1024,
@@ -515,26 +515,18 @@ function benchReplay50k(mod) {
   let t0 = performance.now()
   for (let i = 0; i < count; i++) {
     buf.append(payloads[i], (i + 1) * 2)
-    if ((i & 4095) === 0) peakHeap = Math.max(peakHeap, getHeapMiB())
+    if ((i & 4095) === 0) appendSampler.sample()
   }
   const appendMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-  assert.equal(buf.stats().latestSequence, count)
-  assert.ok(buf.stats().totalEvicted > 48_000)
-
-  const appendMetric = {
-    frames: count,
-    elapsedMs: appendMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
+  const bufStats = buf.stats()
+  if (bufStats.latestSequence !== count || bufStats.totalEvicted <= 48_000) {
+    throw new Error(`replay append stats unexpected: latest=${bufStats.latestSequence}, evicted=${bufStats.totalEvicted}`)
   }
+  const replay_append_50k = appendSampler.finish(count, appendMs)
 
   // 3b. 50k replayed frames (50 × 1,000 retained frames)
   maybeGc()
-  beforeHeap = getHeapMiB()
-  peakHeap = beforeHeap
+  const readSampler = createMemorySampler()
   const replayBatchSize = Math.min(1000, buf.size)
   const iterations = Math.ceil(count / replayBatchSize)
   const startAfter = count - replayBatchSize
@@ -542,46 +534,59 @@ function benchReplay50k(mod) {
   t0 = performance.now()
   for (let i = 0; i < iterations; i++) {
     const res = buf.replayAfter(startAfter)
-    assert.equal(res.gap, false)
+    if (res.gap) throw new Error("unexpected replay gap")
     replayedTotal += res.frames.length
-    if ((i & 7) === 0) peakHeap = Math.max(peakHeap, getHeapMiB())
+    if ((i & 3) === 0) readSampler.sample()
   }
   const replayMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
+  const replay_read_50k = readSampler.finish(replayedTotal, replayMs)
 
-  const replayMetric = {
-    frames: replayedTotal,
-    elapsedMs: replayMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
-  }
-
-  return {
-    replay_append_50k: appendMetric,
-    replay_read_50k: replayMetric,
-  }
+  return { replay_append_50k, replay_read_50k }
 }
 
-function benchMultiplex100x1000(mod) {
+function benchGroupMux(mod, seed) {
   const streams = 100
   const perStream = 1_000
+  const warmPerStream = 200
   const total = streams * perStream
-  const frames = new Array(total)
-  let idx = 0
-  for (let seq = 1; seq <= perStream; seq++) {
-    for (let s = 0; s < streams; s++) {
-      frames[idx++] = { stream: `s-${s}`, sequence: seq, cursor: seq * 2, data: `m-${s}-${seq}` }
+  const warmTotal = streams * warmPerStream
+
+  const buildInterleaved = (rowsPerStream) => {
+    const arr = new Array(streams * rowsPerStream)
+    let idx = 0
+    for (let seq = 1; seq <= rowsPerStream; seq++) {
+      for (let s = 0; s < streams; s++) {
+        arr[idx++] = { stream: `s-${s}`, sequence: seq, cursor: seq * 2, data: `m-${s}-${seq}` }
+      }
     }
+    return arr
   }
-  const wire = mod.encodeBatch(frames)
-  const chunks = buildChunks(wire, "16kb", DEFAULT_SEED)
+
+  // Neutral fixture encoding — independent of baseline/candidate encoder.
+  const warmWire = encodeNeutralNdjson(buildInterleaved(warmPerStream))
+  const warmChunks = buildChunks(warmWire, "16kb", seed)
+  const wire = encodeNeutralNdjson(buildInterleaved(perStream))
+  const chunks = buildChunks(wire, "16kb", seed)
+
+  // Scale-matched 100-stream interleaved warmup.
+  {
+    const wm = mod.createStreamMultiplexer({
+      parse: String,
+      maxStreams: streams,
+      maxQueuedFramesPerStream: 8,
+    })
+    let wd = 0
+    const onWarm = (d) => {
+      wd++
+      d.ack()
+    }
+    for (let i = 0; i < warmChunks.length; i++) wm.push(warmChunks[i], onWarm)
+    wm.finish(onWarm)
+    if (wd !== warmTotal) throw new Error(`mux warmup delivered ${wd}, expected ${warmTotal}`)
+  }
 
   maybeGc()
-  const beforeHeap = getHeapMiB()
-  let peakHeap = beforeHeap
-  let peakAb = getArrayBuffersMiB()
+  const sampler = createMemorySampler()
   const t0 = performance.now()
   const mux = mod.createStreamMultiplexer({
     parse: String,
@@ -595,34 +600,25 @@ function benchMultiplex100x1000(mod) {
   }
   for (let i = 0; i < chunks.length; i++) {
     mux.push(chunks[i], onFrame)
-    if ((i & 63) === 0) peakHeap = Math.max(peakHeap, getHeapMiB())
+    if ((i & 31) === 0) sampler.sample()
   }
   mux.finish(onFrame)
   const elapsedMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-  assert.equal(delivered, total)
-  assert.equal(mux.stats().activeStreams, streams)
+  if (delivered !== total || mux.stats().activeStreams !== streams) {
+    throw new Error(`mux mismatch: delivered=${delivered}, active=${mux.stats().activeStreams}`)
+  }
 
   return {
-    frames: total,
-    elapsedMs,
-    peakHeapMiB: peakHeap,
-    deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-    rssMiB: getRssMiB(),
-    maxRssMiB: getMaxRssMiB(),
+    multiplexer_100x1000: sampler.finish(total, elapsedMs),
   }
 }
 
-async function benchResumable50k(mod, seed) {
-  const totalFrames = 50_000
-  const segmentSize = 1_000
-  const numReconnects = totalFrames / segmentSize - 1 // 49 reconnects across 50 segments
+function buildResumableSegments(totalFrames, segmentSize, seed) {
+  const numReconnects = Math.floor(totalFrames / segmentSize) - 1
   const rng = createRng(seed ^ 0xa5a5a5a5)
-
-  // Pre-build all 50 faulted connection segments before timing so protocol time is cleanly isolated.
   const segments = []
   for (let seg = 0; seg <= numReconnects; seg++) {
-    const startSeq = seg === 0 ? 1 : seg * segmentSize - 1 // 2 overlap replay frames on reconnect
+    const startSeq = seg === 0 ? 1 : seg * segmentSize - 1 // 2 overlap frames on reconnect
     const endSeq = Math.min(totalFrames, (seg + 1) * segmentSize)
     const batch = []
     for (let seq = startSeq; seq <= endSeq; seq++) {
@@ -633,10 +629,10 @@ async function benchResumable50k(mod, seed) {
         data: benchMessage(seq),
       })
     }
-    const parts = [Buffer.from("\n"), mod.encodeBatch(batch)]
+    const parts = [Buffer.from("\n"), encodeNeutralNdjson(batch)]
     const hasDisconnect = seg < numReconnects
     if (hasDisconnect) {
-      const partial = mod.encode({
+      const partial = encodeNeutralFrame({
         stream: "resumable-50k",
         sequence: endSeq + 1,
         cursor: (endSeq + 1) * 2,
@@ -653,11 +649,10 @@ async function benchResumable50k(mod, seed) {
     }
     segments.push({ chunks, hasDisconnect })
   }
+  return { segments, numReconnects }
+}
 
-  maybeGc()
-  const beforeHeap = getHeapMiB()
-  let peakHeap = beforeHeap
-  let peakAb = getArrayBuffersMiB()
+async function runResumablePass(mod, totalFrames, segments, numReconnects, sampler) {
   let attempt = 0
   let transportWaitMs = 0
   const disconnectErr = new Error("synthetic resumable disconnect")
@@ -683,56 +678,55 @@ async function benchResumable50k(mod, seed) {
   let delivered = 0
   const t0 = performance.now()
   for await (const { frame, ack } of stream) {
-    assert.equal(frame.sequence, ++delivered)
+    if (frame.sequence !== ++delivered) {
+      throw new Error(`resumable sequence mismatch: got ${frame.sequence}, expected ${delivered}`)
+    }
     ack()
-    if ((delivered & 4095) === 0) peakHeap = Math.max(peakHeap, getHeapMiB())
+    if (sampler && (delivered & 2047) === 0) sampler.sample()
   }
   const totalMs = performance.now() - t0
-  peakHeap = Math.max(peakHeap, getHeapMiB())
-
   const st = stream.stats()
-  assert.equal(delivered, totalFrames)
-  assert.equal(st.reconnects, numReconnects)
-  assert.equal(st.bufferedBytes, 0)
-  assert.ok(st.duplicatesSuppressed >= numReconnects)
-
-  const protocolMs = Math.max(0.01, totalMs - transportWaitMs)
-  return {
-    resumable_50k_protocol: {
-      frames: totalFrames,
-      elapsedMs: protocolMs,
-      transportWaitMs,
-      totalWallMs: totalMs,
-      peakHeapMiB: peakHeap,
-      deltaHeapMiB: Math.max(0, peakHeap - beforeHeap),
-      rssMiB: getRssMiB(),
-      maxRssMiB: getMaxRssMiB(),
-    },
+  if (delivered !== totalFrames || st.reconnects !== numReconnects || st.bufferedBytes !== 0) {
+    throw new Error(`resumable stats mismatch: delivered=${delivered}, reconnects=${st.reconnects}, buf=${st.bufferedBytes}`)
   }
+  if (numReconnects > 0 && st.duplicatesSuppressed < numReconnects) {
+    throw new Error(`resumable overlap dedup mismatch: suppressed=${st.duplicatesSuppressed}`)
+  }
+  if (!sampler) return null
+  const protocolMs = Math.max(0.01, totalMs - transportWaitMs)
+  return sampler.finish(totalFrames, protocolMs, {
+    transportWaitMs,
+    totalWallMs: totalMs,
+  })
 }
 
-async function runBenchWorker(targetEntry, seed) {
-  const mod = await import(pathToFileURL(targetEntry).href)
-  await jitWarmup(mod)
+async function benchGroupResumable(mod, seed) {
+  // Neutral pre-built segments for both warmup (10k / 9 reconnects) and timed (50k / 49 reconnects).
+  const warm = buildResumableSegments(10_000, 1_000, seed)
+  await runResumablePass(mod, 10_000, warm.segments, warm.numReconnects, null)
 
-  const r10kSame = await bench10kReconnects(mod, seed, false)
-  const r10kBatch = await bench10kReconnects(mod, seed, true)
-  const suite200k = bench200kSuite(mod, seed)
-  const replay50k = benchReplay50k(mod)
-  const mux100k = benchMultiplex100x1000(mod)
-  const resumable50k = await benchResumable50k(mod, seed)
+  const main = buildResumableSegments(50_000, 1_000, seed)
+  maybeGc()
+  const sampler = createMemorySampler()
+  const resumable_50k_protocol = await runResumablePass(mod, 50_000, main.segments, main.numReconnects, sampler)
+  return { resumable_50k_protocol }
+}
+
+async function runBenchWorker(targetEntry, seed, group) {
+  const mod = await import(pathToFileURL(targetEntry).href)
+  let metrics
+  if (group === "reconnects") metrics = await benchGroupReconnects(mod, seed)
+  else if (group === "encode") metrics = benchGroupEncode(mod)
+  else if (group === "decode") metrics = benchGroupDecode(mod, seed)
+  else if (group === "replay") metrics = benchGroupReplay(mod)
+  else if (group === "mux") metrics = benchGroupMux(mod, seed)
+  else if (group === "resumable") metrics = await benchGroupResumable(mod, seed)
+  else throw new Error(`Unknown benchmark group: ${group}`)
 
   return {
-    metrics: {
-      reconnects_10k_same_api: r10kSame,
-      reconnects_10k_batch: r10kBatch,
-      ...suite200k,
-      ...replay50k,
-      multiplexer_100x1000: mux100k,
-      ...resumable50k,
-    },
+    group,
+    metrics,
     processMaxRssMiB: getMaxRssMiB(),
-    processEndRssMiB: getRssMiB(),
   }
 }
 
@@ -754,7 +748,8 @@ async function runParityWorker(targetEntry, seed) {
   const mod = await import(pathToFileURL(targetEntry).href)
   const rng = createRng(seed)
 
-  // 1. Wire encode & encodeBatch byte-for-byte parity (incl. special chars, UTF-8, toJSON)
+  // 1. Wire encode & encodeBatch byte-for-byte parity
+  //    (special escapes, UTF-8, lone surrogates, -0, NaN, Infinity, toJSON)
   const specialFrames = [
     { stream: "p", sequence: 1, data: 'hello "quoted" \\ backslash \n\r\t\b\f \u0000 \u001f' },
     { stream: "p", sequence: 2, cursor: 10, data: "UTF-8: 雨 🌍 👨‍👩‍👧‍👦 café 東京" },
@@ -772,6 +767,13 @@ async function runParityWorker(targetEntry, seed) {
     { stream: "p", sequence: 5, data: 42 },
     { stream: "p", sequence: 6, data: false },
     { stream: "p", sequence: 7, data: null },
+    { stream: "p", sequence: 8, data: "\uD800" },
+    { stream: "p", sequence: 9, data: "\uDFFF" },
+    { stream: "p", sequence: 10, data: "pre\uD800mid\uDFFFpost" },
+    { stream: "p", sequence: 11, data: -0 },
+    { stream: "p", sequence: 12, data: Number.NaN },
+    { stream: "p", sequence: 13, data: Number.POSITIVE_INFINITY },
+    { stream: "p", sequence: 14, data: Number.NEGATIVE_INFINITY },
   ]
   const encodedSingles = specialFrames.map((f) => {
     const b = mod.encode(f)
@@ -780,7 +782,7 @@ async function runParityWorker(targetEntry, seed) {
     assert.equal(Object.getPrototypeOf(b), Uint8Array.prototype)
     return b
   })
-  const encodedBatch = mod.encodeBatch(specialFrames)
+  const encodedBatch = encodeBatchCompat(mod, specialFrames)
   assert.equal(encodedBatch.byteOffset, 0)
   assert.equal(encodedBatch.buffer.byteLength, encodedBatch.byteLength)
   assert.equal(Object.getPrototypeOf(encodedBatch), Uint8Array.prototype)
@@ -809,16 +811,15 @@ async function runParityWorker(targetEntry, seed) {
       const startSeq = attempt > 1 && cursor.afterSequence > 0 ? Math.max(1, cursor.afterSequence - 1) : 1
       const parts = [Buffer.from("\n  \n")]
       for (let seq = startSeq; seq <= nextCut; seq++) {
-        parts.push(mod.encode(parityFrames[seq - 1]))
+        parts.push(encodeNeutralFrame(parityFrames[seq - 1]))
         if (seq % 11 === 0) parts.push(Buffer.from("\r\n\n"))
       }
       if (willDrop) {
-        const nextRec = mod.encode(parityFrames[nextCut])
+        const nextRec = encodeNeutralFrame(parityFrames[nextCut])
         parts.push(nextRec.subarray(0, 1 + rng.int(nextRec.byteLength - 1)))
         cutPos++
       }
       const wire = Buffer.concat(parts)
-      // Split into tiny 1..19 byte chunks so UTF-8 codepoints are repeatedly cut.
       for (let off = 0; off < wire.byteLength; ) {
         const next = Math.min(wire.byteLength, off + 1 + rng.int(19))
         yield wire.subarray(off, next)
@@ -834,15 +835,53 @@ async function runParityWorker(targetEntry, seed) {
   }
   const rsStats = rs.stats()
 
-  // 3. Sequence gap parity
+  // 3. Synchronous `reader()` parity (split UTF-8, blank lines, duplicates, AND atomic gap failure)
+  const readerDelivered = []
+  const readerWire = Buffer.concat([
+    Buffer.from("\n   \n"),
+    encodeNeutralNdjson(parityFrames.slice(0, 40)),
+    encodeNeutralNdjson(parityFrames.slice(35, 40)), // duplicate replay
+    Buffer.from("\r\n\n"),
+    encodeNeutralNdjson(parityFrames.slice(40, 80)),
+  ])
+  const syncReader = mod.reader({ stream: "parity-main", afterSequence: 0 }, String)
+  const acceptReader = (frame) => {
+    readerDelivered.push(frame)
+  }
+  for (let off = 0; off < readerWire.byteLength; ) {
+    const next = Math.min(readerWire.byteLength, off + 1 + rng.int(17))
+    syncReader.push(readerWire.subarray(off, next), acceptReader)
+    off = next
+  }
+  syncReader.finish(acceptReader)
+  const readerStats = syncReader.stats()
+
+  let readerGapErr = null
+  const gapSyncReader = mod.reader({ stream: "rgap", afterSequence: 0 }, String)
+  const readerGapDelivered = []
+  try {
+    gapSyncReader.push(
+      Buffer.concat([
+        encodeNeutralFrame({ stream: "rgap", sequence: 1, cursor: 5, data: "ok" }),
+        encodeNeutralFrame({ stream: "rgap", sequence: 3, cursor: 15, data: "gap" }),
+      ]),
+      (f) => {
+        readerGapDelivered.push(f)
+      },
+    )
+  } catch (err) {
+    readerGapErr = normalizeError(mod, err)
+  }
+
+  // 4. Sequence gap parity (readFrames)
   const gapDelivered = []
   let gapCursor = { stream: "gap", afterSequence: 0 }
   let gapErr = null
   try {
     const wire = Buffer.concat([
-      mod.encode({ stream: "gap", sequence: 1, cursor: 2, data: "a" }),
-      mod.encode({ stream: "gap", sequence: 2, cursor: 4, data: "b" }),
-      mod.encode({ stream: "gap", sequence: 4, cursor: 8, data: "d" }),
+      encodeNeutralFrame({ stream: "gap", sequence: 1, cursor: 2, data: "a" }),
+      encodeNeutralFrame({ stream: "gap", sequence: 2, cursor: 4, data: "b" }),
+      encodeNeutralFrame({ stream: "gap", sequence: 4, cursor: 8, data: "d" }),
     ])
     const s = mod.readFrames(
       (async function* () {
@@ -859,14 +898,14 @@ async function runParityWorker(targetEntry, seed) {
     gapErr = normalizeError(mod, err)
   }
 
-  // 4. Cursor regression parity
+  // 5. Cursor regression parity
   const regDelivered = []
   let regCursor = { stream: "reg", afterSequence: 0 }
   let regErr = null
   try {
     const wire = Buffer.concat([
-      mod.encode({ stream: "reg", sequence: 1, cursor: 10, data: "a" }),
-      mod.encode({ stream: "reg", sequence: 2, cursor: 9, data: "b" }),
+      encodeNeutralFrame({ stream: "reg", sequence: 1, cursor: 10, data: "a" }),
+      encodeNeutralFrame({ stream: "reg", sequence: 2, cursor: 9, data: "b" }),
     ])
     const s = mod.readFrames(
       (async function* () {
@@ -882,7 +921,7 @@ async function runParityWorker(targetEntry, seed) {
     regErr = normalizeError(mod, err)
   }
 
-  // 5. Malformed wire parity (invalid UTF-8, bad JSON, wrong stream, oversize, BOM strip)
+  // 6. Malformed wire parity (invalid UTF-8, bad JSON, wrong stream, oversize, BOM strip)
   async function runSingleWire(bytes, opts = {}) {
     const out = []
     let cur = { stream: "w", afterSequence: 0 }
@@ -906,40 +945,40 @@ async function runParityWorker(targetEntry, seed) {
 
   const invalidUtf8 = await runSingleWire(
     Buffer.concat([
-      mod.encode({ stream: "w", sequence: 1, data: "ok" }),
+      encodeNeutralFrame({ stream: "w", sequence: 1, data: "ok" }),
       Buffer.from([0xff, 0xfe, 0x0a]),
     ]),
   )
   const badJson = await runSingleWire(
     Buffer.concat([
-      mod.encode({ stream: "w", sequence: 1, data: "ok" }),
+      encodeNeutralFrame({ stream: "w", sequence: 1, data: "ok" }),
       Buffer.from("{bad-json}\n", "utf8"),
     ]),
   )
   const wrongStream = await runSingleWire(
     Buffer.concat([
-      mod.encode({ stream: "w", sequence: 1, data: "ok" }),
-      mod.encode({ stream: "other", sequence: 2, data: "bad" }),
+      encodeNeutralFrame({ stream: "w", sequence: 1, data: "ok" }),
+      encodeNeutralFrame({ stream: "other", sequence: 2, data: "bad" }),
     ]),
   )
   const oversize = await runSingleWire(
-    mod.encode({ stream: "w", sequence: 1, data: "x".repeat(128) }),
+    encodeNeutralFrame({ stream: "w", sequence: 1, data: "x".repeat(128) }),
     { maxBytes: 64 },
   )
   const bomLine = await runSingleWire(
     Buffer.concat([
       Buffer.from([0xef, 0xbb, 0xbf]),
-      mod.encode({ stream: "w", sequence: 1, data: "bom-1" }),
+      encodeNeutralFrame({ stream: "w", sequence: 1, data: "bom-1" }),
       Buffer.from([0xef, 0xbb, 0xbf]),
-      mod.encode({ stream: "w", sequence: 2, data: "bom-2" }),
+      encodeNeutralFrame({ stream: "w", sequence: 2, data: "bom-2" }),
     ]),
   )
 
-  // 6. Slow async ack + queue limit parity (default backpressure: "error")
+  // 7. Slow async ack + queue limit parity (default backpressure: "error")
   const slowDelivered = []
   let slowCursor = { stream: "slow", afterSequence: 0 }
   {
-    const wire = mod.encodeBatch([
+    const wire = encodeNeutralNdjson([
       { stream: "slow", sequence: 1, cursor: 5, data: "s1" },
       { stream: "slow", sequence: 2, cursor: 10, data: "s2" },
       { stream: "slow", sequence: 3, cursor: 15, data: "s3" },
@@ -959,7 +998,7 @@ async function runParityWorker(targetEntry, seed) {
 
   let queueLimitErr = null
   try {
-    const wire = mod.encodeBatch([
+    const wire = encodeNeutralNdjson([
       { stream: "ql", sequence: 1, data: "one" },
       { stream: "ql", sequence: 2, data: "two" },
     ])
@@ -976,7 +1015,7 @@ async function runParityWorker(targetEntry, seed) {
     queueLimitErr = normalizeError(mod, err)
   }
 
-  // 7. Abort parity
+  // 8. Abort parity
   const abortDelivered = []
   let abortCursor = { stream: "ab", afterSequence: 0 }
   const ac = new AbortController()
@@ -985,7 +1024,7 @@ async function runParityWorker(targetEntry, seed) {
   const abortStream = mod.readResumableFrames(
     async function* () {
       for (let i = 1; i <= 5; i++) {
-        yield mod.encode({ stream: "ab", sequence: i, cursor: i * 2, data: `a-${i}` })
+        yield encodeNeutralFrame({ stream: "ab", sequence: i, cursor: i * 2, data: `a-${i}` })
       }
     },
     { cursor: abortCursor, parse: String, maxReconnects: 3, signal: ac.signal },
@@ -1003,7 +1042,7 @@ async function runParityWorker(targetEntry, seed) {
   }
   const abortStats = abortStream.stats()
 
-  // 8. Replay buffer parity (including mutation isolation)
+  // 9. Replay buffer parity (mutation isolation + special primitives: -0, NaN, Infinity, lone surrogates)
   const rb = mod.createReplayBuffer({ stream: "par-rb", maxFrames: 8, maxBytes: 1024 })
   for (let i = 1; i <= 25; i++) {
     const obj = { i, tag: `t-${i}` }
@@ -1014,7 +1053,16 @@ async function runParityWorker(targetEntry, seed) {
   const rbGap = rb.replayAfter(2)
   const rbTail = rb.replayAfter(20)
 
-  // 9. Multiplexer parity
+  const rbEdge = mod.createReplayBuffer({ stream: "par-rb-edge", maxFrames: 16 })
+  const edgeNegZero = rbEdge.append(-0, 1)
+  const edgeNan = rbEdge.append(Number.NaN, 2)
+  const edgeInf = rbEdge.append(Number.POSITIVE_INFINITY, 3)
+  const edgeNegInf = rbEdge.append(Number.NEGATIVE_INFINITY, 4)
+  const edgeSurr1 = rbEdge.append("\uD800", 5)
+  const edgeSurr2 = rbEdge.append("a\uDFFFb", 6)
+  const rbEdgeReplay = rbEdge.replayAfter(0)
+
+  // 10. Multiplexer parity
   const muxFrames = []
   for (let seq = 1; seq <= 20; seq++) {
     for (let s = 0; s < 10; s++) {
@@ -1023,9 +1071,9 @@ async function runParityWorker(targetEntry, seed) {
   }
   const muxWire = Buffer.concat([
     Buffer.from("\n"),
-    mod.encodeBatch(muxFrames.slice(0, 30)),
-    mod.encodeBatch(muxFrames.slice(0, 10)), // duplicate replay
-    mod.encodeBatch(muxFrames.slice(30)),
+    encodeNeutralNdjson(muxFrames.slice(0, 30)),
+    encodeNeutralNdjson(muxFrames.slice(0, 10)), // duplicate replay
+    encodeNeutralNdjson(muxFrames.slice(30)),
   ])
   const mux = mod.createStreamMultiplexer({ parse: String, maxStreams: 10, maxQueuedFramesPerStream: 8 })
   const muxDelivered = []
@@ -1051,6 +1099,15 @@ async function runParityWorker(targetEntry, seed) {
       reconnects: rsStats.reconnects,
       bufferedBytes: rsStats.bufferedBytes,
     },
+    syncReader: {
+      delivered: readerDelivered,
+      finalCursor: syncReader.cursor(),
+      duplicatesSuppressed: readerStats.duplicatesSuppressed,
+      bufferedBytes: readerStats.bufferedBytes,
+      gapDelivered: readerGapDelivered,
+      gapCursor: gapSyncReader.cursor(),
+      gapErr: readerGapErr,
+    },
     gap: { delivered: gapDelivered, cursor: gapCursor, err: gapErr },
     regression: { delivered: regDelivered, cursor: regCursor, err: regErr },
     malformed: { invalidUtf8, badJson, wrongStream, oversize, bomLine },
@@ -1073,6 +1130,16 @@ async function runParityWorker(targetEntry, seed) {
       },
       tailFrames: rbTail.frames,
       tailWireHash: sha256Hex(Buffer.concat(rbTail.encoded)),
+      edgePrimitives: {
+        negZeroIsPositiveZero: Object.is(edgeNegZero.frame.data, 0),
+        nanData: edgeNan.frame.data,
+        infData: edgeInf.frame.data,
+        negInfData: edgeNegInf.frame.data,
+        surr1Data: edgeSurr1.frame.data,
+        surr2Data: edgeSurr2.frame.data,
+        replayWireHash: sha256Hex(Buffer.concat(rbEdgeReplay.encoded)),
+        replayFrames: rbEdgeReplay.frames,
+      },
     },
     multiplexer: {
       deliveredCount: muxDelivered.length,
@@ -1086,19 +1153,27 @@ async function runParityWorker(targetEntry, seed) {
 }
 
 // ============================================================================
-// Orchestrator (alternating child processes + stats + parity comparison)
+// Orchestrator (ABBA per-group isolated child processes + stats + parity)
 // ============================================================================
 
-function spawnWorker(mode, entryFile, seed) {
-  const stdout = execFileSync(
-    process.execPath,
-    ["--expose-gc", SCRIPT_PATH, "--worker", "--mode", mode, "--target", entryFile, "--seed", String(seed)],
-    {
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "inherit"],
-    },
-  )
+function spawnWorker(mode, entryFile, seed, group) {
+  const argv = [
+    "--expose-gc",
+    SCRIPT_PATH,
+    "--worker",
+    "--mode",
+    mode,
+    "--target",
+    entryFile,
+    "--seed",
+    String(seed),
+  ]
+  if (group) argv.push("--group", group)
+  const stdout = execFileSync(process.execPath, argv, {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "inherit"],
+  })
   return JSON.parse(stdout)
 }
 
@@ -1119,12 +1194,13 @@ function pctDelta(cand, base) {
   return +(((cand - base) / base) * 100).toFixed(2)
 }
 
-function summarizeSamples(samples, metricKey) {
-  const rows = samples.map((s) => s.metrics[metricKey])
+function summarizeSamples(rows) {
   const frames = rows[0].frames
   const times = rows.map((r) => r.elapsedMs)
   const peakHeaps = rows.map((r) => r.peakHeapMiB)
   const deltaHeaps = rows.map((r) => r.deltaHeapMiB)
+  const peakAbs = rows.map((r) => r.peakArrayBuffersMiB)
+  const deltaAbs = rows.map((r) => r.deltaArrayBuffersMiB)
   const rsses = rows.map((r) => r.rssMiB)
   const maxRsses = rows.map((r) => r.maxRssMiB)
 
@@ -1142,9 +1218,8 @@ function summarizeSamples(samples, metricKey) {
     p95Fps,
     medianPeakHeapMiB: +median(peakHeaps).toFixed(2),
     medianDeltaHeapMiB: +median(deltaHeaps).toFixed(2),
-    ...(rows[0].peakArrayBuffersMiB !== undefined
-      ? { medianPeakArrayBuffersMiB: +median(rows.map((r) => r.peakArrayBuffersMiB)).toFixed(2) }
-      : {}),
+    medianPeakArrayBuffersMiB: +median(peakAbs).toFixed(2),
+    medianDeltaArrayBuffersMiB: +median(deltaAbs).toFixed(2),
     medianRssMiB: +median(rsses).toFixed(2),
     medianMaxRssMiB: +median(maxRsses).toFixed(2),
   }
@@ -1159,6 +1234,11 @@ function summarizeSamples(samples, metricKey) {
   return summary
 }
 
+function fmtSignedPct(val) {
+  if (val === null || val === undefined) return "n/a"
+  return val >= 0 ? `+${val.toFixed(1)}%` : `${val.toFixed(1)}%`
+}
+
 function formatTable(report) {
   const lines = []
   lines.push(
@@ -1166,31 +1246,32 @@ function formatTable(report) {
   )
   lines.push(`  Baseline:  ${report.targets.baseline}`)
   lines.push(`  Candidate: ${report.targets.candidate}`)
+  lines.push(`  Order:     ${report.config.alternatingOrder}`)
   lines.push(
     `  Parity:    ${report.parity.passed ? "PASSED (100% identical frames, cursors, wire hashes, and error outcomes)" : "FAILED"}`,
   )
   lines.push(
-    `  Artifacts: dist ${report.artifacts.baseline.distTotalBytes}B -> ${report.artifacts.candidate.distTotalBytes}B (${report.artifacts.delta.distBytesDeltaPct ?? 0}%) | .tgz ${report.artifacts.baseline.packedTgzBytes}B -> ${report.artifacts.candidate.packedTgzBytes}B (${report.artifacts.delta.packedTgzDeltaPct ?? 0}%)`,
+    `  Artifacts: dist ${report.artifacts.baseline.distTotalBytes}B -> ${report.artifacts.candidate.distTotalBytes}B (${fmtSignedPct(report.artifacts.delta.distBytesDeltaPct)}) | .tgz ${report.artifacts.baseline.packedTgzBytes}B -> ${report.artifacts.candidate.packedTgzBytes}B (${fmtSignedPct(report.artifacts.delta.packedTgzDeltaPct)})`,
   )
   if (Object.keys(report.benchmarks).length === 0) {
     return lines.join("\n")
   }
   lines.push("")
   lines.push(
-    "Metric                    | Base Med | Cand Med | Base P95 | Cand P95 | Base f/s   | Cand f/s   | Thru Δ%  | PeakHeap MiB (Δ%)        | RSS(MiB)",
+    "Metric                  | Base Med | Cand Med | Base P95 | Cand P95 | Base f/s   | Cand f/s   | Thru Δ%  | PeakHeap MiB (Δ%)      | RSS MiB (Δ%)",
   )
   lines.push(
-    "--------------------------+----------+----------+----------+----------+------------+------------+----------+--------------------------+---------",
+    "------------------------+----------+----------+----------+----------+------------+------------+----------+------------------------+------------------------",
   )
   for (const [name, row] of Object.entries(report.benchmarks)) {
     const b = row.baseline
     const c = row.candidate
     const d = row.delta
-    const thruStr = d.throughputDeltaPct >= 0 ? `+${d.throughputDeltaPct.toFixed(1)}%` : `${d.throughputDeltaPct.toFixed(1)}%`
-    const heapStr = d.peakHeapDeltaPct >= 0 ? `+${d.peakHeapDeltaPct.toFixed(1)}%` : `${d.peakHeapDeltaPct.toFixed(1)}%`
-    const heapCol = `${b.medianPeakHeapMiB.toFixed(1)}->${c.medianPeakHeapMiB.toFixed(1)} (${heapStr})`
+    const thruStr = fmtSignedPct(d.throughputDeltaPct)
+    const heapCol = `${b.medianPeakHeapMiB.toFixed(1)}->${c.medianPeakHeapMiB.toFixed(1)} (${fmtSignedPct(d.peakHeapDeltaPct)})`
+    const rssCol = `${b.medianRssMiB.toFixed(1)}->${c.medianRssMiB.toFixed(1)} (${fmtSignedPct(d.rssDeltaPct)})`
     lines.push(
-      `${name.padEnd(25)} | ${`${b.medianMs.toFixed(1)}ms`.padStart(8)} | ${`${c.medianMs.toFixed(1)}ms`.padStart(8)} | ${`${b.p95Ms.toFixed(1)}ms`.padStart(8)} | ${`${c.p95Ms.toFixed(1)}ms`.padStart(8)} | ${b.medianFps.toLocaleString().padStart(10)} | ${c.medianFps.toLocaleString().padStart(10)} | ${thruStr.padStart(8)} | ${heapCol.padStart(24)} | ${c.medianRssMiB.toFixed(1).padStart(7)}`,
+      `${name.padEnd(23)} | ${`${b.medianMs.toFixed(1)}ms`.padStart(8)} | ${`${c.medianMs.toFixed(1)}ms`.padStart(8)} | ${`${b.p95Ms.toFixed(1)}ms`.padStart(8)} | ${`${c.p95Ms.toFixed(1)}ms`.padStart(8)} | ${b.medianFps.toLocaleString().padStart(10)} | ${c.medianFps.toLocaleString().padStart(10)} | ${thruStr.padStart(8)} | ${heapCol.padStart(22)} | ${rssCol.padStart(22)}`,
     )
   }
   return lines.join("\n")
@@ -1203,6 +1284,7 @@ export async function runComparison(options) {
   const warmup = options.warmup ?? DEFAULT_WARMUP
   const seed = options.seed ?? DEFAULT_SEED
   const parityOnly = options.parityOnly ?? false
+  const selectedGroups = options.group ? [options.group] : [...BENCH_GROUPS]
 
   // 1. Identical Event-Log Parity Check in isolated processes
   const baseParity = spawnWorker("parity", baseline.entryFile, seed)
@@ -1214,16 +1296,18 @@ export async function runComparison(options) {
     wireHash: candParity.wireHash,
     resumableDelivered: candParity.resumable.delivered.length,
     resumableReconnects: candParity.resumable.reconnects,
+    syncReaderDelivered: candParity.syncReader.delivered.length,
     multiplexerDelivered: candParity.multiplexer.deliveredCount,
     checksVerified: [
-      "wire_encode_and_encodeBatch_sha256",
+      "wire_encode_and_encodeBatch_sha256_incl_surrogates_negzero_nan_inf",
       "utf8_cuts_blank_lines_duplicates_reconnects",
+      "sync_reader_utf8_duplicates_and_atomic_gap",
       "sequence_gap_error_outcome",
       "cursor_regression_error_outcome",
       "invalid_utf8_bad_json_wrong_stream_oversize_bom",
       "slow_ack_and_queue_limit_error",
       "abort_mid_stream_cursor_and_cleanup",
-      "replay_buffer_eviction_and_mutation_isolation",
+      "replay_buffer_eviction_mutation_isolation_and_edge_primitives",
       "multiplexer_interleaved_streams",
     ],
   }
@@ -1254,7 +1338,14 @@ export async function runComparison(options) {
         nodeVersion: process.version,
         platform: `${process.platform}-${process.arch}`,
       },
-      config: { warmup: 0, runs: 0, seed, parityOnly: true },
+      config: {
+        warmup: 0,
+        runs: 0,
+        seed,
+        parityOnly: true,
+        groups: [],
+        alternatingOrder: "parity-only",
+      },
       targets: { baseline: baseline.entryFile, candidate: candidate.entryFile },
       artifacts,
       parity: paritySummary,
@@ -1262,24 +1353,48 @@ export async function runComparison(options) {
     }
   }
 
-  // 3. Alternating independent-process warmup + measured samples
-  for (let w = 0; w < warmup; w++) {
-    spawnWorker("bench", baseline.entryFile, seed)
-    spawnWorker("bench", candidate.entryFile, seed)
+  // 3. Per-group ABBA counterbalanced independent child-process warmup + measured runs
+  const baseByMetric = new Map()
+  const candByMetric = new Map()
+  const metricOrder = []
+
+  for (const group of selectedGroups) {
+    for (let w = 0; w < warmup; w++) {
+      if (w % 2 === 0) {
+        spawnWorker("bench", baseline.entryFile, seed, group)
+        spawnWorker("bench", candidate.entryFile, seed, group)
+      } else {
+        spawnWorker("bench", candidate.entryFile, seed, group)
+        spawnWorker("bench", baseline.entryFile, seed, group)
+      }
+    }
+
+    for (let r = 0; r < runs; r++) {
+      let baseRes
+      let candRes
+      if (r % 2 === 0) {
+        baseRes = spawnWorker("bench", baseline.entryFile, seed, group)
+        candRes = spawnWorker("bench", candidate.entryFile, seed, group)
+      } else {
+        candRes = spawnWorker("bench", candidate.entryFile, seed, group)
+        baseRes = spawnWorker("bench", baseline.entryFile, seed, group)
+      }
+      for (const [key, val] of Object.entries(baseRes.metrics)) {
+        if (!baseByMetric.has(key)) {
+          baseByMetric.set(key, [])
+          candByMetric.set(key, [])
+          metricOrder.push(key)
+        }
+        baseByMetric.get(key).push(val)
+        candByMetric.get(key).push(candRes.metrics[key])
+      }
+    }
   }
 
-  const baseSamples = []
-  const candSamples = []
-  for (let r = 0; r < runs; r++) {
-    baseSamples.push(spawnWorker("bench", baseline.entryFile, seed))
-    candSamples.push(spawnWorker("bench", candidate.entryFile, seed))
-  }
-
-  const metricKeys = Object.keys(baseSamples[0].metrics)
   const benchmarks = {}
-  for (const key of metricKeys) {
-    const b = summarizeSamples(baseSamples, key)
-    const c = summarizeSamples(candSamples, key)
+  for (const key of metricOrder) {
+    const b = summarizeSamples(baseByMetric.get(key))
+    const c = summarizeSamples(candByMetric.get(key))
     benchmarks[key] = {
       warmup,
       runs,
@@ -1292,6 +1407,14 @@ export async function runComparison(options) {
         peakHeapDeltaPct: pctDelta(c.medianPeakHeapMiB, b.medianPeakHeapMiB),
         deltaHeapDeltaPct:
           b.medianDeltaHeapMiB > 0.05 ? pctDelta(c.medianDeltaHeapMiB, b.medianDeltaHeapMiB) : null,
+        peakArrayBuffersDeltaPct:
+          b.medianPeakArrayBuffersMiB > 0.05
+            ? pctDelta(c.medianPeakArrayBuffersMiB, b.medianPeakArrayBuffersMiB)
+            : null,
+        deltaArrayBuffersDeltaPct:
+          b.medianDeltaArrayBuffersMiB > 0.05
+            ? pctDelta(c.medianDeltaArrayBuffersMiB, b.medianDeltaArrayBuffersMiB)
+            : null,
         rssDeltaPct: pctDelta(c.medianRssMiB, b.medianRssMiB),
       },
     }
@@ -1306,8 +1429,9 @@ export async function runComparison(options) {
       warmup,
       runs,
       seed,
-      alternatingOrder: "baseline, candidate, baseline, candidate, ...",
-      isolatedChildProcesses: true,
+      groups: selectedGroups,
+      alternatingOrder: "ABBA counterbalanced per-group isolated processes (B->C / C->B)",
+      isolatedChildProcessesPerGroup: true,
     },
     targets: {
       baseline: baseline.entryFile,
@@ -1319,10 +1443,19 @@ export async function runComparison(options) {
   }
 }
 
+function requireNextArg(argv, i, flagName) {
+  const value = argv[i + 1]
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`Missing value for ${flagName}`)
+  }
+  return value
+}
+
 function parseArgs(argv) {
   const args = {
     worker: false,
     mode: "bench",
+    group: null,
     target: null,
     baseline: null,
     candidate: ".",
@@ -1336,16 +1469,37 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
-    if (a === "--worker") args.worker = true
-    else if (a === "--mode") args.mode = argv[++i]
-    else if (a === "--target") args.target = argv[++i]
-    else if (a === "--baseline") args.baseline = argv[++i]
-    else if (a === "--candidate") args.candidate = argv[++i]
-    else if (a === "--runs") args.runs = Number.parseInt(argv[++i], 10)
-    else if (a === "--warmup") args.warmup = Number.parseInt(argv[++i], 10)
-    else if (a === "--seed") {
-      const raw = argv[++i]
-      args.seed = raw.startsWith("0x") ? Number.parseInt(raw, 16) : Number.parseInt(raw, 10)
+    if (a === "--worker") {
+      args.worker = true
+    } else if (a === "--mode") {
+      const m = requireNextArg(argv, i, "--mode")
+      i++
+      if (m !== "bench" && m !== "parity") {
+        throw new Error(`Invalid --mode: ${m} (expected bench or parity)`)
+      }
+      args.mode = m
+    } else if (a === "--group") {
+      const g = requireNextArg(argv, i, "--group")
+      i++
+      if (!BENCH_GROUPS.includes(g)) {
+        throw new Error(`Invalid --group: ${g} (expected one of ${BENCH_GROUPS.join(", ")})`)
+      }
+      args.group = g
+    } else if (a === "--target") {
+      args.target = requireNextArg(argv, i, "--target")
+      i++
+    } else if (a === "--baseline") {
+      args.baseline = requireNextArg(argv, i, "--baseline")
+      i++
+    } else if (a === "--candidate") {
+      args.candidate = requireNextArg(argv, i, "--candidate")
+      i++
+    } else if (a === "--runs") {
+      args.runs = parseStrictInt(argv[++i], "--runs", 1)
+    } else if (a === "--warmup") {
+      args.warmup = parseStrictInt(argv[++i], "--warmup", 0)
+    } else if (a === "--seed") {
+      args.seed = parseStrictSeed(argv[++i])
     } else if (a === "--json") {
       if (argv[i + 1] && !argv[i + 1].startsWith("--")) {
         args.jsonOut = argv[++i]
@@ -1358,7 +1512,7 @@ function parseArgs(argv) {
       args.parityOnly = true
     } else if (a === "--help" || a === "-h") {
       console.log(
-        "Usage: node bench-compare.mjs --baseline <dir> --candidate <dir> [--runs 11] [--warmup 2] [--seed 0x51eed] [--parity] [--parity-only] [--json <out>]",
+        `Usage: node bench-compare.mjs --baseline <dir> --candidate <dir> [--runs 11] [--warmup 2] [--seed 0x51eed] [--group ${BENCH_GROUPS.join("|")}] [--parity] [--parity-only] [--json [<out>]]`,
       )
       process.exit(0)
     } else {
@@ -1372,20 +1526,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const args = parseArgs(process.argv.slice(2))
   if (args.worker) {
     if (!args.target) throw new Error("Missing --target for --worker")
-    const out =
-      args.mode === "parity"
-        ? await runParityWorker(args.target, args.seed)
-        : await runBenchWorker(args.target, args.seed)
+    let out
+    if (args.mode === "parity") {
+      out = await runParityWorker(args.target, args.seed)
+    } else {
+      if (!args.group) throw new Error("Missing --group for --worker --mode bench")
+      out = await runBenchWorker(args.target, args.seed, args.group)
+    }
     process.stdout.write(JSON.stringify(out))
   } else {
     if (!args.baseline) {
       throw new Error("Missing required --baseline <dir> argument")
-    }
-    if (!Number.isSafeInteger(args.runs) || args.runs < 1) {
-      throw new Error(`Invalid --runs: ${args.runs}`)
-    }
-    if (!Number.isSafeInteger(args.warmup) || args.warmup < 0) {
-      throw new Error(`Invalid --warmup: ${args.warmup}`)
     }
     const report = await runComparison(args)
     if (args.jsonOut) {

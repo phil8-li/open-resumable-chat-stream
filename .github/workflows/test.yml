@@ -14,6 +14,8 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: node example.mjs
+      - run: node examples/browser-readable-stream.mjs
+      - run: node examples/node-async-consumer.mjs
       - run: npm pack --dry-run
       - run: sh test-pack.sh
       - name: Check the compiled files shipped in Git archives

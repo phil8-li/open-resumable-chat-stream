@@ -31,17 +31,7 @@ export type StreamDiagnosticEvent = {
     type: "resync_required" | "protocol_error";
     code: ChatErrorCode;
 };
-declare const initialMetrics: {
-    backpressureWaits: number;
-    backpressureWaitMs: number;
-    recoverableErrors: number;
-    protocolErrors: number;
-    resyncRequired: number;
-    lastRecoveryMs: number;
-    maxRecoveryMs: number;
-    totalRecoveryMs: number;
-};
-export type StreamStats = typeof initialMetrics & {
+export type StreamStats = {
     framesDelivered: number;
     duplicatesSuppressed: number;
     bytesDecoded: number;
@@ -51,6 +41,14 @@ export type StreamStats = typeof initialMetrics & {
     peakQueuedFrames: number;
     peakQueuedBytes: number;
     reconnects: number;
+    backpressureWaits: number;
+    backpressureWaitMs: number;
+    recoverableErrors: number;
+    protocolErrors: number;
+    resyncRequired: number;
+    lastRecoveryMs: number;
+    maxRecoveryMs: number;
+    totalRecoveryMs: number;
 };
 export type FrameDelivery<T> = {
     frame: Frame<T>;

@@ -2,7 +2,7 @@ import { ChatProtocolError } from "./decoder.js";
 import { checkNextSequence, ReplayWindowExpiredError } from "./sequence.js";
 import { checkpointCursor, decodeFrameLine, encodeLineUtf8, encodeValidatedPrimitiveFrame, serializeFrameLine, serializeValidatedObjectFrame, } from "./wire.js";
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
-const REPLAY_DECODE_SCRATCH_BYTES = 65536;
+const REPLAY_DECODE_SCRATCH_BYTES = 8192;
 let replayDecodeScratch;
 export const DEFAULT_REPLAY_MAX_FRAMES = 1024;
 /**
