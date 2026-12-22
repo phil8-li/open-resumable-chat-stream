@@ -87,9 +87,9 @@ All exports are available at `@phil8-li/open-resumable-chat-stream`. The `/decod
 - `encode({ stream, sequence, cursor?, data })` returns a `Uint8Array` containing one UTF-8 JSON line. `encodeBatch(frames)` encodes an iterable of frames into one contiguous `Uint8Array`. Use a nonempty string stream, positive safe integer positions and JSON-serializable data. Sequence starts at 1 and advances by one. Optional log cursors can skip forward; when omitted, the effective position is the greater of the prior cursor and the new sequence. Keep the entire returned `{ stream, afterSequence, cursor? }` when reconnecting.
 - `reader(initial, parse, maxBytes?, signal?)` exposes `push(bytes, accept)`, `finish(accept)`, `cursor()`, and `stats()`. `parse` converts or validates the payload synchronously. `accept` must synchronously return `undefined`; only then does the reader commit. Use `readFrames` for async handlers. Call `finish` only on clean EOF; it accepts a final line without LF. Blank lines are ignored.
 - `readFrames(source, options)` and `readResumableFrames(connect, options)` return an `AsyncGenerator<{ frame, ack }>` with a payload-free `stats()` method (`framesDelivered`, `duplicatesSuppressed`, `bytesDecoded`, `bufferedBytes`, `queuedFrames`, `queuedBytes`, `peakQueuedFrames`, `peakQueuedBytes`, `reconnects`).
-- `new ChatNdjsonDecoder(maxBytes?, maxPendingBytes?)` yields strict UTF-8 strings via `push` / `finish`, non-generator `pushEach` / `finishEach`, and zero-generator `enqueue` / `nextLine`. The default limit is 8 MiB per line excluding LF. Drain each generator before reusing the chunk buffer. A break retains unread bytes for the next call. At most two undrained chunk references are accepted, bounded by `maxPendingBytes` (or `2 * maxBytes` for a second undrained chunk).
+- `new ChatNdjsonDecoder(maxBytes?, maxPendingBytes?)` yields strict UTF-8 strings via `push` / `finish`, non-generator `pushEach` / `finishEach`, and zero-generator `enqueue` / `nextLine`. The default limit is 8 MiB per line excluding LF. Drain each generator before reusing the chunk buffer. A break retains unread bytes for the next call. At most two undrained chunk references are accepted by default, with optional byte budgeting via `maxPendingBytes`.
 - `createSequenceState(initial?)`, `applySequence(event, state)`, and `checkNextSequence(sequence, cursor, lastSequence, lastCursor)` validate ordered replay atomically. `applySequence` also supports a stream of unsequenced events, never mixed modes. Readers keep the legacy checkpoint shape (no `cursor` field) until an explicit cursor arrives.
-- `createReplayBuffer({ stream, maxFrames?, maxBytes? })` exposes `append(data, cursor?)`, `replayAfter(afterSequence)`, `latestCursor()`, `evictedBefore()`, `size`, and `stats()`.
+- `createReplayBuffer({ stream, maxFrames?, maxBytes? })` retains private wire bytes and returns detached frame snapshots and byte copies via `append(data, cursor?)` and `replayAfter(afterSequence)`, plus `latestCursor()`, `evictedBefore()`, `size`, and `stats()`.
 - `createStreamMultiplexer(options)` exposes `register(cursor)`, `unregister(stream)`, `cursor(stream)`, `cursors()`, `push(bytes, onFrame?)`, `finish(onFrame?)`, `drain(stream)`, `ack(stream, sequence?)`, `close()`, and `stats(stream?)`.
 
 ## Errors and recovery
@@ -104,11 +104,11 @@ All exports are available at `@phil8-li/open-resumable-chat-stream`. The `/decod
 
 From the checkout run `node examples/replay-server.mjs`. Request `http://127.0.0.1:8080/?after=0&drop=3` for three messages and a truncated fourth. Resume with `?after=3` to finish the ten-message synthetic log. No authentication or persistence is provided.
 
-`node bench.mjs` measures three reproducible in-memory workloads (and supports `--baseline <path>` for before-vs-after comparison):
+`node bench.mjs` measures three reproducible in-memory workloads (pass `--baseline <path>` for before-vs-after comparison):
 
-- **10,000-frame random splits + 18 reconnects**: 43.54 ms elapsed vs 57.46 ms baseline (**1.32x**, or 42.19 ms / **1.36x** with `encodeBatch`), cutting mean recovery latency from 1.35 ms to 0.76 ms (0.67 ms batched).
-- **200,000-frame high-throughput pipeline (16.16 MiB wire)**: `encode()` **1.99x** faster (691k frames/s), `encodeBatch()` **3.07x** faster (1.07M frames/s), `ChatNdjsonDecoder` 16 KiB chunks **3.12x** faster (5.59M frames/s), `reader()` 16 KiB chunks **2.03x** faster (1.47M frames/s).
-- **100 concurrent multiplexed streams × 1,000 frames (100,000 total frames)**: 79.55 ms (**1.26M frames/s**), `peakQueuedFrames: 1`.
+- **10,000-frame random splits + 18 reconnects**: 59.02 ms elapsed vs 60.85 ms baseline (**1.03x**, or 52.03 ms / **1.17x** with `encodeBatch`), cutting mean recovery latency from 1.41 ms to 1.33 ms (0.74 ms batched) and sampled peak heap from 15.61 MiB to 10.68 MiB.
+- **200,000-frame high-throughput pipeline (16.16 MiB wire)**: `encode()` **1.10x** faster (586k frames/s, returning exact standalone `Uint8Array` buffers), `encodeBatch()` **2.07x** faster (1.10M frames/s), `ChatNdjsonDecoder` 16 KiB chunks **3.45x** faster (5.60M frames/s), random ~125 B splits **1.51x** faster (1.95M frames/s), `reader()` 16 KiB chunks **2.09x** faster (1.44M frames/s).
+- **100 concurrent multiplexed streams × 1,000 frames (100,000 total frames)**: 94.42 ms (**1.06M frames/s**), `peakQueuedFrames: 1`.
 
 These are in-memory Linux/Node 24 fixture results, not network guarantees. See the [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md) and [test guide](docs/TESTING.md).
 

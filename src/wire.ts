@@ -6,20 +6,17 @@ const ENCODE_SCRATCH = new Uint8Array(8192)
 const ENCODE_SCRATCH_MAX_CHARS = Math.floor((ENCODE_SCRATCH.byteLength - 1) / 3)
 const BATCH_CHAR_FLUSH_THRESHOLD = 4 * 1024 * 1024
 
-// Optional zero-import Node/Bun Buffer fast path (Buffer is a Uint8Array subclass).
-// Falls back cleanly to standard WHATWG TextEncoder on browsers/Workers/Deno.
+// Optional zero-import Node/Bun Buffer fast path for batch encoding only.
+// Always returns exact standalone Uint8Array buffers (byteOffset === 0, exact ArrayBuffer length).
 type FastUtf8Buffer = Uint8Array & {
   write(str: string, offset: number, encoding: "utf8"): number
 }
 type FastUtf8BufferCtor = {
-  from(input: string, encoding: "utf8"): Uint8Array
   alloc(size: number): FastUtf8Buffer
 }
 const gBuffer = (globalThis as { Buffer?: FastUtf8BufferCtor }).Buffer
 const FAST_BUFFER: FastUtf8BufferCtor | undefined =
-  gBuffer && typeof gBuffer.from === "function" && typeof gBuffer.alloc === "function"
-    ? gBuffer
-    : undefined
+  gBuffer && typeof gBuffer.alloc === "function" ? gBuffer : undefined
 
 export type Frame<T> = { stream: string; sequence: number; cursor?: number; data: T }
 export type Cursor = { stream: string; afterSequence: number; cursor?: number }
@@ -71,7 +68,7 @@ export function checkpointCursor(initial: Cursor): Cursor {
   return cursor === undefined ? { stream, afterSequence } : { stream, afterSequence, cursor }
 }
 
-function serializeFrame<T>(frame: Frame<T>): string {
+export function serializeFrameLine<T>(frame: Frame<T>): string {
   if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
     throw new ChatProtocolError("Invalid stream frame")
   }
@@ -80,60 +77,78 @@ function serializeFrame<T>(frame: Frame<T>): string {
     (proto === Object.prototype || proto === null) &&
     typeof (frame as { toJSON?: unknown }).toJSON !== "function"
 
-  if (!isPlain) {
-    let json: string | undefined
-    try {
-      json = JSON.stringify(frame)
-    } catch {
-      throw new ChatProtocolError("Invalid stream frame")
+  if (isPlain) {
+    let mask = 0
+    let hasExtra = false
+    for (const k in frame) {
+      if (k === "stream") mask |= 1
+      else if (k === "sequence") mask |= 2
+      else if (k === "data") mask |= 4
+      else if (k === "cursor") mask |= 8
+      else {
+        hasExtra = true
+        break
+      }
     }
-    if (typeof json !== "string") throw new ChatProtocolError("Invalid stream frame")
-    decodeFrameLine(json)
-    return json
+
+    if (
+      !hasExtra &&
+      (mask & 7) === 7 &&
+      Object.hasOwn(frame, "stream") &&
+      Object.hasOwn(frame, "sequence") &&
+      Object.hasOwn(frame, "data") &&
+      ((mask & 8) === 0 || Object.hasOwn(frame, "cursor"))
+    ) {
+      // Read each property exactly once so mutating getters cannot bypass validation.
+      const stream = frame.stream
+      const sequence = frame.sequence
+      const cursor = (mask & 8) !== 0 ? frame.cursor : undefined
+      const data = frame.data
+
+      if (
+        typeof stream !== "string" ||
+        !stream ||
+        !Number.isSafeInteger(sequence) ||
+        sequence < 1 ||
+        (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) ||
+        data === undefined ||
+        typeof data === "function" ||
+        typeof data === "symbol"
+      ) {
+        throw new ChatProtocolError("Invalid stream frame")
+      }
+
+      let dataJson: string | undefined
+      try {
+        dataJson = JSON.stringify(data)
+      } catch {
+        throw new ChatProtocolError("Invalid stream frame")
+      }
+      if (dataJson === undefined) {
+        throw new ChatProtocolError("Invalid stream frame")
+      }
+
+      const streamJson = JSON.stringify(stream)
+      return cursor === undefined
+        ? `{"stream":${streamJson},"sequence":${sequence},"data":${dataJson}}`
+        : `{"stream":${streamJson},"sequence":${sequence},"cursor":${cursor},"data":${dataJson}}`
+    }
   }
 
-  const { stream, sequence, cursor, data } = frame
-  if (
-    typeof stream !== "string" ||
-    !stream ||
-    !Number.isSafeInteger(sequence) ||
-    sequence < 1 ||
-    (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) ||
-    !Object.prototype.propertyIsEnumerable.call(frame, "stream") ||
-    !Object.prototype.propertyIsEnumerable.call(frame, "sequence") ||
-    (cursor !== undefined && !Object.prototype.propertyIsEnumerable.call(frame, "cursor")) ||
-    !Object.prototype.propertyIsEnumerable.call(frame, "data") ||
-    data === undefined ||
-    typeof data === "function" ||
-    typeof data === "symbol"
-  ) {
-    throw new ChatProtocolError("Invalid stream frame")
-  }
-
-  const dataHasToJson =
-    data !== null &&
-    typeof data === "object" &&
-    typeof (data as { toJSON?: unknown }).toJSON === "function"
-
-  let json: string
+  // Fallback for non-plain objects, custom frame.toJSON(), extra keys, or prototype properties:
+  // serialize once and validate the exact serialized JSON.
+  let json: string | undefined
   try {
     json = JSON.stringify(frame)
   } catch {
     throw new ChatProtocolError("Invalid stream frame")
   }
-  if (dataHasToJson) {
-    // Only fall back to validation when data.toJSON() could have omitted `data`.
-    decodeFrameLine(json)
-  }
+  if (typeof json !== "string") throw new ChatProtocolError("Invalid stream frame")
+  decodeFrameLine(json)
   return json
 }
 
-export function encode<T>(frame: Frame<T>): Uint8Array {
-  const json = serializeFrame(frame)
-  if (FAST_BUFFER !== undefined) {
-    const b = FAST_BUFFER.from(json + "\n", "utf8")
-    return new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
-  }
+export function encodeLineUtf8(json: string): Uint8Array {
   if (json.length <= ENCODE_SCRATCH_MAX_CHARS) {
     const { written } = UTF8_ENCODER.encodeInto(json, ENCODE_SCRATCH)
     ENCODE_SCRATCH[written] = 10
@@ -142,13 +157,17 @@ export function encode<T>(frame: Frame<T>): Uint8Array {
   return UTF8_ENCODER.encode(json + "\n")
 }
 
-/** Encode multiple frames into a single contiguous NDJSON wire buffer. */
+export function encode<T>(frame: Frame<T>): Uint8Array {
+  return encodeLineUtf8(serializeFrameLine(frame))
+}
+
+/** Encode multiple frames into a single contiguous standalone NDJSON wire buffer. */
 export function encodeBatch<T>(frames: Iterable<Frame<T>>): Uint8Array {
   if (FAST_BUFFER !== undefined) {
     let buf: FastUtf8Buffer | undefined
     let pos = 0
     for (const frame of frames) {
-      const line = serializeFrame(frame)
+      const line = serializeFrameLine(frame)
       const maxBytes = line.length * 3 + 1
       if (buf === undefined) {
         buf = FAST_BUFFER.alloc(Math.max(4096, maxBytes))
@@ -163,12 +182,12 @@ export function encodeBatch<T>(frames: Iterable<Frame<T>>): Uint8Array {
       buf[pos++] = 10
     }
     if (buf === undefined) return new Uint8Array(0)
-    if (pos >= buf.byteLength / 2) {
-      return new Uint8Array(buf.buffer, buf.byteOffset, pos)
+    if (buf.byteOffset === 0 && pos === buf.byteLength) {
+      return new Uint8Array(buf.buffer, 0, pos)
     }
-    const compact = new Uint8Array(pos)
-    compact.set(buf.subarray(0, pos))
-    return compact
+    const exact = new Uint8Array(pos)
+    exact.set(buf.subarray(0, pos))
+    return exact
   }
 
   let lines: string[] = []
@@ -185,7 +204,7 @@ export function encodeBatch<T>(frames: Iterable<Frame<T>>): Uint8Array {
   }
 
   for (const frame of frames) {
-    const line = serializeFrame(frame)
+    const line = serializeFrameLine(frame)
     lines.push(line)
     chars += line.length + 1
     if (chars >= BATCH_CHAR_FLUSH_THRESHOLD) flush()

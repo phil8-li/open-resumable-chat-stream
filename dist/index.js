@@ -116,6 +116,7 @@ async function sleepAbortable(ms, signal) {
 /** Pull frames lazily. Acknowledge in delivery order before leaving the loop. */
 export function readFrames(source, options) {
     let decoder;
+    let finalBytesDecoded = 0;
     let framesDelivered = 0;
     let duplicatesSuppressed = 0;
     let queuedFrames = 0;
@@ -212,6 +213,12 @@ export function readFrames(source, options) {
         }
         finally {
             closed = true;
+            if (decoder !== undefined) {
+                finalBytesDecoded = decoder.decodedBytes;
+                decoder = undefined;
+            }
+            queuedFrames = 0;
+            queuedBytes = 0;
             if (!ended) {
                 const cleanup = Promise.resolve().then(() => input.return?.());
                 // A generator blocked in next() may never resolve return() after abort.
@@ -228,7 +235,7 @@ export function readFrames(source, options) {
     gen.stats = () => ({
         framesDelivered,
         duplicatesSuppressed,
-        bytesDecoded: decoder ? decoder.decodedBytes : 0,
+        bytesDecoded: decoder ? decoder.decodedBytes : finalBytesDecoded,
         bufferedBytes: decoder ? decoder.bufferedBytes : 0,
         queuedFrames,
         queuedBytes,
@@ -286,70 +293,123 @@ export function readResumableFrames(connect, options) {
             throw new ChatProtocolError("Invalid reconnect backoff");
         }
         let committed = checkpointCursor(options.cursor);
-        while (true) {
-            signal?.throwIfAborted();
-            let parseFailed = false;
-            const safeParse = (value) => {
-                try {
-                    return parse(value);
-                }
-                catch (err) {
-                    parseFailed = true;
-                    throw err;
-                }
-            };
-            try {
-                const source = await connect({ ...committed }, signal);
+        const maybeRetry = async (error, parseFailed) => {
+            if (signal?.aborted)
+                throw error;
+            const canRetry = reconnects < maxReconnects &&
+                (shouldReconnect
+                    ? shouldReconnect(error, reconnects + 1, { ...committed })
+                    : !parseFailed && !(error instanceof ChatProtocolError));
+            if (!canRetry)
+                throw error;
+            reconnects++;
+            const delayMs = typeof backoffMs === "function" ? backoffMs(reconnects, error) : backoffMs;
+            if (typeof delayMs !== "number" || !Number.isFinite(delayMs) || delayMs < 0) {
+                throw new ChatProtocolError("Invalid reconnect backoff");
+            }
+            onReconnect?.({
+                attempt: reconnects,
+                cursor: { ...committed },
+                error,
+                delayMs,
+            });
+            await sleepAbortable(delayMs, signal);
+        };
+        try {
+            while (true) {
                 signal?.throwIfAborted();
-                const inner = readFrames(source, {
-                    cursor: committed,
-                    parse: safeParse,
-                    maxBytes,
-                    maxQueuedFrames,
-                    maxQueuedBytes,
-                    signal,
-                });
-                activeStream = inner;
-                for await (const item of inner) {
-                    let acked = false;
-                    yield {
-                        frame: item.frame,
-                        ack() {
-                            const next = item.ack();
-                            if (!acked) {
-                                acked = true;
-                                committed = next;
-                            }
-                            return { ...next };
-                        },
-                    };
+                let parseFailed = false;
+                const safeParse = (value) => {
+                    try {
+                        return parse(value);
+                    }
+                    catch (err) {
+                        parseFailed = true;
+                        throw err;
+                    }
+                };
+                let inner;
+                try {
+                    const source = await connect({ ...committed }, signal);
+                    signal?.throwIfAborted();
+                    inner = readFrames(source, {
+                        cursor: committed,
+                        parse: safeParse,
+                        maxBytes,
+                        maxQueuedFrames,
+                        maxQueuedBytes,
+                        signal,
+                    });
+                    activeStream = inner;
                 }
-                capturePriorStats();
-                return;
-            }
-            catch (error) {
-                capturePriorStats();
-                if (signal?.aborted)
-                    throw error;
-                const canRetry = reconnects < maxReconnects &&
-                    (shouldReconnect
-                        ? shouldReconnect(error, reconnects + 1, { ...committed })
-                        : !parseFailed && !(error instanceof ChatProtocolError));
-                if (!canRetry)
-                    throw error;
-                reconnects++;
-                const delayMs = typeof backoffMs === "function" ? backoffMs(reconnects, error) : backoffMs;
-                if (typeof delayMs !== "number" || !Number.isFinite(delayMs) || delayMs < 0) {
-                    throw new ChatProtocolError("Invalid reconnect backoff");
+                catch (error) {
+                    capturePriorStats();
+                    await maybeRetry(error, parseFailed);
+                    continue;
                 }
-                onReconnect?.({
-                    attempt: reconnects,
-                    cursor: { ...committed },
-                    error,
-                    delayMs,
-                });
-                await sleepAbortable(delayMs, signal);
+                let innerFinished = false;
+                let consumerThrew = false;
+                try {
+                    while (true) {
+                        let step;
+                        let transportError;
+                        let failedPull = false;
+                        try {
+                            step = await inner.next();
+                        }
+                        catch (error) {
+                            transportError = error;
+                            failedPull = true;
+                        }
+                        if (failedPull) {
+                            innerFinished = true;
+                            capturePriorStats();
+                            await maybeRetry(transportError, parseFailed);
+                            break;
+                        }
+                        if (step.done) {
+                            innerFinished = true;
+                            capturePriorStats();
+                            return;
+                        }
+                        const item = step.value;
+                        let acked = false;
+                        // Isolate yield from transport retry catch so consumer .throw()/.return() never triggers reconnect.
+                        try {
+                            yield {
+                                frame: item.frame,
+                                ack() {
+                                    const next = item.ack();
+                                    if (!acked) {
+                                        acked = true;
+                                        committed = next;
+                                    }
+                                    return { ...next };
+                                },
+                            };
+                        }
+                        catch (err) {
+                            consumerThrew = true;
+                            throw err;
+                        }
+                    }
+                }
+                finally {
+                    if (!innerFinished) {
+                        const cleanup = Promise.resolve().then(() => inner.return());
+                        if (signal?.aborted)
+                            void cleanup.catch(() => { });
+                        else if (consumerThrew)
+                            await cleanup.catch(() => { });
+                        else
+                            await cleanup;
+                    }
+                    capturePriorStats();
+                }
             }
+        }
+        finally {
+            capturePriorStats();
         }
     }
     const gen = generate();

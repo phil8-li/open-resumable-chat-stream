@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict'
-import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as current from './dist/index.js'
@@ -245,8 +244,6 @@ function findBaselinePath() {
   const argIdx = process.argv.indexOf('--baseline')
   if (argIdx >= 0 && process.argv[argIdx + 1]) return resolve(process.argv[argIdx + 1])
   if (process.env.BENCH_BASELINE) return resolve(process.env.BENCH_BASELINE)
-  const sibling = resolve(import.meta.dirname, '../../open-resumable-chat-stream/dist/index.js')
-  if (existsSync(sibling)) return sibling
   return null
 }
 

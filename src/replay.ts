@@ -1,6 +1,15 @@
 import { ChatProtocolError } from "./decoder.js"
 import { checkNextSequence } from "./sequence.js"
-import { checkpointCursor, encode, type Cursor, type Frame } from "./wire.js"
+import {
+  checkpointCursor,
+  decodeFrameLine,
+  encodeLineUtf8,
+  serializeFrameLine,
+  type Cursor,
+  type Frame,
+} from "./wire.js"
+
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
 
 export const DEFAULT_REPLAY_MAX_FRAMES = 1024
 
@@ -19,9 +28,9 @@ export type ReplayEntry<T> = {
 }
 
 export type ReplayResult<T> = {
-  /** Ordered frames with `sequence > afterSequence`, or empty when `gap` is true or caught up. */
+  /** Ordered detached frame snapshots with `sequence > afterSequence`, or empty when `gap` is true or caught up. */
   frames: Frame<T>[]
-  /** Pre-encoded NDJSON buffers matching `frames` (zero re-encoding during replay). */
+  /** Detached NDJSON byte copies matching `frames`. */
   encoded: Uint8Array[]
   /** True when requested history is unavailable (evicted or cursor ahead of buffer). */
   gap: boolean
@@ -59,10 +68,15 @@ export type ReplayBuffer<T> = {
   stats: () => ReplayBufferStats
 }
 
+type StoredSlot = {
+  encoded: Uint8Array
+  bytes: number
+}
+
 /**
  * Bounded O(1) circular ring-buffer replay log for a single stream.
- * Retains pre-encoded NDJSON frames for exact cursor recovery and detects
- * evicted history windows without unbounded memory growth.
+ * Retains only private pre-encoded NDJSON bytes and returns detached decoded
+ * snapshots and byte copies so host mutations never corrupt retained history.
  */
 export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffer<T> {
   if (!options || typeof options !== "object" || typeof options.stream !== "string" || !options.stream) {
@@ -76,7 +90,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     throw new ChatProtocolError("Invalid replay buffer byte limit")
   }
 
-  let slots: Array<ReplayEntry<T> | undefined> = new Array(Math.min(maxFrames, 64))
+  let slots: Array<StoredSlot | undefined> = new Array(Math.min(maxFrames, 64))
   let head = 0
   let count = 0
   let totalBytes = 0
@@ -86,6 +100,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
   let totalEvicted = 0
   let peakFrames = 0
   let peakBytes = 0
+  let appending = false
 
   function evictOldest(): void {
     const oldest = slots[head]
@@ -99,7 +114,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
   function growIfNeeded(): void {
     if (count < slots.length || slots.length >= maxFrames) return
     const nextCap = Math.min(maxFrames, slots.length * 2)
-    const nextSlots = new Array<ReplayEntry<T> | undefined>(nextCap)
+    const nextSlots = new Array<StoredSlot | undefined>(nextCap)
     const oldCap = slots.length
     for (let i = 0; i < count; i++) {
       nextSlots[i] = slots[(head + i) % oldCap]
@@ -109,38 +124,50 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
   }
 
   function append(data: T, cursor?: number): ReplayEntry<T> {
-    const nextSeq = latestSeq + 1
-    const effectiveCursor = checkNextSequence(nextSeq, cursor, latestSeq, lastCursor)
-    const frame: Frame<T> =
-      cursor === undefined
-        ? { stream, sequence: nextSeq, data }
-        : { stream, sequence: nextSeq, cursor, data }
-    const encoded = encode(frame)
-    const bytes = encoded.byteLength
-    if (maxBytes !== undefined && bytes > maxBytes) {
-      throw new ChatProtocolError("Replay frame exceeds maxBytes")
+    if (appending) {
+      throw new ChatProtocolError("Reentrant replay buffer append is not allowed")
     }
+    appending = true
+    try {
+      const nextSeq = latestSeq + 1
+      const effectiveCursor = checkNextSequence(nextSeq, cursor, latestSeq, lastCursor)
+      const frame: Frame<T> =
+        cursor === undefined
+          ? { stream, sequence: nextSeq, data }
+          : { stream, sequence: nextSeq, cursor, data }
+      const json = serializeFrameLine(frame)
+      const privateEncoded = encodeLineUtf8(json)
+      const bytes = privateEncoded.byteLength
+      if (maxBytes !== undefined && bytes > maxBytes) {
+        throw new ChatProtocolError("Replay frame exceeds maxBytes")
+      }
 
-    if (count === maxFrames) evictOldest()
-    while (maxBytes !== undefined && count > 0 && totalBytes + bytes > maxBytes) {
-      evictOldest()
+      if (count === maxFrames) evictOldest()
+      while (maxBytes !== undefined && count > 0 && totalBytes + bytes > maxBytes) {
+        evictOldest()
+      }
+      growIfNeeded()
+
+      const tail = (head + count) % slots.length
+      slots[tail] = { encoded: privateEncoded, bytes }
+      count++
+      totalBytes += bytes
+      latestSeq = nextSeq
+      if (cursor !== undefined || lastCursor !== undefined) {
+        lastCursor = effectiveCursor
+      }
+      totalAppended++
+      if (count > peakFrames) peakFrames = count
+      if (totalBytes > peakBytes) peakBytes = totalBytes
+
+      return {
+        frame: decodeFrameLine(json) as Frame<T>,
+        encoded: privateEncoded.slice(),
+        bytes,
+      }
+    } finally {
+      appending = false
     }
-    growIfNeeded()
-
-    const tail = (head + count) % slots.length
-    const entry: ReplayEntry<T> = { frame, encoded, bytes }
-    slots[tail] = entry
-    count++
-    totalBytes += bytes
-    latestSeq = nextSeq
-    if (cursor !== undefined || lastCursor !== undefined) {
-      lastCursor = effectiveCursor
-    }
-    totalAppended++
-    if (count > peakFrames) peakFrames = count
-    if (totalBytes > peakBytes) peakBytes = totalBytes
-
-    return { frame: { ...frame }, encoded, bytes }
   }
 
   function replayAfter(after: number | Cursor): ReplayResult<T> {
@@ -200,8 +227,9 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     const cap = slots.length
     for (let i = 0; i < n; i++) {
       const entry = slots[(head + startOffset + i) % cap]!
-      frames[i] = { ...entry.frame }
-      encoded[i] = entry.encoded
+      const line = UTF8_DECODER.decode(entry.encoded.subarray(0, entry.bytes - 1))
+      frames[i] = decodeFrameLine(line) as Frame<T>
+      encoded[i] = entry.encoded.slice()
     }
     return {
       frames,

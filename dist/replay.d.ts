@@ -13,9 +13,9 @@ export type ReplayEntry<T> = {
     bytes: number;
 };
 export type ReplayResult<T> = {
-    /** Ordered frames with `sequence > afterSequence`, or empty when `gap` is true or caught up. */
+    /** Ordered detached frame snapshots with `sequence > afterSequence`, or empty when `gap` is true or caught up. */
     frames: Frame<T>[];
-    /** Pre-encoded NDJSON buffers matching `frames` (zero re-encoding during replay). */
+    /** Detached NDJSON byte copies matching `frames`. */
     encoded: Uint8Array[];
     /** True when requested history is unavailable (evicted or cursor ahead of buffer). */
     gap: boolean;
@@ -52,7 +52,7 @@ export type ReplayBuffer<T> = {
 };
 /**
  * Bounded O(1) circular ring-buffer replay log for a single stream.
- * Retains pre-encoded NDJSON frames for exact cursor recovery and detects
- * evicted history windows without unbounded memory growth.
+ * Retains only private pre-encoded NDJSON bytes and returns detached decoded
+ * snapshots and byte copies so host mutations never corrupt retained history.
  */
 export declare function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffer<T>;

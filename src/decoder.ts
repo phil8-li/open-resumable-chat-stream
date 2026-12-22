@@ -58,25 +58,17 @@ export class ChatNdjsonDecoder {
     return this._lastLineBytes
   }
 
-  /** Enqueue one chunk while enforcing chunk-count and pending byte budgets. */
+  /** Enqueue one chunk while enforcing chunk-count and opt-in pending byte budgets. */
   enqueue(chunk: Uint8Array): void {
+    if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
     const len = chunk.byteLength
     if (len === 0) return
-    if (this.failed) return
     // Allow a previous unread tail and one new chunk, never an unbounded queue.
     if (this.headChunk !== undefined && this.nextChunk !== undefined) {
       throw new ChatProtocolError("Drain pending input before pushing another chunk.")
     }
-    if (this.maxPendingBytes !== undefined) {
-      if (len > this.maxPendingBytes - this.pendingBytes) {
-        throw new ChatProtocolError("Pending decoder input exceeds byte limit.")
-      }
-    } else if (this.headChunk !== undefined) {
-      // Bound combined unread bytes when a second chunk is pushed before draining the first.
-      const defaultPendingLimit = this.maxFrameBytes * 2
-      if (len > defaultPendingLimit - this.pendingBytes) {
-        throw new ChatProtocolError("Pending decoder input exceeds byte limit.")
-      }
+    if (this.maxPendingBytes !== undefined && len > this.maxPendingBytes - this.pendingBytes) {
+      throw new ChatProtocolError("Pending decoder input exceeds byte limit.")
     }
     if (this.headChunk === undefined) {
       this.headChunk = chunk
@@ -88,7 +80,7 @@ export class ChatNdjsonDecoder {
   }
 
   push(chunk: Uint8Array): Generator<string> {
-    this.enqueue(chunk)
+    if (!this.failed) this.enqueue(chunk)
     return this.drain(false)
   }
 
@@ -261,7 +253,13 @@ export class ChatNdjsonDecoder {
     const offset = this.headOffset
 
     if (nlChar >= 0) {
-      const line = nlChar === startChar ? "" : text.slice(startChar, nlChar)
+      // TextDecoder already stripped at most one BOM at startChar === 0; match per-line BOM stripping on subsequent lines.
+      const bomSkip =
+        !this.batchIsAscii && startChar > 0 && startChar < nlChar && text.charCodeAt(startChar) === 0xfeff
+          ? 1
+          : 0
+      const lineStart = startChar + bomSkip
+      const line = lineStart === nlChar ? "" : text.slice(lineStart, nlChar)
       const lineBytes = this.batchIsAscii
         ? nlChar - startChar
         : chunk.indexOf(10, offset) - offset
@@ -274,7 +272,12 @@ export class ChatNdjsonDecoder {
     }
 
     // Final line in the batch window, terminated at batchByteEnd.
-    const line = startChar === text.length ? "" : text.slice(startChar)
+    const bomSkip =
+      !this.batchIsAscii && startChar > 0 && startChar < text.length && text.charCodeAt(startChar) === 0xfeff
+        ? 1
+        : 0
+    const lineStart = startChar + bomSkip
+    const line = lineStart === text.length ? "" : text.slice(lineStart)
     const lineBytes = this.batchByteEnd - offset
     const nextOffset = this.batchByteEnd + 1
     this.batchText = undefined
@@ -307,6 +310,7 @@ export class ChatNdjsonDecoder {
     this.nextChunk = undefined
     this.pendingBytes = 0
     this.bytes = 0
+    this.buffer = undefined
     throw new ChatProtocolError(message)
   }
 

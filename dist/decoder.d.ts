@@ -25,7 +25,7 @@ export declare class ChatNdjsonDecoder {
     get bufferedBytes(): number;
     /** UTF-8 byte length of the most recently emitted line (excluding LF). */
     get lastLineBytes(): number;
-    /** Enqueue one chunk while enforcing chunk-count and pending byte budgets. */
+    /** Enqueue one chunk while enforcing chunk-count and opt-in pending byte budgets. */
     enqueue(chunk: Uint8Array): void;
     push(chunk: Uint8Array): Generator<string>;
     finish(): Generator<string>;

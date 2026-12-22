@@ -24,15 +24,23 @@ export function createStreamMultiplexer(options) {
         (!Number.isSafeInteger(maxQueuedBytesPerStream) || maxQueuedBytesPerStream < 1)) {
         throw new ChatProtocolError("Invalid per-stream byte queue limit");
     }
-    const decoder = new ChatNdjsonDecoder(maxBytes, maxPendingBytes);
+    let decoder = new ChatNdjsonDecoder(maxBytes, maxPendingBytes);
+    let closedBytesDecoded = 0;
     const slots = new Map();
     let finished = false;
     let closed = false;
+    let processing = false;
     let totalStreamsCreated = 0;
     let totalFramesDelivered = 0;
     let totalDuplicatesSuppressed = 0;
     let peakActiveStreams = 0;
     let peakQueuedFrames = 0;
+    function releaseDecoder() {
+        if (decoder !== undefined) {
+            closedBytesDecoded = decoder.decodedBytes;
+            decoder = undefined;
+        }
+    }
     function makeSlot(cursor) {
         const checked = checkpointCursor(cursor);
         const initialCap = Math.min(maxQueuedFramesPerStream, 16);
@@ -79,8 +87,10 @@ export function createStreamMultiplexer(options) {
         if (!slot)
             return false;
         slot.active = false;
-        slot.queue.fill(undefined);
+        slot.queue.length = 0;
+        slot.qHead = 0;
         slot.qCount = 0;
+        slot.unreadOffset = 0;
         slot.queuedBytes = 0;
         return slots.delete(stream);
     }
@@ -144,118 +154,179 @@ export function createStreamMultiplexer(options) {
     }
     function processLines(final, bytes, onFrame) {
         signal?.throwIfAborted();
-        if (closed || finished)
+        if (processing)
+            throw new ChatProtocolError("Reentrant multiplexer push is not allowed");
+        if (closed || finished || decoder === undefined)
             throw new ChatProtocolError("Multiplexer closed");
+        const activeDecoder = decoder;
+        processing = true;
+        finished = true;
         let accepted = 0;
-        const handleLine = (line) => {
-            if (isBlankLine(line))
-                return;
-            signal?.throwIfAborted();
-            const lineBytes = decoder.lastLineBytes;
-            const raw = decodeFrameLine(line);
-            const { stream, sequence, cursor: rawCursor, data } = raw;
-            let slot = slots.get(stream);
-            let isNewSlot = false;
-            if (!slot) {
-                if (!allowDynamicStreams) {
-                    const err = new ChatProtocolError("Unknown stream");
+        try {
+            if (!final)
+                activeDecoder.enqueue(bytes);
+            let line;
+            while (!closed && (line = activeDecoder.nextLine(final)) !== undefined) {
+                if (isBlankLine(line))
+                    continue;
+                signal?.throwIfAborted();
+                if (closed)
+                    break;
+                const lineBytes = activeDecoder.lastLineBytes;
+                const raw = decodeFrameLine(line);
+                const { stream, sequence, cursor: rawCursor, data } = raw;
+                let slot = slots.get(stream);
+                let isNewSlot = false;
+                if (!slot) {
+                    if (!allowDynamicStreams) {
+                        const err = new ChatProtocolError("Unknown stream");
+                        if (onStreamError) {
+                            onStreamError(stream, err);
+                            continue;
+                        }
+                        throw err;
+                    }
+                    if (slots.size >= maxStreams) {
+                        const err = new ChatProtocolError("Too many streams");
+                        if (onStreamError) {
+                            onStreamError(stream, err);
+                            continue;
+                        }
+                        throw err;
+                    }
+                    isNewSlot = true;
+                }
+                const prevSeq = slot ? slot.deliveredSeq : 0;
+                const prevCursor = slot ? slot.deliveredCursor : undefined;
+                let effectiveCursor;
+                let parsed;
+                try {
+                    effectiveCursor = checkNextSequence(sequence, rawCursor, prevSeq, prevCursor);
+                    if (effectiveCursor === -1) {
+                        if (slot)
+                            slot.duplicatesSuppressed++;
+                        totalDuplicatesSuppressed++;
+                        continue;
+                    }
+                    if (slot) {
+                        if (slot.qCount >= maxQueuedFramesPerStream) {
+                            throw new ChatProtocolError("Too many unacknowledged frames");
+                        }
+                        if (maxQueuedBytesPerStream !== undefined &&
+                            slot.queuedBytes + lineBytes > maxQueuedBytesPerStream) {
+                            throw new ChatProtocolError("Too many unacknowledged bytes");
+                        }
+                    }
+                    else if (maxQueuedBytesPerStream !== undefined && lineBytes > maxQueuedBytesPerStream) {
+                        throw new ChatProtocolError("Too many unacknowledged bytes");
+                    }
+                    parsed = parse(data, stream);
+                }
+                catch (err) {
                     if (onStreamError) {
-                        onStreamError(stream, err);
-                        return;
+                        onStreamError(stream, err instanceof Error ? err : new Error(String(err)));
+                        continue;
                     }
                     throw err;
                 }
-                if (slots.size >= maxStreams) {
-                    const err = new ChatProtocolError("Too many streams");
-                    if (onStreamError) {
-                        onStreamError(stream, err);
-                        return;
+                // Re-verify open state, signal, slot identity, and capacity after user `parse` callback.
+                signal?.throwIfAborted();
+                if (closed)
+                    throw new ChatProtocolError("Multiplexer closed");
+                const currentSlot = slots.get(stream);
+                if (isNewSlot) {
+                    if (currentSlot !== undefined) {
+                        const err = new ChatProtocolError("Stream state changed during parse");
+                        if (onStreamError) {
+                            onStreamError(stream, err);
+                            continue;
+                        }
+                        throw err;
                     }
-                    throw err;
+                    if (slots.size >= maxStreams) {
+                        const err = new ChatProtocolError("Too many streams");
+                        if (onStreamError) {
+                            onStreamError(stream, err);
+                            continue;
+                        }
+                        throw err;
+                    }
+                    slot = makeSlot({ stream, afterSequence: 0 });
+                    slots.set(stream, slot);
+                    totalStreamsCreated++;
+                    if (slots.size > peakActiveStreams)
+                        peakActiveStreams = slots.size;
                 }
-                isNewSlot = true;
-            }
-            const prevSeq = slot ? slot.deliveredSeq : 0;
-            const prevCursor = slot ? slot.deliveredCursor : undefined;
-            let effectiveCursor;
-            let parsed;
-            try {
-                effectiveCursor = checkNextSequence(sequence, rawCursor, prevSeq, prevCursor);
-                if (effectiveCursor === -1) {
-                    if (slot)
-                        slot.duplicatesSuppressed++;
-                    totalDuplicatesSuppressed++;
-                    return;
-                }
-                if (slot) {
+                else {
+                    if (currentSlot !== slot || !slot.active) {
+                        const err = new ChatProtocolError("Stream state changed during parse");
+                        if (onStreamError) {
+                            onStreamError(stream, err);
+                            continue;
+                        }
+                        throw err;
+                    }
                     if (slot.qCount >= maxQueuedFramesPerStream) {
-                        throw new ChatProtocolError("Too many unacknowledged frames");
+                        const err = new ChatProtocolError("Too many unacknowledged frames");
+                        if (onStreamError) {
+                            onStreamError(stream, err);
+                            continue;
+                        }
+                        throw err;
                     }
                     if (maxQueuedBytesPerStream !== undefined &&
                         slot.queuedBytes + lineBytes > maxQueuedBytesPerStream) {
-                        throw new ChatProtocolError("Too many unacknowledged bytes");
+                        const err = new ChatProtocolError("Too many unacknowledged bytes");
+                        if (onStreamError) {
+                            onStreamError(stream, err);
+                            continue;
+                        }
+                        throw err;
                     }
                 }
-                else if (maxQueuedBytesPerStream !== undefined && lineBytes > maxQueuedBytesPerStream) {
-                    throw new ChatProtocolError("Too many unacknowledged bytes");
+                const target = slot;
+                const nextCursor = rawCursor !== undefined || target.deliveredCursor !== undefined
+                    ? effectiveCursor
+                    : undefined;
+                const frame = rawCursor !== undefined
+                    ? { stream, sequence, cursor: rawCursor, data: parsed }
+                    : { stream, sequence, data: parsed };
+                const delivery = {
+                    stream,
+                    frame,
+                    ack: () => ackEntry(target, sequence, nextCursor),
+                };
+                const entry = {
+                    seq: sequence,
+                    nextCursor,
+                    bytes: lineBytes,
+                    delivered: onFrame !== undefined,
+                    delivery,
+                };
+                target.deliveredSeq = sequence;
+                target.deliveredCursor = nextCursor;
+                enqueueSlot(target, entry);
+                target.framesDelivered++;
+                totalFramesDelivered++;
+                accepted++;
+                if (onFrame !== undefined) {
+                    if (target.unreadOffset === target.qCount - 1)
+                        target.unreadOffset = target.qCount;
+                    signal?.throwIfAborted();
+                    onFrame(delivery);
                 }
-                parsed = parse(data, stream);
             }
-            catch (err) {
-                if (onStreamError) {
-                    onStreamError(stream, err instanceof Error ? err : new Error(String(err)));
-                    return;
-                }
-                throw err;
-            }
-            if (isNewSlot) {
-                slot = makeSlot({ stream, afterSequence: 0 });
-                slots.set(stream, slot);
-                totalStreamsCreated++;
-                if (slots.size > peakActiveStreams)
-                    peakActiveStreams = slots.size;
-            }
-            const target = slot;
-            const nextCursor = rawCursor !== undefined || target.deliveredCursor !== undefined
-                ? effectiveCursor
-                : undefined;
-            const frame = rawCursor !== undefined
-                ? { stream, sequence, cursor: rawCursor, data: parsed }
-                : { stream, sequence, data: parsed };
-            const delivery = {
-                stream,
-                frame,
-                ack: () => ackEntry(target, sequence, nextCursor),
-            };
-            const entry = {
-                seq: sequence,
-                nextCursor,
-                bytes: lineBytes,
-                delivered: onFrame !== undefined,
-                delivery,
-            };
-            target.deliveredSeq = sequence;
-            target.deliveredCursor = nextCursor;
-            enqueueSlot(target, entry);
-            target.framesDelivered++;
-            totalFramesDelivered++;
-            accepted++;
-            if (onFrame !== undefined) {
-                if (target.unreadOffset === target.qCount - 1)
-                    target.unreadOffset = target.qCount;
-                signal?.throwIfAborted();
-                onFrame(delivery);
-            }
-        };
-        finished = true;
-        if (final) {
-            decoder.finishEach(handleLine);
+            if (!final && !closed)
+                finished = false;
+            if (final)
+                releaseDecoder();
+            return accepted;
         }
-        else {
-            decoder.pushEach(bytes, handleLine);
-            finished = false;
+        finally {
+            processing = false;
+            if (closed)
+                releaseDecoder();
         }
-        return accepted;
     }
     function push(bytes, onFrame) {
         return processLines(false, bytes, onFrame);
@@ -265,8 +336,10 @@ export function createStreamMultiplexer(options) {
     }
     function drain(stream) {
         signal?.throwIfAborted();
+        if (closed)
+            return [];
         const slot = slots.get(stream);
-        if (!slot || slot.unreadOffset >= slot.qCount)
+        if (!slot || !slot.active || slot.unreadOffset >= slot.qCount)
             return [];
         const out = [];
         const cap = slot.queue.length;
@@ -308,6 +381,15 @@ export function createStreamMultiplexer(options) {
     function close() {
         closed = true;
         finished = true;
+        releaseDecoder();
+        for (const slot of slots.values()) {
+            slot.active = false;
+            slot.queue.length = 0;
+            slot.qHead = 0;
+            slot.qCount = 0;
+            slot.unreadOffset = 0;
+            slot.queuedBytes = 0;
+        }
     }
     function stats(stream) {
         if (stream !== undefined) {
@@ -326,13 +408,18 @@ export function createStreamMultiplexer(options) {
                 deliveredSequence: slot.deliveredSeq,
             };
         }
+        let activeCount = 0;
+        for (const slot of slots.values()) {
+            if (slot.active)
+                activeCount++;
+        }
         return {
-            activeStreams: slots.size,
+            activeStreams: activeCount,
             totalStreamsCreated,
             framesDelivered: totalFramesDelivered,
             duplicatesSuppressed: totalDuplicatesSuppressed,
-            bytesDecoded: decoder.decodedBytes,
-            bufferedBytes: decoder.bufferedBytes,
+            bytesDecoded: decoder ? decoder.decodedBytes : closedBytesDecoded,
+            bufferedBytes: decoder ? decoder.bufferedBytes : 0,
             peakActiveStreams,
             peakQueuedFrames,
         };

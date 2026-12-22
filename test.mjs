@@ -377,11 +377,182 @@ test('decoder enforces explicit and default pending byte budgets without losing 
   assert.deepEqual([...d.finish()], ['1234', '5678'])
   assert.equal(d.bufferedBytes, 0)
 
-  // Default 2nd-chunk budget bounds two huge undrained chunks to 2 * maxFrameBytes
-  const dDefault = new ChatNdjsonDecoder(4)
-  dDefault.push(Buffer.from('a\nb\n')) // 4 bytes
-  assert.throws(() => dDefault.push(Buffer.from('12345\n')), ChatProtocolError) // 4 + 6 > 8
-  assert.deepEqual([...dDefault.finish()], ['a', 'b'])
+  // Default without maxPendingBytes preserves legacy 2-chunk count bound on early break
+  const dLegacy = new ChatNdjsonDecoder(2)
+  assert.equal(dLegacy.push(Buffer.from('a\nb\nc\n')).next().value, 'a')
+  assert.deepEqual([...dLegacy.push(Buffer.from('d\n'))], ['b', 'c', 'd'])
+
+  // Direct enqueue() after failure throws ChatProtocolError immediately
+  const dFail = new ChatNdjsonDecoder(2)
+  assert.throws(() => [...dFail.push(Buffer.from('abc\n'))], ChatProtocolError)
+  assert.throws(() => dFail.enqueue(Buffer.from('a\n')), ChatProtocolError)
+  assert.throws(() => dFail.enqueue(new Uint8Array(0)), ChatProtocolError)
+})
+
+test('multi-line batch decode strips exactly one leading UTF-8 BOM per line matching split decode', () => {
+  const chunk = Buffer.from('a\n\uFEFFb\nc\n')
+  const dBatch = new ChatNdjsonDecoder()
+  assert.deepEqual([...dBatch.push(chunk)], ['a', 'b', 'c'])
+
+  const dSplit = new ChatNdjsonDecoder()
+  const splitOut = []
+  for (const b of chunk) for (const l of dSplit.push(Uint8Array.of(b))) splitOut.push(l)
+  assert.deepEqual(splitOut, ['a', 'b', 'c'])
+
+  // Double BOM strips only one per line, matching per-line TextDecoder
+  const dDouble = new ChatNdjsonDecoder()
+  assert.deepEqual([...dDouble.push(Buffer.from('\uFEFF\uFEFFa\n\uFEFF\uFEFFb\n\uFEFF\n'))], ['\uFEFFa', '\uFEFFb', ''])
+})
+
+test('encode handles mutating getters safely and returns exact standalone Uint8Array buffers', () => {
+  let reads = 0
+  const mutatingGetter = {
+    stream: 's',
+    get sequence() { return ++reads === 1 ? 1 : -1 },
+    data: 'hi',
+  }
+  const encoded = encode(mutatingGetter)
+  assert.equal(reads, 1)
+  assert.equal(JSON.parse(new TextDecoder().decode(encoded)).sequence, 1)
+  assert.equal(encoded.byteOffset, 0)
+  assert.equal(encoded.buffer.byteLength, encoded.byteLength)
+
+  let badReads = 0
+  assert.throws(() => encode({
+    stream: 's',
+    get sequence() { return ++badReads === 1 ? 0 : 1 },
+    data: 'hi',
+  }), ChatProtocolError)
+
+  const batch = encodeBatch([
+    { stream: 's', sequence: 1, data: 'one' },
+    { stream: 's', sequence: 2, data: 'two' },
+  ])
+  assert.equal(Object.getPrototypeOf(batch), Uint8Array.prototype)
+  assert.equal(batch.byteOffset, 0)
+  assert.equal(batch.buffer.byteLength, batch.byteLength)
+})
+
+test('replay buffer guards reentrant append and isolates retained history from external mutations', () => {
+  const b = createReplayBuffer({ stream: 's', maxFrames: 4 })
+  assert.throws(() => b.append({ toJSON() { b.append('inner'); return 'outer' } }), ChatProtocolError)
+  assert.equal(b.size, 0)
+  assert.equal(b.latestCursor().afterSequence, 0)
+
+  const payload = { text: 'original', nested: [1, 2] }
+  const entry = b.append(payload, 10)
+  payload.text = 'mutated-input'
+  payload.nested.push(99)
+  entry.frame.data.text = 'mutated-returned'
+  entry.encoded[0] = 0
+
+  const r1 = b.replayAfter(0)
+  assert.deepEqual(r1.frames[0].data, { text: 'original', nested: [1, 2] })
+  assert.equal(r1.encoded[0][0], 123) // '{'
+  r1.frames[0].data.text = 'mutated-replay'
+  r1.encoded[0][0] = 0
+
+  const r2 = b.replayAfter(0)
+  assert.deepEqual(r2.frames[0].data, { text: 'original', nested: [1, 2] })
+  assert.equal(r2.encoded[0][0], 123)
+})
+
+test('multiplexer rechecks state after parse callbacks, blocks reentry, and releases buffers on close', () => {
+  // parse registering another stream must not exceed maxStreams
+  let m = createStreamMultiplexer({
+    maxStreams: 1,
+    parse(v, s) {
+      if (s === 's') m.register({ stream: 'z', afterSequence: 0 })
+      return String(v)
+    },
+  })
+  assert.throws(() => m.push(encode({ stream: 's', sequence: 1, data: 'hi' })), ChatProtocolError)
+  assert.equal(m.stats().activeStreams, 1)
+  assert.equal(m.cursor('s'), undefined)
+
+  // parse calling close() must not deliver
+  let delivered = 0
+  let mCloseParse = createStreamMultiplexer({
+    parse(v) { mCloseParse.close(); return String(v) },
+  })
+  assert.throws(
+    () => mCloseParse.push(encode({ stream: 's', sequence: 1, data: 'hi' }), () => { delivered++ }),
+    ChatProtocolError,
+  )
+  assert.equal(delivered, 0)
+  assert.equal(mCloseParse.stats().bufferedBytes, 0)
+
+  // onFrame calling close() stops subsequent lines in the same chunk and releases memory
+  const seen = []
+  const mCloseFrame = createStreamMultiplexer({ parse: String })
+  mCloseFrame.push(
+    encodeBatch([
+      { stream: 's', sequence: 1, data: 'first' },
+      { stream: 's', sequence: 2, data: 'second' },
+      { stream: 's', sequence: 3, data: 'third' },
+    ]),
+    d => {
+      seen.push(d.frame.data)
+      d.ack()
+      mCloseFrame.close()
+    },
+  )
+  assert.deepEqual(seen, ['first'])
+  assert.equal(mCloseFrame.stats().bufferedBytes, 0)
+  assert.equal(mCloseFrame.stats().activeStreams, 0)
+  assert.equal(mCloseFrame.cursor('s').afterSequence, 1)
+  assert.throws(() => mCloseFrame.push(encode({ stream: 's', sequence: 2, data: 'x' })), ChatProtocolError)
+
+  // Reentrant push inside parse is rejected
+  let mReenter = createStreamMultiplexer({
+    parse(v) {
+      mReenter.push(encode({ stream: 'other', sequence: 1, data: 'x' }))
+      return String(v)
+    },
+  })
+  assert.throws(() => mReenter.push(encode({ stream: 's', sequence: 1, data: 'a' })), ChatProtocolError)
+})
+
+test('early return releases async reader buffers and resumable .throw() never triggers reconnect', async () => {
+  const bigBatch = encodeBatch(
+    Array.from({ length: 100 }, (_, i) => ({ stream: 'a', sequence: i + 1, data: 'x'.repeat(1000) })),
+  )
+  const rf = readFrames(source(bigBatch), { cursor: start, parse: String })
+  const first = (await rf.next()).value
+  assert.ok(rf.stats().bufferedBytes > 50_000)
+  assert.equal(rf.stats().queuedFrames, 1)
+  await rf.return()
+  assert.equal(rf.stats().bufferedBytes, 0)
+  assert.equal(rf.stats().queuedFrames, 0)
+  assert.equal(rf.stats().queuedBytes, 0)
+  assert.equal(rf.stats().framesDelivered, 1)
+  assert.ok(rf.stats().bytesDecoded > 0)
+  assert.throws(first.ack, ChatProtocolError)
+
+  // readResumableFrames early return releases inner decoder & bufferedBytes
+  let connects = 0
+  const rr = readResumableFrames(() => { connects++; return source(bigBatch) }, {
+    cursor: start, parse: String, maxReconnects: 3,
+  })
+  await rr.next()
+  assert.ok(rr.stats().bufferedBytes > 50_000)
+  await rr.return()
+  assert.equal(rr.stats().bufferedBytes, 0)
+  assert.equal(rr.stats().queuedFrames, 0)
+  assert.equal(rr.stats().framesDelivered, 1)
+  assert.equal(connects, 1)
+
+  // readResumableFrames .throw(userError) while yielded propagates without reconnecting
+  let throwConnects = 0
+  const userErr = Error('consumer handler failure')
+  const rrThrow = readResumableFrames(() => { throwConnects++; return source(bigBatch) }, {
+    cursor: start, parse: String, maxReconnects: 3,
+  })
+  await rrThrow.next()
+  await assert.rejects(rrThrow.throw(userErr), e => e === userErr)
+  assert.equal(throwConnects, 1)
+  assert.equal(rrThrow.stats().reconnects, 0)
+  assert.equal(rrThrow.stats().bufferedBytes, 0)
 })
 
 test('checkNextSequence matches applySequence invariants with zero allocation', () => {
