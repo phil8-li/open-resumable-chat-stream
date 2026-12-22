@@ -11,10 +11,18 @@ import {
 export const DEFAULT_MAX_STREAMS = 1024
 export const DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM = 64
 
+export type MultiplexerDiagnosticEvent = {
+  type: "cancelled" | "cancelled_frame_dropped"
+  stream: string
+}
+
 export type StreamMultiplexerOptions<T> = {
   parse: (value: unknown, stream: string) => T
   /** Maximum concurrent tracked streams (default 1024). */
   maxStreams?: number
+  /** FIFO tombstones for late frames. Defaults to max(4096, 4 * maxStreams). */
+  maxCancelledStreams?: number
+  onDiagnostic?: (event: MultiplexerDiagnosticEvent) => void
   /** Maximum unacknowledged frames buffered per stream (default 64). */
   maxQueuedFramesPerStream?: number
   /** Optional maximum unacknowledged UTF-8 bytes buffered per stream. */
@@ -66,6 +74,11 @@ export type MultiplexerStats = {
   bytesDecoded: number
   bufferedBytes: number
   peakActiveStreams: number
+  /** Aggregate bytes across all active streams, excluding line delimiters. */
+  queuedBytes: number
+  peakQueuedBytes: number
+  cancelledStreams: number
+  cancelledFramesDropped: number
   peakQueuedFrames: number
 }
 
@@ -80,6 +93,8 @@ type QueuedEntry<T> = {
 type StreamSlot<T> = {
   stream: string
   active: boolean
+  detach?: () => void
+  cancellation?: { reason: unknown }
   committedSeq: number
   committedCursor: number | undefined
   deliveredSeq: number
@@ -96,7 +111,9 @@ type StreamSlot<T> = {
 }
 
 export type StreamMultiplexer<T> = {
-  register: (cursor: Cursor) => void
+  register: (cursor: Cursor, options?: { signal?: AbortSignal }) => void
+  cancel: (stream: string, reason?: unknown) => boolean
+  isCancelled: (stream: string) => boolean
   unregister: (stream: string) => boolean
   cursor: (stream: string) => Cursor | undefined
   cursors: () => Map<string, Cursor>
@@ -120,11 +137,13 @@ export function createStreamMultiplexer<T>(
   options: StreamMultiplexerOptions<T>,
 ): StreamMultiplexer<T> {
   if (!options || typeof options !== "object" || typeof options.parse !== "function") {
-    throw new ChatProtocolError("Invalid multiplexer options")
+    throw new ChatProtocolError("Invalid multiplexer options", "INVALID_OPTIONS")
   }
   const {
     parse,
     maxStreams = DEFAULT_MAX_STREAMS,
+    maxCancelledStreams = Math.max(maxStreams * 4, 4096),
+    onDiagnostic,
     maxQueuedFramesPerStream = DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM,
     maxQueuedBytesPerStream,
     maxBytes,
@@ -137,16 +156,19 @@ export function createStreamMultiplexer<T>(
 
   signal?.throwIfAborted()
   if (!Number.isSafeInteger(maxStreams) || maxStreams < 1) {
-    throw new ChatProtocolError("Invalid maxStreams limit")
+    throw new ChatProtocolError("Invalid maxStreams limit", "INVALID_OPTIONS")
+  }
+  if (!Number.isSafeInteger(maxCancelledStreams) || maxCancelledStreams < 1) {
+    throw new ChatProtocolError("Invalid maxCancelledStreams limit", "INVALID_OPTIONS")
   }
   if (!Number.isSafeInteger(maxQueuedFramesPerStream) || maxQueuedFramesPerStream < 1) {
-    throw new ChatProtocolError("Invalid per-stream frame queue limit")
+    throw new ChatProtocolError("Invalid per-stream frame queue limit", "INVALID_OPTIONS")
   }
   if (
     maxQueuedBytesPerStream !== undefined &&
     (!Number.isSafeInteger(maxQueuedBytesPerStream) || maxQueuedBytesPerStream < 1)
   ) {
-    throw new ChatProtocolError("Invalid per-stream byte queue limit")
+    throw new ChatProtocolError("Invalid per-stream byte queue limit", "INVALID_OPTIONS")
   }
 
   let decoder: ChatNdjsonDecoder | undefined = new ChatNdjsonDecoder(maxBytes, maxPendingBytes)
@@ -160,6 +182,20 @@ export function createStreamMultiplexer<T>(
   let totalDuplicatesSuppressed = 0
   let peakActiveStreams = 0
   let peakQueuedFrames = 0
+  let queuedBytes = 0
+  let peakQueuedBytes = 0
+  let cancelledStreams = 0
+  let cancelledFramesDropped = 0
+  const cancelled = new Set<string>()
+
+  function emit(type: MultiplexerDiagnosticEvent["type"], stream: string) {
+    try { onDiagnostic?.({ type, stream }) } catch { /* observer only */ }
+  }
+
+  function dropCancelledFrame(stream: string) {
+    cancelledFramesDropped++
+    emit("cancelled_frame_dropped", stream)
+  }
 
   function releaseDecoder(): void {
     if (decoder !== undefined) {
@@ -190,35 +226,70 @@ export function createStreamMultiplexer<T>(
     }
   }
 
-  function register(cursor: Cursor): void {
+  function register(cursor: Cursor, options?: { signal?: AbortSignal }): void {
     signal?.throwIfAborted()
-    if (closed) throw new ChatProtocolError("Multiplexer closed")
+    if (closed) throw new ChatProtocolError("Multiplexer closed", "READER_CLOSED")
     const checked = checkpointCursor(cursor)
     if (slots.has(checked.stream)) {
-      throw new ChatProtocolError("Stream already registered")
+      throw new ChatProtocolError("Stream already registered", "INVALID_OPTIONS")
     }
     if (slots.size >= maxStreams) {
-      throw new ChatProtocolError("Too many streams")
+      throw new ChatProtocolError("Too many streams", "STREAM_LIMIT")
     }
-    slots.set(checked.stream, makeSlot(checked))
+    const slot = makeSlot(checked)
+    const local = options?.signal
+    cancelled.delete(slot.stream)
+    slots.set(slot.stream, slot)
     totalStreamsCreated++
     if (slots.size > peakActiveStreams) peakActiveStreams = slots.size
+    if (local) {
+      const onAbort = () => cancel(slot.stream, local.reason)
+      if (local.aborted) onAbort()
+      else {
+        local.addEventListener("abort", onAbort, { once: true })
+        slot.detach = () => local.removeEventListener("abort", onAbort)
+      }
+    }
   }
 
   if (initialCursors !== undefined) {
     for (const c of initialCursors) register(c)
   }
 
-  function unregister(stream: string): boolean {
-    const slot = slots.get(stream)
-    if (!slot) return false
+  function releaseSlot(slot: StreamSlot<T>) {
+    slot.detach?.()
+    slot.detach = undefined
+    queuedBytes -= slot.queuedBytes
     slot.active = false
     slot.queue.length = 0
     slot.qHead = 0
     slot.qCount = 0
     slot.unreadOffset = 0
     slot.queuedBytes = 0
+  }
+
+  function unregister(stream: string): boolean {
+    const slot = slots.get(stream)
+    if (!slot) return false
+    releaseSlot(slot)
     return slots.delete(stream)
+  }
+
+  function cancel(stream: string, reason?: unknown): boolean {
+    const slot = slots.get(stream)
+    if (!slot?.active) return false
+    // Keep the reason only on the old delivery's slot, never in the tombstones.
+    slot.cancellation = { reason }
+    unregister(stream)
+    if (cancelled.size >= maxCancelledStreams) cancelled.delete(cancelled.values().next().value!)
+    cancelled.add(stream)
+    cancelledStreams++
+    emit("cancelled", stream)
+    return true
+  }
+
+  function isCancelled(stream: string): boolean {
+    return cancelled.has(stream)
   }
 
   function formatCursor(stream: string, seq: number, cur: number | undefined): Cursor {
@@ -240,10 +311,15 @@ export function createStreamMultiplexer<T>(
   }
 
   function ackEntry(slot: StreamSlot<T>, seq: number, nextCursor: number | undefined): Cursor {
+    if (slot.cancellation) {
+      const { reason } = slot.cancellation
+      if (reason !== undefined) throw reason
+      throw new ChatProtocolError("Stream cancelled", "STREAM_CANCELLED")
+    }
     if (seq > slot.committedSeq) {
       signal?.throwIfAborted()
       if (closed || !slot.active || seq !== slot.committedSeq + 1 || slot.qCount === 0) {
-        throw new ChatProtocolError("Expected in-order acknowledgement on an open stream")
+        throw new ChatProtocolError("Expected in-order acknowledgement on an open stream", "INVALID_ACK")
       }
       const headEntry = slot.queue[slot.qHead]!
       slot.queue[slot.qHead] = undefined
@@ -251,6 +327,7 @@ export function createStreamMultiplexer<T>(
       slot.qCount--
       if (slot.unreadOffset > 0) slot.unreadOffset--
       slot.queuedBytes -= headEntry.bytes
+      queuedBytes -= headEntry.bytes
       slot.committedSeq = seq
       slot.committedCursor = nextCursor
     }
@@ -272,6 +349,8 @@ export function createStreamMultiplexer<T>(
     slot.queue[tail] = entry
     slot.qCount++
     slot.queuedBytes += entry.bytes
+    queuedBytes += entry.bytes
+    if (queuedBytes > peakQueuedBytes) peakQueuedBytes = queuedBytes
     if (slot.qCount > slot.peakQueuedFrames) {
       slot.peakQueuedFrames = slot.qCount
       if (slot.qCount > peakQueuedFrames) peakQueuedFrames = slot.qCount
@@ -288,7 +367,7 @@ export function createStreamMultiplexer<T>(
   ): number {
     signal?.throwIfAborted()
     if (processing) throw new ChatProtocolError("Reentrant multiplexer push is not allowed")
-    if (closed || finished || decoder === undefined) throw new ChatProtocolError("Multiplexer closed")
+    if (closed || finished || decoder === undefined) throw new ChatProtocolError("Multiplexer closed", "READER_CLOSED")
     const activeDecoder = decoder
     processing = true
     finished = true
@@ -308,8 +387,12 @@ export function createStreamMultiplexer<T>(
         let slot = slots.get(stream)
         let isNewSlot = false
         if (!slot) {
+          if (cancelled.has(stream)) {
+            dropCancelledFrame(stream)
+            continue
+          }
           if (!allowDynamicStreams) {
-            const err = new ChatProtocolError("Unknown stream")
+            const err = new ChatProtocolError("Unknown stream", "UNKNOWN_STREAM")
             if (onStreamError) {
               onStreamError(stream, err)
               continue
@@ -317,7 +400,7 @@ export function createStreamMultiplexer<T>(
             throw err
           }
           if (slots.size >= maxStreams) {
-            const err = new ChatProtocolError("Too many streams")
+            const err = new ChatProtocolError("Too many streams", "STREAM_LIMIT")
             if (onStreamError) {
               onStreamError(stream, err)
               continue
@@ -341,19 +424,23 @@ export function createStreamMultiplexer<T>(
           }
           if (slot) {
             if (slot.qCount >= maxQueuedFramesPerStream) {
-              throw new ChatProtocolError("Too many unacknowledged frames")
+              throw new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT")
             }
             if (
               maxQueuedBytesPerStream !== undefined &&
               slot.queuedBytes + lineBytes > maxQueuedBytesPerStream
             ) {
-              throw new ChatProtocolError("Too many unacknowledged bytes")
+              throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
             }
           } else if (maxQueuedBytesPerStream !== undefined && lineBytes > maxQueuedBytesPerStream) {
-            throw new ChatProtocolError("Too many unacknowledged bytes")
+            throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
           }
           parsed = parse(data, stream)
         } catch (err) {
+          if (slot?.cancellation) {
+            dropCancelledFrame(stream)
+            continue
+          }
           if (onStreamError) {
             onStreamError(stream, err instanceof Error ? err : new Error(String(err)))
             continue
@@ -363,8 +450,12 @@ export function createStreamMultiplexer<T>(
 
         // Re-verify open state, signal, slot identity, and capacity after user `parse` callback.
         signal?.throwIfAborted()
-        if (closed) throw new ChatProtocolError("Multiplexer closed")
+        if (closed) throw new ChatProtocolError("Multiplexer closed", "READER_CLOSED")
 
+        if (slot?.cancellation || (isNewSlot && cancelled.has(stream))) {
+          dropCancelledFrame(stream)
+          continue
+        }
         const currentSlot = slots.get(stream)
         if (isNewSlot) {
           if (currentSlot !== undefined) {
@@ -376,7 +467,7 @@ export function createStreamMultiplexer<T>(
             throw err
           }
           if (slots.size >= maxStreams) {
-            const err = new ChatProtocolError("Too many streams")
+            const err = new ChatProtocolError("Too many streams", "STREAM_LIMIT")
             if (onStreamError) {
               onStreamError(stream, err)
               continue
@@ -397,7 +488,7 @@ export function createStreamMultiplexer<T>(
             throw err
           }
           if (slot!.qCount >= maxQueuedFramesPerStream) {
-            const err = new ChatProtocolError("Too many unacknowledged frames")
+            const err = new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT")
             if (onStreamError) {
               onStreamError(stream, err)
               continue
@@ -408,7 +499,7 @@ export function createStreamMultiplexer<T>(
             maxQueuedBytesPerStream !== undefined &&
             slot!.queuedBytes + lineBytes > maxQueuedBytesPerStream
           ) {
-            const err = new ChatProtocolError("Too many unacknowledged bytes")
+            const err = new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
             if (onStreamError) {
               onStreamError(stream, err)
               continue
@@ -491,23 +582,24 @@ export function createStreamMultiplexer<T>(
   function ack(stream: string, sequence?: number): Cursor {
     signal?.throwIfAborted()
     const slot = slots.get(stream)
-    if (!slot) throw new ChatProtocolError("Unknown stream")
+    if (!slot && cancelled.has(stream)) throw new ChatProtocolError("Stream cancelled", "STREAM_CANCELLED")
+    if (!slot) throw new ChatProtocolError("Unknown stream", "UNKNOWN_STREAM")
     if (sequence !== undefined) {
       if (!Number.isSafeInteger(sequence) || sequence < 1) {
-        throw new ChatProtocolError("Invalid sequence")
+        throw new ChatProtocolError("Invalid sequence", "INVALID_SEQUENCE")
       }
       if (sequence === slot.committedSeq) {
         return formatCursor(slot.stream, slot.committedSeq, slot.committedCursor)
       }
       if (sequence < slot.committedSeq) {
-        throw new ChatProtocolError("Sequence already acknowledged")
+        throw new ChatProtocolError("Sequence already acknowledged", "INVALID_ACK")
       }
       if (slot.qCount === 0 || slot.queue[slot.qHead]!.seq !== sequence) {
-        throw new ChatProtocolError("Expected in-order acknowledgement on an open stream")
+        throw new ChatProtocolError("Expected in-order acknowledgement on an open stream", "INVALID_ACK")
       }
     }
     if (slot.qCount === 0) {
-      throw new ChatProtocolError("No unacknowledged frames for stream")
+      throw new ChatProtocolError("No unacknowledged frames for stream", "INVALID_ACK")
     }
     const head = slot.queue[slot.qHead]!
     return ackEntry(slot, head.seq, head.nextCursor)
@@ -517,14 +609,8 @@ export function createStreamMultiplexer<T>(
     closed = true
     finished = true
     releaseDecoder()
-    for (const slot of slots.values()) {
-      slot.active = false
-      slot.queue.length = 0
-      slot.qHead = 0
-      slot.qCount = 0
-      slot.unreadOffset = 0
-      slot.queuedBytes = 0
-    }
+    for (const slot of slots.values()) releaseSlot(slot)
+    cancelled.clear()
   }
 
   function stats(): MultiplexerStats
@@ -557,12 +643,18 @@ export function createStreamMultiplexer<T>(
       bytesDecoded: decoder ? decoder.decodedBytes : closedBytesDecoded,
       bufferedBytes: decoder ? decoder.bufferedBytes : 0,
       peakActiveStreams,
+      queuedBytes,
+      peakQueuedBytes,
+      cancelledStreams,
+      cancelledFramesDropped,
       peakQueuedFrames,
     }
   }
 
   return {
     register,
+    cancel,
+    isCancelled,
     unregister,
     cursor,
     cursors,

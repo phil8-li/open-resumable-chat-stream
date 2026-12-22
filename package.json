@@ -24,6 +24,10 @@
       "types": "./dist/replay.d.ts",
       "default": "./dist/replay.js"
     },
+    "./transport": {
+      "types": "./dist/transport.d.ts",
+      "default": "./dist/transport.js"
+    },
     "./multiplexer": {
       "types": "./dist/multiplexer.d.ts",
       "default": "./dist/multiplexer.js"
@@ -31,7 +35,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test test.mjs",
+    "test": "npm run build && node --test test.mjs test-robustness.mjs",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit"
   },

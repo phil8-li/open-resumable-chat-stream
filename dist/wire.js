@@ -12,7 +12,7 @@ export function decodeFrameLine(line) {
         value = JSON.parse(line);
     }
     catch {
-        throw new ChatProtocolError("Invalid frame JSON");
+        throw new ChatProtocolError("Invalid frame JSON", "INVALID_JSON");
     }
     if (!value ||
         typeof value !== "object" ||
@@ -23,7 +23,7 @@ export function decodeFrameLine(line) {
         value.sequence < 1 ||
         (value.cursor !== undefined && (!Number.isSafeInteger(value.cursor) || value.cursor < 1)) ||
         !Object.hasOwn(value, "data")) {
-        throw new ChatProtocolError("Invalid stream frame");
+        throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME");
     }
     return value;
 }
@@ -43,7 +43,7 @@ export function checkpointCursor(initial) {
         !initial.stream ||
         !Number.isSafeInteger(initial.afterSequence) ||
         initial.afterSequence < 0) {
-        throw new ChatProtocolError("Invalid cursor");
+        throw new ChatProtocolError("Invalid cursor", "INVALID_CURSOR");
     }
     const { stream, afterSequence, cursor } = initial;
     createSequenceState({ lastSequence: afterSequence, lastCursor: cursor });

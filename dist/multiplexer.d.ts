@@ -1,10 +1,17 @@
 import { type Cursor, type Frame } from "./wire.js";
 export declare const DEFAULT_MAX_STREAMS = 1024;
 export declare const DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM = 64;
+export type MultiplexerDiagnosticEvent = {
+    type: "cancelled" | "cancelled_frame_dropped";
+    stream: string;
+};
 export type StreamMultiplexerOptions<T> = {
     parse: (value: unknown, stream: string) => T;
     /** Maximum concurrent tracked streams (default 1024). */
     maxStreams?: number;
+    /** FIFO tombstones for late frames. Defaults to max(4096, 4 * maxStreams). */
+    maxCancelledStreams?: number;
+    onDiagnostic?: (event: MultiplexerDiagnosticEvent) => void;
     /** Maximum unacknowledged frames buffered per stream (default 64). */
     maxQueuedFramesPerStream?: number;
     /** Optional maximum unacknowledged UTF-8 bytes buffered per stream. */
@@ -53,10 +60,19 @@ export type MultiplexerStats = {
     bytesDecoded: number;
     bufferedBytes: number;
     peakActiveStreams: number;
+    /** Aggregate bytes across all active streams, excluding line delimiters. */
+    queuedBytes: number;
+    peakQueuedBytes: number;
+    cancelledStreams: number;
+    cancelledFramesDropped: number;
     peakQueuedFrames: number;
 };
 export type StreamMultiplexer<T> = {
-    register: (cursor: Cursor) => void;
+    register: (cursor: Cursor, options?: {
+        signal?: AbortSignal;
+    }) => void;
+    cancel: (stream: string, reason?: unknown) => boolean;
+    isCancelled: (stream: string) => boolean;
     unregister: (stream: string) => boolean;
     cursor: (stream: string) => Cursor | undefined;
     cursors: () => Map<string, Cursor>;

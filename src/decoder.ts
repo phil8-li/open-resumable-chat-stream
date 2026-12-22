@@ -3,8 +3,35 @@ export const CHAT_STREAM_MAX_FRAME_BYTES = 8 * 1024 * 1024
 // Stateless single-shot UTF-8 decoder (fatal: true resets automatically per call).
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
 
+export type ChatErrorCode =
+  | "DECODER_FAILED"
+  | "FRAME_BYTE_LIMIT"
+  | "INVALID_ACK"
+  | "INVALID_CALLBACK"
+  | "INVALID_CURSOR"
+  | "INVALID_FRAME"
+  | "INVALID_JSON"
+  | "INVALID_OPTIONS"
+  | "INVALID_SEQUENCE"
+  | "INVALID_SEQUENCE_STATE"
+  | "INVALID_UTF8"
+  | "MIXED_SEQUENCE_MODE"
+  | "PARSE_ERROR"
+  | "PENDING_BYTE_LIMIT"
+  | "PENDING_CHUNK_LIMIT"
+  | "PROTOCOL_ERROR"
+  | "QUEUE_BYTE_LIMIT"
+  | "QUEUE_FRAME_LIMIT"
+  | "READER_CLOSED"
+  | "REPLAY_WINDOW_EXPIRED"
+  | "SEQUENCE_GAP"
+  | "STREAM_CANCELLED"
+  | "STREAM_LIMIT"
+  | "UNKNOWN_STREAM"
+  | "WRONG_STREAM"
+
 export class ChatProtocolError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly code: ChatErrorCode = "PROTOCOL_ERROR") {
     super(message)
     this.name = "ChatProtocolError"
   }
@@ -34,10 +61,10 @@ export class ChatNdjsonDecoder {
 
   constructor(maxFrameBytes = CHAT_STREAM_MAX_FRAME_BYTES, maxPendingBytes?: number) {
     if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
-      throw new ChatProtocolError("The chat frame limit is invalid.")
+      throw new ChatProtocolError("The chat frame limit is invalid.", "INVALID_OPTIONS")
     }
     if (maxPendingBytes !== undefined && (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < 1)) {
-      throw new ChatProtocolError("The pending byte limit is invalid.")
+      throw new ChatProtocolError("The pending byte limit is invalid.", "INVALID_OPTIONS")
     }
     this.maxFrameBytes = maxFrameBytes
     this.maxPendingBytes = maxPendingBytes
@@ -60,15 +87,15 @@ export class ChatNdjsonDecoder {
 
   /** Enqueue one chunk while enforcing chunk-count and opt-in pending byte budgets. */
   enqueue(chunk: Uint8Array): void {
-    if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+    if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.", "DECODER_FAILED")
     const len = chunk.byteLength
     if (len === 0) return
     // Allow a previous unread tail and one new chunk, never an unbounded queue.
     if (this.headChunk !== undefined && this.nextChunk !== undefined) {
-      throw new ChatProtocolError("Drain pending input before pushing another chunk.")
+      throw new ChatProtocolError("Drain pending input before pushing another chunk.", "PENDING_CHUNK_LIMIT")
     }
     if (this.maxPendingBytes !== undefined && len > this.maxPendingBytes - this.pendingBytes) {
-      throw new ChatProtocolError("Pending decoder input exceeds byte limit.")
+      throw new ChatProtocolError("Pending decoder input exceeds byte limit.", "PENDING_BYTE_LIMIT")
     }
     if (this.headChunk === undefined) {
       this.headChunk = chunk
@@ -108,7 +135,7 @@ export class ChatNdjsonDecoder {
    */
   nextLine(final = false): string | undefined {
     while (true) {
-      if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+      if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.", "DECODER_FAILED")
       if (this.batchText !== undefined) {
         return this.consumeBatchLine()
       }
@@ -136,7 +163,7 @@ export class ChatNdjsonDecoder {
       }
       if (this.bytes === 0) {
         if (lineLen > this.maxFrameBytes) {
-          this.fail("The chat stream returned an oversized frame.")
+          this.fail("The chat stream returned an oversized frame.", "FRAME_BYTE_LIMIT")
         }
         const line = lineLen === 0 ? "" : this.decodeView(chunk.subarray(offset, newline))
         this._lastLineBytes = lineLen
@@ -170,10 +197,10 @@ export class ChatNdjsonDecoder {
 
   private drainEach(final: boolean, onLine: (line: string) => void): void {
     while (true) {
-      if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+      if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.", "DECODER_FAILED")
       while (this.batchText !== undefined) {
         onLine(this.consumeBatchLine())
-        if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+        if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.", "DECODER_FAILED")
       }
       const chunk = this.headChunk
       if (chunk === undefined) break
@@ -198,7 +225,7 @@ export class ChatNdjsonDecoder {
       }
       if (this.bytes === 0) {
         if (lineLen > this.maxFrameBytes) {
-          this.fail("The chat stream returned an oversized frame.")
+          this.fail("The chat stream returned an oversized frame.", "FRAME_BYTE_LIMIT")
         }
         const line = lineLen === 0 ? "" : this.decodeView(chunk.subarray(offset, newline))
         this._lastLineBytes = lineLen
@@ -302,7 +329,7 @@ export class ChatNdjsonDecoder {
     this.nextChunk = undefined
   }
 
-  private fail(message: string): never {
+  private fail(message: string, code: ChatErrorCode): never {
     this.failed = true
     this.batchText = undefined
     this.headChunk = undefined
@@ -311,13 +338,13 @@ export class ChatNdjsonDecoder {
     this.pendingBytes = 0
     this.bytes = 0
     this.buffer = undefined
-    throw new ChatProtocolError(message)
+    throw new ChatProtocolError(message, code)
   }
 
   private appendSlice(chunk: Uint8Array, start: number, end: number): void {
     const len = end - start
     if (this.bytes + len > this.maxFrameBytes) {
-      this.fail("The chat stream returned an oversized frame.")
+      this.fail("The chat stream returned an oversized frame.", "FRAME_BYTE_LIMIT")
     }
     const required = this.bytes + len
     let buf = this.buffer
@@ -340,7 +367,7 @@ export class ChatNdjsonDecoder {
     try {
       return UTF8_DECODER.decode(view)
     } catch {
-      this.fail("The chat stream returned invalid UTF-8.")
+      this.fail("The chat stream returned invalid UTF-8.", "INVALID_UTF8")
     }
   }
 
