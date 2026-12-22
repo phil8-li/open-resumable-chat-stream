@@ -1,0 +1,183 @@
+import { CHAT_STREAM_MAX_FRAME_BYTES, ChatProtocolError } from "./decoder.js";
+import { ReplayWindowExpiredError } from "./sequence.js";
+import { checkpointCursor, decodeFrameLine, encodeLineUtf8, serializeFrameLine } from "./wire.js";
+function invalid(message) {
+    throw new ChatProtocolError(message, "INVALID_OPTIONS");
+}
+function networkDelay(ms, signal) {
+    return new Promise((resolve, reject) => {
+        signal?.throwIfAborted();
+        const timer = setTimeout(() => {
+            signal?.removeEventListener("abort", abort);
+            resolve();
+        }, ms);
+        function abort() {
+            clearTimeout(timer);
+            reject(signal.reason);
+        }
+        signal?.addEventListener("abort", abort, { once: true });
+    });
+}
+/** Deterministic test fixture, not a production transport or an authorization boundary. */
+export function createMemoryTransport(options) {
+    const { frames, seed = 1, split = "fixed", chunkBytes = 16 * 1024, blankLines = false, replayOverlap = 0, replayWindowFrames, networkDelayMs = 0, faults = [], } = options;
+    if (!Number.isSafeInteger(seed) || !["1byte", "mid-utf8", "random", "fixed"].includes(split) ||
+        !Number.isSafeInteger(chunkBytes) || chunkBytes < 1 ||
+        !Number.isSafeInteger(replayOverlap) || replayOverlap < 0 ||
+        (replayWindowFrames !== undefined && (!Number.isSafeInteger(replayWindowFrames) || replayWindowFrames < 1)) ||
+        !Number.isFinite(networkDelayMs) || networkDelayMs < 0) {
+        invalid("Invalid memory transport settings");
+    }
+    let state = seed >>> 0;
+    function random(limit) {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return 1 + Math.floor((state / 0x100000000) * limit);
+    }
+    const stats = {
+        connections: 0, chunksSent: 0, bytesSent: 0, faultsInjected: 0, disconnects: 0, networkWaitMs: 0,
+    };
+    const logs = new Map();
+    // Capture the serialized envelope, not mutable fields from the caller's object.
+    for (const frame of frames) {
+        const line = serializeFrameLine(frame);
+        const { stream, sequence } = decodeFrameLine(line);
+        let log = logs.get(stream);
+        if (!log) {
+            log = [];
+            logs.set(stream, log);
+        }
+        if (log.length && sequence !== log[log.length - 1].sequence + 1) {
+            invalid("Expected a consecutive memory transport log; use faults for gaps and duplicates");
+        }
+        log.push({ sequence, bytes: encodeLineUtf8(line) });
+    }
+    for (const fault of faults) {
+        const log = logs.get(fault.stream);
+        const index = log ? fault.sequence - log[0].sequence : -1;
+        const record = log?.[index];
+        if (!record || !Number.isSafeInteger(fault.sequence) ||
+            (fault.type === "out-of-order" && !log?.[index + 1]) ||
+            (fault.bytes !== undefined && (!Number.isSafeInteger(fault.bytes) || fault.bytes < 1)) ||
+            !["disconnect", "duplicate", "out-of-order", "drop", "stale-cursor", "oversized",
+                "invalid-utf8", "malformed-json"].includes(fault.type)) {
+            invalid("Invalid memory transport fault");
+        }
+        record.faults ??= [];
+        record.faults.push({ ...fault });
+    }
+    if (replayWindowFrames !== undefined) {
+        for (const [stream, log] of logs)
+            logs.set(stream, log.slice(-replayWindowFrames));
+    }
+    function* records(cursors) {
+        const active = [];
+        const seen = new Set();
+        for (const initial of cursors) {
+            const { stream, afterSequence } = checkpointCursor(initial);
+            if (seen.has(stream))
+                invalid("Duplicate stream cursor");
+            seen.add(stream);
+            const log = logs.get(stream);
+            if (!log)
+                continue;
+            const earliestSequence = log[0].sequence;
+            const latestSequence = log[log.length - 1].sequence;
+            if (afterSequence < earliestSequence - 1) {
+                throw new ReplayWindowExpiredError({ stream, requestedAfterSequence: afterSequence, earliestSequence, latestSequence });
+            }
+            active.push({ log, index: Math.max(0, afterSequence - earliestSequence + 1 - replayOverlap) });
+        }
+        // Round-robin interleaving preserves the order of each individual log.
+        while (active.length) {
+            for (let i = 0; i < active.length;) {
+                const lane = active[i];
+                if (lane.index >= lane.log.length) {
+                    active.splice(i, 1);
+                    continue;
+                }
+                i++;
+                const record = lane.log[lane.index++];
+                const fault = record.faults?.shift();
+                if (fault)
+                    stats.faultsInjected++;
+                let bytes = record.bytes;
+                if (blankLines)
+                    yield Uint8Array.of(10, 32, 13, 10);
+                switch (fault?.type) {
+                    case "drop": continue;
+                    case "duplicate":
+                        yield bytes;
+                        break;
+                    case "out-of-order":
+                        yield lane.log[lane.index++].bytes;
+                        break;
+                    case "disconnect": {
+                        const cut = Math.min(fault.bytes ?? random(bytes.length - 2), bytes.length - 2);
+                        yield bytes.subarray(0, cut);
+                        stats.disconnects++;
+                        throw new Error("Simulated mid-frame disconnect");
+                    }
+                    case "stale-cursor": {
+                        const raw = decodeFrameLine(new TextDecoder().decode(bytes));
+                        bytes = encodeLineUtf8(JSON.stringify({ ...raw, cursor: record.sequence === 1 ? 0 : 1 }));
+                        break;
+                    }
+                    case "oversized": {
+                        const length = Math.max(bytes.length, (fault.bytes ?? CHAT_STREAM_MAX_FRAME_BYTES + 1) + 1);
+                        const padded = new Uint8Array(length).fill(32);
+                        padded.set(bytes, length - bytes.length);
+                        bytes = padded;
+                        break;
+                    }
+                    case "invalid-utf8":
+                        bytes = Uint8Array.of(255, 10);
+                        break;
+                    case "malformed-json":
+                        bytes = Uint8Array.of(123, 10);
+                        break;
+                }
+                yield bytes;
+            }
+        }
+    }
+    async function* openMultiplexed(cursors, signal) {
+        signal?.throwIfAborted();
+        stats.connections++;
+        for (const bytes of records(cursors)) {
+            for (let start = 0; start < bytes.length;) {
+                signal?.throwIfAborted();
+                let end = Math.min(start + chunkBytes, bytes.length);
+                if (split === "1byte")
+                    end = start + 1;
+                else if (split === "random")
+                    end = start + random(end - start);
+                else if (split === "mid-utf8") {
+                    for (let i = start + 1; i < end; i++) {
+                        if ((bytes[i] & 0xc0) === 0x80) {
+                            end = i;
+                            break;
+                        }
+                    }
+                }
+                if (networkDelayMs > 0) {
+                    const before = performance.now();
+                    try {
+                        await networkDelay(networkDelayMs, signal);
+                    }
+                    finally {
+                        stats.networkWaitMs += performance.now() - before;
+                    }
+                    signal?.throwIfAborted();
+                }
+                stats.chunksSent++;
+                stats.bytesSent += end - start;
+                yield bytes.slice(start, end);
+                start = end;
+            }
+        }
+    }
+    function open(cursor, signal) {
+        return openMultiplexed([cursor], signal);
+    }
+    return { connect: open, open, openMultiplexed, stats: () => ({ ...stats }) };
+}
