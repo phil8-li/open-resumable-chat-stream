@@ -1,5 +1,8 @@
 export const CHAT_STREAM_MAX_FRAME_BYTES = 8 * 1024 * 1024
 
+// Stateless single-shot UTF-8 decoder (fatal: true resets automatically per call).
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
+
 export class ChatProtocolError extends Error {
   constructor(message: string) {
     super(message)
@@ -8,27 +11,84 @@ export class ChatProtocolError extends Error {
 }
 
 export class ChatNdjsonDecoder {
-  private buffer: Uint8Array
+  private buffer: Uint8Array | undefined
   private bytes = 0
   private readonly maxFrameBytes: number
+  private readonly maxPendingBytes: number | undefined
 
-  constructor(maxFrameBytes = CHAT_STREAM_MAX_FRAME_BYTES) {
+  // Two-slot unread queue with an offset cursor avoids subarray() and shift() per line.
+  private headChunk: Uint8Array | undefined
+  private headOffset = 0
+  private nextChunk: Uint8Array | undefined
+  private pendingBytes = 0
+
+  // Optimistic batch-decoded slice of complete lines within headChunk.
+  private batchText: string | undefined
+  private batchCharPos = 0
+  private batchIsAscii = false
+  private batchByteEnd = 0
+
+  private failed = false
+  private _decodedBytes = 0
+  private _lastLineBytes = 0
+
+  constructor(maxFrameBytes = CHAT_STREAM_MAX_FRAME_BYTES, maxPendingBytes?: number) {
     if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
       throw new ChatProtocolError("The chat frame limit is invalid.")
     }
+    if (maxPendingBytes !== undefined && (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < 1)) {
+      throw new ChatProtocolError("The pending byte limit is invalid.")
+    }
     this.maxFrameBytes = maxFrameBytes
-    this.buffer = new Uint8Array(Math.min(maxFrameBytes, 64 * 1024))
+    this.maxPendingBytes = maxPendingBytes
   }
 
-  // The decoder, not the generator, owns unread tails when a consumer breaks.
-  private readonly pending: Uint8Array[] = []
-  private failed = false
+  /** Total UTF-8 bytes decoded across completed lines (including LF delimiters). */
+  get decodedBytes(): number {
+    return this._decodedBytes
+  }
+
+  /** Current bytes retained in the partial-line buffer plus unread pending chunks. */
+  get bufferedBytes(): number {
+    return this.bytes + this.pendingBytes
+  }
+
+  /** UTF-8 byte length of the most recently emitted line (excluding LF). */
+  get lastLineBytes(): number {
+    return this._lastLineBytes
+  }
+
+  /** Enqueue one chunk while enforcing chunk-count and pending byte budgets. */
+  enqueue(chunk: Uint8Array): void {
+    const len = chunk.byteLength
+    if (len === 0) return
+    if (this.failed) return
+    // Allow a previous unread tail and one new chunk, never an unbounded queue.
+    if (this.headChunk !== undefined && this.nextChunk !== undefined) {
+      throw new ChatProtocolError("Drain pending input before pushing another chunk.")
+    }
+    if (this.maxPendingBytes !== undefined) {
+      if (len > this.maxPendingBytes - this.pendingBytes) {
+        throw new ChatProtocolError("Pending decoder input exceeds byte limit.")
+      }
+    } else if (this.headChunk !== undefined) {
+      // Bound combined unread bytes when a second chunk is pushed before draining the first.
+      const defaultPendingLimit = this.maxFrameBytes * 2
+      if (len > defaultPendingLimit - this.pendingBytes) {
+        throw new ChatProtocolError("Pending decoder input exceeds byte limit.")
+      }
+    }
+    if (this.headChunk === undefined) {
+      this.headChunk = chunk
+      this.headOffset = 0
+    } else {
+      this.nextChunk = chunk
+    }
+    this.pendingBytes += len
+  }
 
   push(chunk: Uint8Array): Generator<string> {
-    // Allow a previous unread tail and one new chunk, never an unbounded queue.
-    if (chunk.byteLength && this.pending.length >= 2)
-      throw new ChatProtocolError("Drain pending input before pushing another chunk.")
-    if (!this.failed && chunk.byteLength) this.pending.push(chunk)
+    this.enqueue(chunk)
     return this.drain(false)
   }
 
@@ -36,56 +96,254 @@ export class ChatNdjsonDecoder {
     return this.drain(true)
   }
 
-  private *drain(final: boolean): Generator<string> {
+  /**
+   * Non-generator hot path: synchronously emits every complete line in `chunk`
+   * without allocating a generator or per-line iterator results.
+   */
+  pushEach(chunk: Uint8Array, onLine: (line: string) => void): void {
+    this.enqueue(chunk)
+    this.drainEach(false, onLine)
+  }
+
+  /** Non-generator hot path counterpart to `finish()`. */
+  finishEach(onLine: (line: string) => void): void {
+    this.drainEach(true, onLine)
+  }
+
+  /**
+   * Pull the next complete line without allocating a generator.
+   * Returns `undefined` when no further complete lines are available.
+   */
+  nextLine(final = false): string | undefined {
     while (true) {
       if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
-      const chunk = this.pending[0]
-      if (!chunk) break
-      const newline = chunk.indexOf(10)
+      if (this.batchText !== undefined) {
+        return this.consumeBatchLine()
+      }
+      const chunk = this.headChunk
+      if (chunk === undefined) break
+      const offset = this.headOffset
+      const len = chunk.byteLength
+      const newline = chunk.indexOf(10, offset)
       if (newline < 0) {
-        this.append(chunk)
-        this.pending.shift()
+        this.advanceHeadToNext()
+        this.appendSlice(chunk, offset, len)
         continue
       }
-      this.append(chunk.subarray(0, newline))
-      if (newline + 1 === chunk.length) this.pending.shift()
-      else this.pending[0] = chunk.subarray(newline + 1)
-      yield this.take()
+      // Optimistic batch UTF-8 decode when multiple complete lines sit in headChunk.
+      if (this.bytes === 0 && this.tryStartBatch(chunk, offset, len, newline)) {
+        return this.consumeBatchLine()
+      }
+      const lineLen = newline - offset
+      const nextOffset = newline + 1
+      if (nextOffset === len) {
+        this.advanceHeadToNext()
+      } else {
+        this.headOffset = nextOffset
+        this.pendingBytes -= lineLen + 1
+      }
+      if (this.bytes === 0) {
+        if (lineLen > this.maxFrameBytes) {
+          this.fail("The chat stream returned an oversized frame.")
+        }
+        const line = lineLen === 0 ? "" : this.decodeView(chunk.subarray(offset, newline))
+        this._lastLineBytes = lineLen
+        this._decodedBytes += lineLen + 1
+        return line
+      }
+      if (lineLen > 0) this.appendSlice(chunk, offset, newline)
+      const totalLineBytes = this.bytes
+      const line = this.take()
+      this._lastLineBytes = totalLineBytes
+      this._decodedBytes += totalLineBytes + 1
+      return line
     }
-    if (final && this.bytes) yield this.take()
+    if (final && this.bytes > 0) {
+      const totalLineBytes = this.bytes
+      const line = this.take()
+      this._lastLineBytes = totalLineBytes
+      this._decodedBytes += totalLineBytes
+      return line
+    }
+    return undefined
+  }
+
+  private *drain(final: boolean): Generator<string> {
+    while (true) {
+      const line = this.nextLine(final)
+      if (line === undefined) return
+      yield line
+    }
+  }
+
+  private drainEach(final: boolean, onLine: (line: string) => void): void {
+    while (true) {
+      if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+      while (this.batchText !== undefined) {
+        onLine(this.consumeBatchLine())
+        if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.")
+      }
+      const chunk = this.headChunk
+      if (chunk === undefined) break
+      const offset = this.headOffset
+      const len = chunk.byteLength
+      const newline = chunk.indexOf(10, offset)
+      if (newline < 0) {
+        this.advanceHeadToNext()
+        this.appendSlice(chunk, offset, len)
+        continue
+      }
+      if (this.bytes === 0 && this.tryStartBatch(chunk, offset, len, newline)) {
+        continue
+      }
+      const lineLen = newline - offset
+      const nextOffset = newline + 1
+      if (nextOffset === len) {
+        this.advanceHeadToNext()
+      } else {
+        this.headOffset = nextOffset
+        this.pendingBytes -= lineLen + 1
+      }
+      if (this.bytes === 0) {
+        if (lineLen > this.maxFrameBytes) {
+          this.fail("The chat stream returned an oversized frame.")
+        }
+        const line = lineLen === 0 ? "" : this.decodeView(chunk.subarray(offset, newline))
+        this._lastLineBytes = lineLen
+        this._decodedBytes += lineLen + 1
+        onLine(line)
+      } else {
+        if (lineLen > 0) this.appendSlice(chunk, offset, newline)
+        const totalLineBytes = this.bytes
+        const line = this.take()
+        this._lastLineBytes = totalLineBytes
+        this._decodedBytes += totalLineBytes + 1
+        onLine(line)
+      }
+    }
+    if (final && this.bytes > 0) {
+      const totalLineBytes = this.bytes
+      const line = this.take()
+      this._lastLineBytes = totalLineBytes
+      this._decodedBytes += totalLineBytes
+      onLine(line)
+    }
+  }
+
+  /**
+   * When >= 2 complete lines reside inside `chunk` within a window of `maxFrameBytes`,
+   * decode the entire slice in a single TextDecoder call. On invalid UTF-8 anywhere in
+   * the slice, return false to fall back to exact line-by-line decoding.
+   */
+  private tryStartBatch(chunk: Uint8Array, offset: number, len: number, firstNewline: number): boolean {
+    const searchLimit = offset + this.maxFrameBytes
+    const windowEnd = chunk.lastIndexOf(10, searchLimit < len ? searchLimit : len - 1)
+    if (windowEnd <= firstNewline) return false
+    const span = windowEnd - offset
+    let text: string
+    try {
+      text = UTF8_DECODER.decode(chunk.subarray(offset, windowEnd))
+    } catch {
+      return false
+    }
+    this.batchText = text
+    this.batchCharPos = 0
+    this.batchIsAscii = text.length === span
+    this.batchByteEnd = windowEnd
+    return true
+  }
+
+  private consumeBatchLine(): string {
+    const text = this.batchText!
+    const chunk = this.headChunk!
+    const startChar = this.batchCharPos
+    const nlChar = text.indexOf("\n", startChar)
+    const offset = this.headOffset
+
+    if (nlChar >= 0) {
+      const line = nlChar === startChar ? "" : text.slice(startChar, nlChar)
+      const lineBytes = this.batchIsAscii
+        ? nlChar - startChar
+        : chunk.indexOf(10, offset) - offset
+      this.batchCharPos = nlChar + 1
+      this.headOffset = offset + lineBytes + 1
+      this.pendingBytes -= lineBytes + 1
+      this._lastLineBytes = lineBytes
+      this._decodedBytes += lineBytes + 1
+      return line
+    }
+
+    // Final line in the batch window, terminated at batchByteEnd.
+    const line = startChar === text.length ? "" : text.slice(startChar)
+    const lineBytes = this.batchByteEnd - offset
+    const nextOffset = this.batchByteEnd + 1
+    this.batchText = undefined
+    if (nextOffset === chunk.byteLength) {
+      this.advanceHeadToNext()
+    } else {
+      this.headOffset = nextOffset
+      this.pendingBytes -= lineBytes + 1
+    }
+    this._lastLineBytes = lineBytes
+    this._decodedBytes += lineBytes + 1
+    return line
+  }
+
+  private advanceHeadToNext(): void {
+    this.batchText = undefined
+    if (this.headChunk !== undefined) {
+      this.pendingBytes -= this.headChunk.byteLength - this.headOffset
+    }
+    this.headChunk = this.nextChunk
+    this.headOffset = 0
+    this.nextChunk = undefined
   }
 
   private fail(message: string): never {
     this.failed = true
-    this.pending.length = 0
+    this.batchText = undefined
+    this.headChunk = undefined
+    this.headOffset = 0
+    this.nextChunk = undefined
+    this.pendingBytes = 0
     this.bytes = 0
     throw new ChatProtocolError(message)
   }
 
-  private append(part: Uint8Array): void {
-    if (this.bytes + part.byteLength > this.maxFrameBytes) {
+  private appendSlice(chunk: Uint8Array, start: number, end: number): void {
+    const len = end - start
+    if (this.bytes + len > this.maxFrameBytes) {
       this.fail("The chat stream returned an oversized frame.")
     }
-    const required = this.bytes + part.byteLength
-    if (required > this.buffer.byteLength) {
+    const required = this.bytes + len
+    let buf = this.buffer
+    if (buf === undefined) {
+      buf = new Uint8Array(Math.min(this.maxFrameBytes, Math.max(required, 4096)))
+      this.buffer = buf
+    } else if (required > buf.byteLength) {
       const next = new Uint8Array(
-        Math.min(this.maxFrameBytes, Math.max(required, this.buffer.byteLength * 2)),
+        Math.min(this.maxFrameBytes, Math.max(required, buf.byteLength * 2)),
       )
-      next.set(this.buffer.subarray(0, this.bytes))
-      this.buffer = next
+      next.set(buf.subarray(0, this.bytes))
+      buf = next
+      this.buffer = buf
     }
-    this.buffer.set(part, this.bytes)
+    buf.set(start === 0 && end === chunk.byteLength ? chunk : chunk.subarray(start, end), this.bytes)
     this.bytes = required
   }
 
-  private take(): string {
-    const decoder = new TextDecoder("utf-8", { fatal: true })
+  private decodeView(view: Uint8Array): string {
     try {
-      return decoder.decode(this.buffer.subarray(0, this.bytes))
+      return UTF8_DECODER.decode(view)
     } catch {
       this.fail("The chat stream returned invalid UTF-8.")
-    } finally {
-      this.bytes = 0
     }
+  }
+
+  private take(): string {
+    const buf = this.buffer!
+    const len = this.bytes
+    this.bytes = 0
+    return this.decodeView(buf.subarray(0, len))
   }
 }

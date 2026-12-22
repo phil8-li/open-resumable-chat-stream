@@ -19,6 +19,14 @@
     "./sequence": {
       "types": "./dist/sequence.d.ts",
       "default": "./dist/sequence.js"
+    },
+    "./replay": {
+      "types": "./dist/replay.d.ts",
+      "default": "./dist/replay.js"
+    },
+    "./multiplexer": {
+      "types": "./dist/multiplexer.d.ts",
+      "default": "./dist/multiplexer.js"
     }
   },
   "scripts": {

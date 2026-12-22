@@ -1,6 +1,20 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { reader, encode, readFrames, ChatNdjsonDecoder, ChatProtocolError, applySequence, createSequenceState, IncompleteChatStreamError } from "./dist/index.js"
+import {
+  reader,
+  encode,
+  encodeBatch,
+  readFrames,
+  readResumableFrames,
+  createReplayBuffer,
+  createStreamMultiplexer,
+  ChatNdjsonDecoder,
+  ChatProtocolError,
+  applySequence,
+  checkNextSequence,
+  createSequenceState,
+  IncompleteChatStreamError,
+} from "./dist/index.js"
 import { once } from 'node:events'
 import { replayServer } from './examples/replay-server.mjs'
 import { benchmark } from './bench.mjs'
@@ -9,6 +23,9 @@ const start = { stream: "a", afterSequence: 0 }
 const open = (cursor = start, max) => reader(cursor, String, max)
 const frame = (sequence, stream = "a") => encode({ sequence, stream, data: "雨" })
 const noop = () => {}
+
+// --- Round 1 compatibility tests (preserved intact) ---
+
 test("arbitrary UTF-8 cuts and reconnect replay", () => {
   const a = open(),
     seen = []
@@ -271,4 +288,585 @@ test('producer cleanup rejection never masks protocol or parser errors', async (
   await good.next()
   await assert.rejects(good.return(), e => e === cleanup)
   assert.equal(closed, 3)
+})
+
+// --- Round 2: 10x Performance, Capability & Scalability tests ---
+
+test('encode validates frames directly without JSON.parse round-trip and matches edge cases', () => {
+  const circular = {}
+  circular.self = circular
+  const nonEnumerableData = { stream: 'a', sequence: 1 }
+  Object.defineProperty(nonEnumerableData, 'data', { value: 'hidden', enumerable: false })
+  const badToJson = { stream: 'a', sequence: 1, data: { toJSON() { return undefined } } }
+  const badFrameToJson = { stream: 'a', sequence: 1, data: 'ok', toJSON() { return { stream: '' } } }
+  const patchedArray = []
+  patchedArray.stream = 'a'; patchedArray.sequence = 1; patchedArray.data = 'x'
+
+  for (const bad of [
+    null, undefined, 42, 'str', patchedArray,
+    { stream: '', sequence: 1, data: 'x' },
+    { stream: 'a', sequence: 0, data: 'x' },
+    { stream: 'a', sequence: 1.5, data: 'x' },
+    { stream: 'a', sequence: 1, cursor: 0, data: 'x' },
+    { stream: 'a', sequence: 1 },
+    { stream: 'a', sequence: 1, data: undefined },
+    { stream: 'a', sequence: 1, data: () => {} },
+    { stream: 'a', sequence: 1, data: Symbol('s') },
+    { stream: 'a', sequence: 1, data: circular },
+    { stream: 'a', sequence: 1, data: 1n },
+    nonEnumerableData,
+    badToJson,
+    badFrameToJson,
+  ]) {
+    assert.throws(() => encode(bad), ChatProtocolError)
+  }
+
+  for (const data of [null, false, 0, '', NaN, { nested: [1, '雨 🌍'] }, new Date('2026-01-01T00:00:00.000Z')]) {
+    const encoded = encode({ stream: 'a', sequence: 1, data })
+    assert.equal(Object.getPrototypeOf(encoded), Uint8Array.prototype)
+    assert.equal(encoded[encoded.byteLength - 1], 10)
+    assert.deepEqual(encoded, new TextEncoder().encode(JSON.stringify({ stream: 'a', sequence: 1, data }) + '\n'))
+    const parsed = JSON.parse(new TextDecoder().decode(encoded))
+    assert.equal(parsed.stream, 'a')
+    assert.equal(parsed.sequence, 1)
+    assert.ok(Object.hasOwn(parsed, 'data'))
+  }
+})
+
+test('encodeBatch matches concatenated encode() byte-for-byte including empty and generator iterables', () => {
+  assert.deepEqual(encodeBatch([]), new Uint8Array(0))
+  const list = Array.from({ length: 200 }, (_, i) => ({
+    stream: 'batch',
+    sequence: i + 1,
+    cursor: i % 2 === 0 ? (i + 1) * 5 : undefined,
+    data: `item-${i}-雨-🌍`,
+  }))
+  const expected = Buffer.concat(list.map(f => encode(f)))
+  assert.deepEqual(Buffer.from(encodeBatch(list)), expected)
+  function* gen() { yield* list }
+  assert.deepEqual(Buffer.from(encodeBatch(gen())), expected)
+  assert.throws(() => encodeBatch([{ stream: 'ok', sequence: 1, data: 'a' }, { stream: '', sequence: 2, data: 'b' }]), ChatProtocolError)
+})
+
+test('shared TextDecoder recovers cleanly after invalid UTF-8 and batch decode falls back cleanly per line', () => {
+  // Multi-line chunk with valid lines BEFORE a corrupt UTF-8 line must still emit earlier valid lines.
+  const d1 = new ChatNdjsonDecoder()
+  const badChunk = Buffer.concat([Buffer.from('ok-1\nok-2\n'), Buffer.from([0xff, 0xfe, 10]), Buffer.from('ok-3\n')])
+  const emitted = []
+  assert.throws(() => d1.pushEach(badChunk, line => emitted.push(line)), ChatProtocolError)
+  assert.deepEqual(emitted, ['ok-1', 'ok-2'])
+
+  // A new decoder reusing the shared module TextDecoder must decode valid multi-byte UTF-8 cleanly.
+  const d2 = new ChatNdjsonDecoder()
+  const out = []
+  d2.pushEach(Buffer.from('雨\n\n🌍\ntrail'), line => out.push(line))
+  d2.finishEach(line => out.push(line))
+  assert.deepEqual(out, ['雨', '', '🌍', 'trail'])
+  assert.equal(d2.bufferedBytes, 0)
+  assert.equal(d2.decodedBytes, Buffer.byteLength('雨\n\n🌍\ntrail'))
+})
+
+test('decoder enforces explicit and default pending byte budgets without losing accepted bytes', () => {
+  assert.throws(() => new ChatNdjsonDecoder(1024, 0), ChatProtocolError)
+  const d = new ChatNdjsonDecoder(1024, 10)
+  d.push(Buffer.from('1234\n')) // 5 bytes
+  assert.equal(d.bufferedBytes, 5)
+  assert.throws(() => d.push(Buffer.from('123456\n')), ChatProtocolError) // 5 + 7 > 10
+  assert.equal(d.bufferedBytes, 5)
+  d.push(Buffer.from('5678\n')) // 5 + 5 <= 10
+  assert.deepEqual([...d.finish()], ['1234', '5678'])
+  assert.equal(d.bufferedBytes, 0)
+
+  // Default 2nd-chunk budget bounds two huge undrained chunks to 2 * maxFrameBytes
+  const dDefault = new ChatNdjsonDecoder(4)
+  dDefault.push(Buffer.from('a\nb\n')) // 4 bytes
+  assert.throws(() => dDefault.push(Buffer.from('12345\n')), ChatProtocolError) // 4 + 6 > 8
+  assert.deepEqual([...dDefault.finish()], ['a', 'b'])
+})
+
+test('checkNextSequence matches applySequence invariants with zero allocation', () => {
+  assert.equal(checkNextSequence(1, undefined, 0, undefined), 1)
+  assert.equal(checkNextSequence(1, 10, 0, undefined), 10)
+  assert.equal(checkNextSequence(2, undefined, 1, 10), 10)
+  assert.equal(checkNextSequence(2, 14, 1, 10), 14)
+  assert.equal(checkNextSequence(2, 14, 2, 14), -1)
+  assert.throws(() => checkNextSequence(3, 14, 2, 14), ChatProtocolError)
+  assert.throws(() => checkNextSequence(4, 20, 2, 14), IncompleteChatStreamError)
+  assert.throws(() => checkNextSequence(0, undefined, 0, undefined), ChatProtocolError)
+  assert.throws(() => checkNextSequence(1, 0, 0, undefined), ChatProtocolError)
+})
+
+test('createReplayBuffer supports exact cursor recovery, byte bounds, and atomic rejection', () => {
+  assert.throws(() => createReplayBuffer({ stream: '' }), ChatProtocolError)
+  assert.throws(() => createReplayBuffer({ stream: 's', maxFrames: 0 }), ChatProtocolError)
+  assert.throws(() => createReplayBuffer({ stream: 's', maxBytes: 0 }), ChatProtocolError)
+
+  const buf = createReplayBuffer({ stream: 'chat', maxFrames: 4 })
+  assert.equal(buf.size, 0)
+  assert.equal(buf.evictedBefore(), 0)
+  assert.deepEqual(buf.latestCursor(), { stream: 'chat', afterSequence: 0 })
+  assert.deepEqual(buf.replayAfter(0), { frames: [], encoded: [], gap: false, earliestSequence: 0, latestSequence: 0 })
+  assert.equal(buf.replayAfter(1).gap, true)
+
+  const e1 = buf.append('one', 10)
+  const e2 = buf.append('two', 20)
+  assert.equal(e1.frame.sequence, 1)
+  assert.equal(e2.frame.cursor, 20)
+  // Regressing cursor throws atomically without advancing sequence
+  assert.throws(() => buf.append('bad', 15), ChatProtocolError)
+  assert.throws(() => buf.append(undefined), ChatProtocolError)
+  assert.equal(buf.size, 2)
+  assert.deepEqual(buf.latestCursor(), { stream: 'chat', afterSequence: 2, cursor: 20 })
+
+  const r0 = buf.replayAfter({ stream: 'chat', afterSequence: 0 })
+  assert.equal(r0.gap, false)
+  assert.deepEqual(r0.frames.map(f => f.data), ['one', 'two'])
+  assert.throws(() => buf.replayAfter({ stream: 'other', afterSequence: 0 }), ChatProtocolError)
+
+  // Feed pre-encoded replay chunks straight into reader()
+  const r = reader({ stream: 'chat', afterSequence: 1, cursor: 10 }, String)
+  const seen = []
+  for (const chunk of buf.replayAfter(1).encoded) r.push(chunk, f => { seen.push(f.data) })
+  assert.deepEqual(seen, ['two'])
+  assert.deepEqual(r.cursor(), buf.latestCursor())
+
+  // Byte-bounded eviction
+  const sampleSize = encode({ stream: 'b', sequence: 1, data: '0123456789' }).byteLength
+  const byteBuf = createReplayBuffer({ stream: 'b', maxFrames: 100, maxBytes: sampleSize * 2 + 4 })
+  byteBuf.append('0123456789')
+  byteBuf.append('0123456789')
+  assert.equal(byteBuf.size, 2)
+  assert.equal(byteBuf.evictedBefore(), 0)
+  byteBuf.append('0123456789')
+  assert.equal(byteBuf.size, 2)
+  assert.equal(byteBuf.evictedBefore(), 2)
+  assert.equal(byteBuf.replayAfter(0).gap, true)
+  assert.equal(byteBuf.replayAfter(1).gap, false)
+  assert.deepEqual(byteBuf.replayAfter(1).frames.map(f => f.sequence), [2, 3])
+  // Oversized single frame rejected atomically without evicting existing entries
+  assert.throws(() => byteBuf.append('x'.repeat(500)), ChatProtocolError)
+  assert.equal(byteBuf.size, 2)
+  assert.equal(byteBuf.latestCursor().afterSequence, 3)
+})
+
+test('50,000-frame ring-buffer eviction maintains bounded memory and exact eviction boundaries', () => {
+  const maxFrames = 1024
+  const total = 50_000
+  const buf = createReplayBuffer({ stream: 'ring', maxFrames })
+  for (let i = 1; i <= total; i++) {
+    buf.append(`payload-${i}`, i * 2)
+  }
+  assert.equal(buf.size, maxFrames)
+  assert.equal(buf.evictedBefore(), total - maxFrames + 1) // 48977
+  const s = buf.stats()
+  assert.equal(s.totalAppended, total)
+  assert.equal(s.totalEvicted, total - maxFrames)
+  assert.equal(s.peakFrames, maxFrames)
+  assert.equal(s.latestSequence, total)
+  assert.ok(!JSON.stringify(s).includes('payload-'))
+
+  // Exact boundary check
+  const gapRes = buf.replayAfter(total - maxFrames - 1) // 48975 -> evicted!
+  assert.equal(gapRes.gap, true)
+  assert.equal(gapRes.frames.length, 0)
+  assert.equal(gapRes.earliestSequence, 48977)
+
+  const exactRes = buf.replayAfter(total - maxFrames) // 48976 -> exact oldest retained window!
+  assert.equal(exactRes.gap, false)
+  assert.equal(exactRes.frames.length, maxFrames)
+  assert.equal(exactRes.frames[0].sequence, 48977)
+  assert.equal(exactRes.frames[maxFrames - 1].sequence, total)
+
+  // Replay into reader starting at 48976 verifies every single sequence & cursor
+  const r = reader({ stream: 'ring', afterSequence: 48976, cursor: 48976 * 2 }, String)
+  let count = 0
+  for (const chunk of exactRes.encoded) {
+    r.push(chunk, f => {
+      count++
+      assert.equal(f.sequence, 48976 + count)
+    })
+  }
+  assert.equal(count, maxFrames)
+  assert.deepEqual(r.cursor(), buf.latestCursor())
+})
+
+test('readFrames enforces maxQueuedBytes backpressure and exposes payload-free stats()', async () => {
+  const secretPayload = 'TOP_SECRET_TOKEN_XYZ'
+  const f1 = encode({ stream: 'a', sequence: 1, data: secretPayload })
+  const f2 = encode({ stream: 'a', sequence: 2, data: secretPayload })
+  const line1Bytes = f1.byteLength - 1
+
+  await assert.rejects(
+    readFrames(source(f1), { cursor: start, parse: String, maxQueuedBytes: 0 }).next(),
+    ChatProtocolError,
+  )
+
+  // Allow 1 frame in bytes, reject 2nd unacked frame
+  const iter = readFrames(source(Buffer.concat([f1, f2])), {
+    cursor: start,
+    parse: String,
+    maxQueuedFrames: 4,
+    maxQueuedBytes: line1Bytes + 5,
+  })
+  const first = (await iter.next()).value
+  assert.equal(iter.stats().queuedFrames, 1)
+  assert.equal(iter.stats().queuedBytes, line1Bytes)
+  assert.ok(!JSON.stringify(iter.stats()).includes(secretPayload))
+  await assert.rejects(iter.next(), ChatProtocolError)
+  assert.throws(first.ack, ChatProtocolError)
+
+  // Acking frees byte budget for subsequent frames
+  const iter2 = readFrames(source(Buffer.concat([f1, f1, f2])), {
+    cursor: start,
+    parse: String,
+    maxQueuedFrames: 4,
+    maxQueuedBytes: line1Bytes + 5,
+  })
+  const seen = []
+  for await (const { frame: f, ack } of iter2) {
+    seen.push(f.sequence)
+    ack()
+  }
+  assert.deepEqual(seen, [1, 2])
+  const st = iter2.stats()
+  assert.equal(st.framesDelivered, 2)
+  assert.equal(st.duplicatesSuppressed, 1)
+  assert.equal(st.queuedFrames, 0)
+  assert.equal(st.queuedBytes, 0)
+  assert.equal(st.peakQueuedFrames, 1)
+  assert.ok(!JSON.stringify(st).includes(secretPayload))
+
+  // reader() stats also exclude payloads
+  const r = reader(start, String)
+  r.push(Buffer.concat([f1, f1, f2]), noop)
+  const rs = r.stats()
+  assert.equal(rs.framesDelivered, 2)
+  assert.equal(rs.duplicatesSuppressed, 1)
+  assert.equal(rs.bytesDecoded, f1.byteLength * 2 + f2.byteLength)
+  assert.ok(!JSON.stringify(rs).includes(secretPayload))
+})
+
+test('readResumableFrames resumes automatically from last acked cursor with backoff, abort & error policy', async () => {
+  const transient = Error('socket reset')
+  const seen = []
+  const reconnectEvents = []
+  let connects = 0
+  let droppedOnceAt2 = false
+
+  async function* connect(cursor) {
+    connects++
+    const log = [1, 2, 3, 4].map(seq => encode({ stream: 'a', sequence: seq, cursor: seq * 10, data: `m${seq}` }))
+    // Replay from afterSequence (replaying last acked frame too)
+    for (let seq = Math.max(1, cursor.afterSequence); seq <= 4; seq++) {
+      yield log[seq - 1]
+      if (seq === 2 && !droppedOnceAt2) {
+        droppedOnceAt2 = true
+        throw transient
+      }
+    }
+  }
+
+  const stream = readResumableFrames(connect, {
+    cursor: start,
+    parse: String,
+    maxReconnects: 3,
+    backoffMs: attempt => attempt,
+    onReconnect: info => reconnectEvents.push(info),
+  })
+
+  let lastCursor = start
+  let skippedAckOnFirstSeq2 = false
+  for await (const { frame: f, ack } of stream) {
+    seen.push(f.sequence)
+    // Simulate dropping before acking sequence 2 on first delivery:
+    if (f.sequence === 2 && !skippedAckOnFirstSeq2) {
+      skippedAckOnFirstSeq2 = true
+      continue
+    }
+    lastCursor = ack()
+  }
+  assert.deepEqual(seen, [1, 2, 2, 3, 4])
+  assert.deepEqual(lastCursor, { stream: 'a', afterSequence: 4, cursor: 40 })
+  assert.equal(connects, 2)
+  assert.equal(reconnectEvents.length, 1)
+  assert.equal(reconnectEvents[0].cursor.afterSequence, 1) // resumed from last ACKED cursor!
+  assert.equal(stream.stats().reconnects, 1)
+  assert.equal(stream.stats().framesDelivered, 5) // seq 2 delivered twice (once unacked, once acked)
+
+  // Protocol errors and parser errors are NOT retried by default
+  let protoConnects = 0
+  await assert.rejects(
+    readResumableFrames(() => { protoConnects++; return source(Buffer.from('{\n')) }, {
+      cursor: start, parse: String, maxReconnects: 3,
+    }).next(),
+    ChatProtocolError,
+  )
+  assert.equal(protoConnects, 1)
+
+  const parseErr = Error('bad payload')
+  let parseConnects = 0
+  await assert.rejects(
+    readResumableFrames(() => { parseConnects++; return source(wire(1)) }, {
+      cursor: start, parse() { throw parseErr }, maxReconnects: 3,
+    }).next(),
+    e => e === parseErr,
+  )
+  assert.equal(parseConnects, 1)
+
+  // maxReconnects cap stops retrying
+  let failConnects = 0
+  await assert.rejects(
+    readResumableFrames(() => { failConnects++; throw transient }, {
+      cursor: start, parse: String, maxReconnects: 2,
+    }).next(),
+    e => e === transient,
+  )
+  assert.equal(failConnects, 3)
+
+  // Abort during backoff interrupts immediately without waiting for timer
+  const ac = new AbortController()
+  const abortReason = Error('cancel backoff')
+  const t0 = performance.now()
+  await assert.rejects(
+    readResumableFrames(() => { throw transient }, {
+      cursor: start,
+      parse: String,
+      maxReconnects: 3,
+      backoffMs: 60_000,
+      onReconnect: () => queueMicrotask(() => ac.abort(abortReason)),
+      signal: ac.signal,
+    }).next(),
+    e => e === abortReason,
+  )
+  assert.ok(performance.now() - t0 < 500)
+})
+
+test('readResumableFrames recovers over live HTTP replayServer', async t => {
+  const server = replayServer().listen(0, '127.0.0.1')
+  t.after(() => { server.close(); server.closeAllConnections() })
+  await once(server, 'listening')
+  const url = `http://127.0.0.1:${server.address().port}/`
+
+  let attempt = 0
+  const seen = []
+  const stream = readResumableFrames(
+    async (cursor, signal) => {
+      const drop = attempt++ === 0 ? 3 : 0
+      const res = await fetch(`${url}?after=${cursor.afterSequence}&drop=${drop}`, { signal })
+      assert.equal(res.status, 200)
+      return res.body
+    },
+    { cursor: { stream: 'news', afterSequence: 0 }, parse: String, maxReconnects: 2 },
+  )
+  let finalCursor
+  for await (const { frame: f, ack } of stream) {
+    seen.push(f.sequence)
+    finalCursor = ack()
+  }
+  assert.deepEqual(seen, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+  assert.deepEqual(finalCursor, { stream: 'news', afterSequence: 10, cursor: 30 })
+  assert.equal(stream.stats().reconnects, 1)
+})
+
+test('createStreamMultiplexer enforces isolation, bounds, drain/ack modes, and optional onStreamError', () => {
+  const mux = createStreamMultiplexer({
+    parse: String,
+    maxStreams: 2,
+    maxQueuedFramesPerStream: 2,
+    allowDynamicStreams: false,
+    cursors: [{ stream: 's1', afterSequence: 0 }, { stream: 's2', afterSequence: 0 }],
+  })
+
+  // Rejects unknown stream when allowDynamicStreams: false
+  assert.throws(() => mux.push(encode({ stream: 's3', sequence: 1, data: 'nope' })), ChatProtocolError)
+
+  // Buffered mode (without onFrame) + drain + independent per-stream ack
+  const m2 = createStreamMultiplexer({
+    parse: String,
+    maxStreams: 2,
+    maxQueuedFramesPerStream: 2,
+  })
+  m2.push(encodeBatch([
+    { stream: 'alpha', sequence: 1, cursor: 10, data: 'a1' },
+    { stream: 'beta', sequence: 1, cursor: 5, data: 'b1' },
+    { stream: 'alpha', sequence: 1, cursor: 10, data: 'a1-dup' },
+    { stream: 'alpha', sequence: 2, cursor: 20, data: 'a2' },
+  ]))
+  // 3rd stream exceeds maxStreams: 2
+  const m3 = createStreamMultiplexer({ parse: String, maxStreams: 2 })
+  m3.push(encode({ stream: 'x', sequence: 1, data: '1' }))
+  m3.push(encode({ stream: 'y', sequence: 1, data: '1' }))
+  assert.throws(() => m3.push(encode({ stream: 'z', sequence: 1, data: '1' })), ChatProtocolError)
+  // Unregistering frees capacity on a fresh mux
+  const m4 = createStreamMultiplexer({ parse: String, maxStreams: 2 })
+  m4.push(encode({ stream: 'x', sequence: 1, data: '1' }), d => { d.ack() })
+  m4.push(encode({ stream: 'y', sequence: 1, data: '1' }), d => { d.ack() })
+  assert.equal(m4.unregister('x'), true)
+  m4.push(encode({ stream: 'z', sequence: 1, data: '1' }), d => { d.ack() })
+  assert.equal(m4.cursor('z').afterSequence, 1)
+
+  const betaItems = m2.drain('beta')
+  const alphaItems = m2.drain('alpha')
+  assert.equal(m2.drain('alpha').length, 0) // drain does not redeliver
+  assert.equal(betaItems.length, 1)
+  assert.equal(alphaItems.length, 2)
+  // Out-of-order ack WITHIN alpha fails, while acking beta first succeeds
+  assert.throws(() => alphaItems[1].ack(), ChatProtocolError)
+  assert.deepEqual(betaItems[0].ack(), { stream: 'beta', afterSequence: 1, cursor: 5 })
+  assert.deepEqual(alphaItems[0].ack(), { stream: 'alpha', afterSequence: 1, cursor: 10 })
+  assert.deepEqual(alphaItems[1].ack(), { stream: 'alpha', afterSequence: 2, cursor: 20 })
+  assert.equal(m2.stats('alpha').duplicatesSuppressed, 1)
+  assert.equal(m2.stats('alpha').queuedFrames, 0)
+
+  // onStreamError isolates a single stream's gap without disturbing sibling streams
+  const isolatedErrors = []
+  const mIso = createStreamMultiplexer({
+    parse: String,
+    onStreamError: (s, err) => isolatedErrors.push([s, err]),
+  })
+  const delivered = []
+  mIso.push(encodeBatch([
+    { stream: 'good', sequence: 1, data: 'g1' },
+    { stream: 'bad', sequence: 5, data: 'gap!' },
+    { stream: 'good', sequence: 2, data: 'g2' },
+  ]), d => { delivered.push([d.stream, d.frame.sequence]); d.ack() })
+  assert.deepEqual(delivered, [['good', 1], ['good', 2]])
+  assert.equal(isolatedErrors.length, 1)
+  assert.equal(isolatedErrors[0][0], 'bad')
+  assert.ok(isolatedErrors[0][1] instanceof IncompleteChatStreamError)
+  assert.equal(mIso.cursor('bad'), undefined)
+  assert.equal(mIso.cursor('good').afterSequence, 2)
+})
+
+test('100 concurrent multiplexed streams x 1,000 interleaved frames with partial reconnects', () => {
+  const numStreams = 100
+  const perStream = 1_000
+  const reconnectAt = 500
+  const seen = new Map()
+  for (let s = 0; s < numStreams; s++) seen.set(`stream-${s}`, 0)
+
+  const makeBatch = (startSeq, endSeq) => {
+    const list = []
+    for (let seq = startSeq; seq <= endSeq; seq++) {
+      for (let s = 0; s < numStreams; s++) {
+        list.push({
+          stream: `stream-${s}`,
+          sequence: seq,
+          cursor: seq * 4 + s,
+          data: `${s}:${seq}`,
+        })
+      }
+    }
+    return encodeBatch(list)
+  }
+
+  // Phase 1: deliver sequences 1..500 interleaved + truncated frame 501 on connection 1
+  const part1 = makeBatch(1, reconnectAt)
+  const truncated = encode({ stream: 'stream-0', sequence: reconnectAt + 1, cursor: (reconnectAt + 1) * 4, data: '0:501' }).subarray(0, 15)
+  const wire1 = Buffer.concat([part1, truncated])
+
+  let mux = createStreamMultiplexer({
+    parse: String,
+    maxStreams: numStreams,
+    maxQueuedFramesPerStream: 4,
+  })
+  const onFrame = d => {
+    const prev = seen.get(d.stream)
+    assert.equal(d.frame.sequence, prev + 1)
+    assert.equal(d.frame.data, `${d.stream.slice(7)}:${d.frame.sequence}`)
+    seen.set(d.stream, d.frame.sequence)
+    d.ack()
+  }
+
+  // Feed in arbitrary 4 KiB + uneven chunks
+  for (let off = 0; off < wire1.byteLength;) {
+    const step = 307 + ((off * 17) % 4096)
+    mux.push(wire1.subarray(off, Math.min(wire1.byteLength, off + step)), onFrame)
+    off += step
+  }
+  const savedCursors = mux.cursors()
+  assert.equal(savedCursors.size, numStreams)
+  for (let s = 0; s < numStreams; s++) {
+    assert.equal(savedCursors.get(`stream-${s}`).afterSequence, reconnectAt)
+  }
+
+  // Phase 2: reconnect with overlap replay (498..500 duplicated!) + 501..1000
+  const wire2 = makeBatch(reconnectAt - 2, perStream)
+  mux = createStreamMultiplexer({
+    parse: String,
+    maxStreams: numStreams,
+    maxQueuedFramesPerStream: 4,
+    allowDynamicStreams: false,
+    cursors: savedCursors.values(),
+  })
+  for (let off = 0; off < wire2.byteLength;) {
+    const step = 509 + ((off * 13) % 8192)
+    mux.push(wire2.subarray(off, Math.min(wire2.byteLength, off + step)), onFrame)
+    off += step
+  }
+  mux.finish(onFrame)
+
+  for (let s = 0; s < numStreams; s++) {
+    const name = `stream-${s}`
+    assert.equal(seen.get(name), perStream)
+    assert.equal(mux.cursor(name).afterSequence, perStream)
+    assert.equal(mux.stats(name).duplicatesSuppressed, 3)
+  }
+  const st = mux.stats()
+  assert.equal(st.activeStreams, numStreams)
+  assert.equal(st.framesDelivered, numStreams * (perStream - reconnectAt))
+  assert.equal(st.duplicatesSuppressed, numStreams * 3)
+  assert.equal(st.peakQueuedFrames, 1)
+})
+
+test('200,000-frame random-split stress test with forced reconnects has 0 gaps, 0 dupes, bounded heap', () => {
+  const total = 200_000
+  const segmentSize = 10_000
+  let seed = 0x10cafe
+  const rand = limit => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed % limit
+  }
+
+  let cursor = { stream: 'stress', afterSequence: 0 }
+  let delivered = 0
+  let reconnects = 0
+  const heapBefore = process.memoryUsage().heapUsed
+  let heapPeak = heapBefore
+
+  while (cursor.afterSequence < total) {
+    const startSeq = Math.max(1, cursor.afterSequence - 1) // overlap replay last 2 frames
+    const endSeq = Math.min(total, cursor.afterSequence + segmentSize)
+    const batch = new Array(endSeq - startSeq + 1)
+    for (let seq = startSeq; seq <= endSeq; seq++) {
+      batch[seq - startSeq] = { stream: 'stress', sequence: seq, cursor: seq * 2, data: `s-${seq}-雨` }
+    }
+    let chunkWire = encodeBatch(batch)
+    if (endSeq < total) {
+      // Append a truncated frame to simulate mid-frame disconnect
+      const partial = encode({ stream: 'stress', sequence: endSeq + 1, cursor: (endSeq + 1) * 2, data: `s-${endSeq + 1}-雨` }).subarray(0, 1 + rand(20))
+      chunkWire = Buffer.concat([chunkWire, partial])
+    }
+
+    const r = reader(cursor, String)
+    const accept = f => {
+      assert.equal(f.sequence, ++delivered)
+    }
+    for (let off = 0; off < chunkWire.byteLength;) {
+      const next = Math.min(chunkWire.byteLength, off + 1 + rand(1024))
+      r.push(chunkWire.subarray(off, next), accept)
+      off = next
+    }
+    if (endSeq === total) r.finish(accept)
+    else reconnects++
+    cursor = r.cursor()
+    heapPeak = Math.max(heapPeak, process.memoryUsage().heapUsed)
+  }
+
+  assert.equal(delivered, total)
+  assert.equal(cursor.afterSequence, total)
+  assert.equal(cursor.cursor, total * 2)
+  assert.equal(reconnects, 19)
+  // Bounded heap sanity check (steady-state heap growth stays far below proportional 200k-frame retention)
+  assert.ok((heapPeak - heapBefore) < 256 * 1024 * 1024)
 })

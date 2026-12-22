@@ -1,83 +1,77 @@
 import { ChatNdjsonDecoder, ChatProtocolError } from "./decoder.js";
-import { applySequence, createSequenceState } from "./sequence.js";
+import { checkNextSequence } from "./sequence.js";
+import { checkpointCursor, decodeFrameLine, isBlankLine, } from "./wire.js";
 export * from "./decoder.js";
 export * from "./sequence.js";
-export function encode(frame) {
-    const json = JSON.stringify(frame);
-    decode(json);
-    return new TextEncoder().encode(json + "\n");
-}
-function decode(line) {
-    let value;
-    try {
-        value = JSON.parse(line);
-    }
-    catch {
-        throw new ChatProtocolError("Invalid frame JSON");
-    }
-    if (!value || typeof value.stream !== "string" || !value.stream ||
-        !Number.isSafeInteger(value.sequence) || value.sequence < 1 ||
-        (value.cursor !== undefined && (!Number.isSafeInteger(value.cursor) || value.cursor < 1)) ||
-        !Object.hasOwn(value, "data"))
-        throw new ChatProtocolError("Invalid stream frame");
-    return value;
-}
-function checkpoint(initial) {
-    if (!initial || typeof initial.stream !== "string" || !initial.stream ||
-        !Number.isSafeInteger(initial.afterSequence) || initial.afterSequence < 0)
-        throw new ChatProtocolError("Invalid cursor");
-    const { stream, afterSequence, cursor } = initial;
-    createSequenceState({ lastSequence: afterSequence, lastCursor: cursor });
-    return cursor === undefined ? { stream, afterSequence } : { stream, afterSequence, cursor };
-}
-// Validate on a copy. Never expose the candidate checkpoint to the handler.
-function prepare(line, position, parse, full = false) {
-    if (!line.trim())
-        return;
-    const { stream, sequence, cursor, data } = decode(line);
-    if (stream !== position.stream)
-        throw new ChatProtocolError("Wrong stream");
-    const state = createSequenceState({ lastSequence: position.afterSequence, lastCursor: position.cursor });
-    if (!applySequence({ sequence, cursor }, state))
-        return;
-    if (full)
-        throw new ChatProtocolError("Too many unacknowledged frames");
-    const frame = { stream, sequence, data: parse(data) };
-    if (cursor !== undefined)
-        frame.cursor = cursor;
-    const next = { ...position, afterSequence: sequence };
-    // Preserve the legacy cursorless wire shape; afterSequence is its implicit cursor.
-    if (cursor !== undefined || position.cursor !== undefined)
-        next.cursor = state.lastCursor;
-    return { frame, next };
-}
+export { encode, encodeBatch } from "./wire.js";
+export * from "./replay.js";
+export * from "./multiplexer.js";
 /** Start one reader per connection. Commit only after successful synchronous delivery. */
 export function reader(initial, parse, maxBytes, signal) {
     signal?.throwIfAborted();
     const decoder = new ChatNdjsonDecoder(maxBytes);
-    let position = checkpoint(initial);
+    const start = checkpointCursor(initial);
+    const stream = start.stream;
+    let afterSequence = start.afterSequence;
+    let lastCursor = start.cursor;
     let closed = false;
+    let framesDelivered = 0;
+    let duplicatesSuppressed = 0;
     function deliver(final, accept, bytes) {
         signal?.throwIfAborted();
         if (closed)
             throw new ChatProtocolError("Reader closed");
         closed = true;
-        for (const line of bytes ? decoder.push(bytes) : decoder.finish()) {
-            const delivery = prepare(line, position, parse);
-            if (!delivery)
-                continue;
+        const handleLine = (line) => {
+            if (isBlankLine(line))
+                return;
+            const raw = decodeFrameLine(line);
+            if (raw.stream !== stream)
+                throw new ChatProtocolError("Wrong stream");
+            const effectiveCursor = checkNextSequence(raw.sequence, raw.cursor, afterSequence, lastCursor);
+            if (effectiveCursor === -1) {
+                duplicatesSuppressed++;
+                return;
+            }
+            const parsed = parse(raw.data);
+            const frame = raw.cursor !== undefined
+                ? { stream, sequence: raw.sequence, cursor: raw.cursor, data: parsed }
+                : { stream, sequence: raw.sequence, data: parsed };
             signal?.throwIfAborted();
-            if (accept(delivery.frame) !== undefined)
+            if (accept(frame) !== undefined) {
                 throw new ChatProtocolError("Expected synchronous callback returning undefined");
+            }
             signal?.throwIfAborted();
-            position = delivery.next;
-        }
+            afterSequence = raw.sequence;
+            // Preserve the legacy cursorless wire shape; afterSequence is its implicit cursor.
+            if (raw.cursor !== undefined || lastCursor !== undefined) {
+                lastCursor = effectiveCursor;
+            }
+            framesDelivered++;
+        };
+        if (bytes !== undefined)
+            decoder.pushEach(bytes, handleLine);
+        else
+            decoder.finishEach(handleLine);
         closed = final;
     }
     return {
-        cursor: () => ({ ...position }),
+        cursor: () => lastCursor === undefined
+            ? { stream, afterSequence }
+            : { stream, afterSequence, cursor: lastCursor },
         push: (bytes, accept) => deliver(false, accept, bytes),
         finish: (accept) => deliver(true, accept),
+        stats: () => ({
+            framesDelivered,
+            duplicatesSuppressed,
+            bytesDecoded: decoder.decodedBytes,
+            bufferedBytes: decoder.bufferedBytes,
+            queuedFrames: 0,
+            queuedBytes: 0,
+            peakQueuedFrames: 0,
+            peakQueuedBytes: 0,
+            reconnects: 0,
+        }),
     };
 }
 // Cancel a pending pull even if the underlying transport ignores cancellation.
@@ -97,60 +91,281 @@ async function pull(input, signal) {
         signal.removeEventListener("abort", abort);
     }
 }
-/** Pull frames lazily. Acknowledge in delivery order before leaving the loop. */
-export async function* readFrames(source, options) {
-    const { signal, parse, maxQueuedFrames = 1 } = options;
+async function sleepAbortable(ms, signal) {
+    if (ms <= 0) {
+        signal?.throwIfAborted();
+        return;
+    }
     signal?.throwIfAborted();
-    if (!Number.isSafeInteger(maxQueuedFrames) || maxQueuedFrames < 1)
-        throw new ChatProtocolError("Invalid frame queue limit");
-    const decoder = new ChatNdjsonDecoder(options.maxBytes);
-    let committed = checkpoint(options.cursor);
-    let delivered = committed;
-    const input = source[Symbol.asyncIterator]();
-    let ended = false;
-    let closed = false;
-    let failed = false;
-    try {
-        while (!ended) {
-            const result = await pull(input, signal);
-            signal?.throwIfAborted();
-            ended = !!result.done;
-            for (const line of result.done ? decoder.finish() : decoder.push(result.value)) {
-                const full = delivered.afterSequence - committed.afterSequence >= maxQueuedFrames;
-                const delivery = prepare(line, delivered, parse, full);
-                if (!delivery)
-                    continue;
-                const { frame, next } = delivery;
-                delivered = next;
+    await new Promise((resolve, reject) => {
+        let onAbort;
+        const timer = setTimeout(() => {
+            if (onAbort && signal)
+                signal.removeEventListener("abort", onAbort);
+            resolve();
+        }, ms);
+        if (signal) {
+            onAbort = () => {
+                clearTimeout(timer);
+                reject(signal.reason);
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+        }
+    });
+}
+/** Pull frames lazily. Acknowledge in delivery order before leaving the loop. */
+export function readFrames(source, options) {
+    let decoder;
+    let framesDelivered = 0;
+    let duplicatesSuppressed = 0;
+    let queuedFrames = 0;
+    let queuedBytes = 0;
+    let peakQueuedFrames = 0;
+    let peakQueuedBytes = 0;
+    async function* generate() {
+        const { signal, parse, maxQueuedFrames = 1, maxQueuedBytes } = options;
+        signal?.throwIfAborted();
+        if (!Number.isSafeInteger(maxQueuedFrames) || maxQueuedFrames < 1) {
+            throw new ChatProtocolError("Invalid frame queue limit");
+        }
+        if (maxQueuedBytes !== undefined && (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < 1)) {
+            throw new ChatProtocolError("Invalid frame queue byte limit");
+        }
+        decoder = new ChatNdjsonDecoder(options.maxBytes);
+        const start = checkpointCursor(options.cursor);
+        const stream = start.stream;
+        let committedSeq = start.afterSequence;
+        let deliveredSeq = start.afterSequence;
+        let deliveredCursor = start.cursor;
+        const input = source[Symbol.asyncIterator]();
+        let ended = false;
+        let closed = false;
+        let failed = false;
+        try {
+            while (!ended) {
+                const result = await pull(input, signal);
                 signal?.throwIfAborted();
-                yield { frame, ack() {
-                        if (next.afterSequence > committed.afterSequence) {
-                            signal?.throwIfAborted();
-                            if (closed || next.afterSequence !== committed.afterSequence + 1)
-                                throw new ChatProtocolError("Expected in-order acknowledgement on an open reader");
-                            committed = next;
-                        }
-                        return { ...next };
-                    } };
-                signal?.throwIfAborted();
+                ended = !!result.done;
+                if (!ended)
+                    decoder.enqueue(result.value);
+                let line;
+                while ((line = decoder.nextLine(ended)) !== undefined) {
+                    if (isBlankLine(line))
+                        continue;
+                    const lineBytes = decoder.lastLineBytes;
+                    const raw = decodeFrameLine(line);
+                    if (raw.stream !== stream)
+                        throw new ChatProtocolError("Wrong stream");
+                    const effectiveCursor = checkNextSequence(raw.sequence, raw.cursor, deliveredSeq, deliveredCursor);
+                    if (effectiveCursor === -1) {
+                        duplicatesSuppressed++;
+                        continue;
+                    }
+                    if (deliveredSeq - committedSeq >= maxQueuedFrames) {
+                        throw new ChatProtocolError("Too many unacknowledged frames");
+                    }
+                    if (maxQueuedBytes !== undefined && queuedBytes + lineBytes > maxQueuedBytes) {
+                        throw new ChatProtocolError("Too many unacknowledged bytes");
+                    }
+                    const parsed = parse(raw.data);
+                    const frameSeq = raw.sequence;
+                    const frameCursor = raw.cursor !== undefined || deliveredCursor !== undefined
+                        ? effectiveCursor
+                        : undefined;
+                    const frame = raw.cursor !== undefined
+                        ? { stream, sequence: frameSeq, cursor: raw.cursor, data: parsed }
+                        : { stream, sequence: frameSeq, data: parsed };
+                    deliveredSeq = frameSeq;
+                    deliveredCursor = frameCursor;
+                    framesDelivered++;
+                    queuedFrames = deliveredSeq - committedSeq;
+                    queuedBytes += lineBytes;
+                    if (queuedFrames > peakQueuedFrames)
+                        peakQueuedFrames = queuedFrames;
+                    if (queuedBytes > peakQueuedBytes)
+                        peakQueuedBytes = queuedBytes;
+                    signal?.throwIfAborted();
+                    yield {
+                        frame,
+                        ack() {
+                            if (frameSeq > committedSeq) {
+                                signal?.throwIfAborted();
+                                if (closed || frameSeq !== committedSeq + 1) {
+                                    throw new ChatProtocolError("Expected in-order acknowledgement on an open reader");
+                                }
+                                committedSeq = frameSeq;
+                                queuedFrames = deliveredSeq - committedSeq;
+                                queuedBytes -= lineBytes;
+                            }
+                            return frameCursor === undefined
+                                ? { stream, afterSequence: frameSeq }
+                                : { stream, afterSequence: frameSeq, cursor: frameCursor };
+                        },
+                    };
+                    signal?.throwIfAborted();
+                }
+            }
+        }
+        catch (error) {
+            failed = true;
+            throw error;
+        }
+        finally {
+            closed = true;
+            if (!ended) {
+                const cleanup = Promise.resolve().then(() => input.return?.());
+                // A generator blocked in next() may never resolve return() after abort.
+                if (signal?.aborted)
+                    void cleanup.catch(() => { });
+                else if (failed)
+                    await cleanup.catch(() => { }); // preserve the original failure
+                else
+                    await cleanup;
             }
         }
     }
-    catch (error) {
-        failed = true;
-        throw error;
+    const gen = generate();
+    gen.stats = () => ({
+        framesDelivered,
+        duplicatesSuppressed,
+        bytesDecoded: decoder ? decoder.decodedBytes : 0,
+        bufferedBytes: decoder ? decoder.bufferedBytes : 0,
+        queuedFrames,
+        queuedBytes,
+        peakQueuedFrames,
+        peakQueuedBytes,
+        reconnects: 0,
+    });
+    return gen;
+}
+/**
+ * Host-pluggable resumable stream driver. The host supplies `connect(cursor, signal)`
+ * and retains full ownership of authorization, replay storage, and transport lifecycle.
+ * Automatically resumes from the last acknowledged cursor on transient errors.
+ */
+export function readResumableFrames(connect, options) {
+    let activeStream;
+    let priorFramesDelivered = 0;
+    let priorDuplicatesSuppressed = 0;
+    let priorBytesDecoded = 0;
+    let peakQueuedFrames = 0;
+    let peakQueuedBytes = 0;
+    let reconnects = 0;
+    function capturePriorStats() {
+        if (!activeStream)
+            return;
+        const s = activeStream.stats();
+        priorFramesDelivered += s.framesDelivered;
+        priorDuplicatesSuppressed += s.duplicatesSuppressed;
+        priorBytesDecoded += s.bytesDecoded;
+        if (s.peakQueuedFrames > peakQueuedFrames)
+            peakQueuedFrames = s.peakQueuedFrames;
+        if (s.peakQueuedBytes > peakQueuedBytes)
+            peakQueuedBytes = s.peakQueuedBytes;
+        activeStream = undefined;
     }
-    finally {
-        closed = true;
-        if (!ended) {
-            const cleanup = Promise.resolve().then(() => input.return?.());
-            // A generator blocked in next() may never resolve return() after abort.
-            if (signal?.aborted)
-                void cleanup.catch(() => { });
-            else if (failed)
-                await cleanup.catch(() => { }); // preserve the original failure
-            else
-                await cleanup;
+    async function* generate() {
+        if (typeof connect !== "function") {
+            throw new ChatProtocolError("Invalid connect function");
+        }
+        if (!options || typeof options !== "object" || typeof options.parse !== "function") {
+            throw new ChatProtocolError("Invalid resumable stream options");
+        }
+        const { parse, maxBytes, maxQueuedFrames = 1, maxQueuedBytes, maxReconnects = 3, shouldReconnect, backoffMs = 0, onReconnect, signal, } = options;
+        signal?.throwIfAborted();
+        if (!Number.isSafeInteger(maxReconnects) || maxReconnects < 0) {
+            throw new ChatProtocolError("Invalid maxReconnects limit");
+        }
+        if (!Number.isSafeInteger(maxQueuedFrames) || maxQueuedFrames < 1) {
+            throw new ChatProtocolError("Invalid frame queue limit");
+        }
+        if (maxQueuedBytes !== undefined && (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < 1)) {
+            throw new ChatProtocolError("Invalid frame queue byte limit");
+        }
+        if (typeof backoffMs === "number" && (!Number.isFinite(backoffMs) || backoffMs < 0)) {
+            throw new ChatProtocolError("Invalid reconnect backoff");
+        }
+        let committed = checkpointCursor(options.cursor);
+        while (true) {
+            signal?.throwIfAborted();
+            let parseFailed = false;
+            const safeParse = (value) => {
+                try {
+                    return parse(value);
+                }
+                catch (err) {
+                    parseFailed = true;
+                    throw err;
+                }
+            };
+            try {
+                const source = await connect({ ...committed }, signal);
+                signal?.throwIfAborted();
+                const inner = readFrames(source, {
+                    cursor: committed,
+                    parse: safeParse,
+                    maxBytes,
+                    maxQueuedFrames,
+                    maxQueuedBytes,
+                    signal,
+                });
+                activeStream = inner;
+                for await (const item of inner) {
+                    let acked = false;
+                    yield {
+                        frame: item.frame,
+                        ack() {
+                            const next = item.ack();
+                            if (!acked) {
+                                acked = true;
+                                committed = next;
+                            }
+                            return { ...next };
+                        },
+                    };
+                }
+                capturePriorStats();
+                return;
+            }
+            catch (error) {
+                capturePriorStats();
+                if (signal?.aborted)
+                    throw error;
+                const canRetry = reconnects < maxReconnects &&
+                    (shouldReconnect
+                        ? shouldReconnect(error, reconnects + 1, { ...committed })
+                        : !parseFailed && !(error instanceof ChatProtocolError));
+                if (!canRetry)
+                    throw error;
+                reconnects++;
+                const delayMs = typeof backoffMs === "function" ? backoffMs(reconnects, error) : backoffMs;
+                if (typeof delayMs !== "number" || !Number.isFinite(delayMs) || delayMs < 0) {
+                    throw new ChatProtocolError("Invalid reconnect backoff");
+                }
+                onReconnect?.({
+                    attempt: reconnects,
+                    cursor: { ...committed },
+                    error,
+                    delayMs,
+                });
+                await sleepAbortable(delayMs, signal);
+            }
         }
     }
+    const gen = generate();
+    gen.stats = () => {
+        const cur = activeStream?.stats();
+        return {
+            framesDelivered: priorFramesDelivered + (cur ? cur.framesDelivered : 0),
+            duplicatesSuppressed: priorDuplicatesSuppressed + (cur ? cur.duplicatesSuppressed : 0),
+            bytesDecoded: priorBytesDecoded + (cur ? cur.bytesDecoded : 0),
+            bufferedBytes: cur ? cur.bufferedBytes : 0,
+            queuedFrames: cur ? cur.queuedFrames : 0,
+            queuedBytes: cur ? cur.queuedBytes : 0,
+            peakQueuedFrames: Math.max(peakQueuedFrames, cur ? cur.peakQueuedFrames : 0),
+            peakQueuedBytes: Math.max(peakQueuedBytes, cur ? cur.peakQueuedBytes : 0),
+            reconnects,
+        };
+    };
+    return gen;
 }

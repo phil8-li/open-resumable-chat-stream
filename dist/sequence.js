@@ -27,6 +27,29 @@ export function createSequenceState(initial = {}) {
     validateState(state);
     return state;
 }
+/**
+ * Zero-allocation atomic transition check for sequenced streams whose prior
+ * `(lastSequence, lastCursor)` has already been validated.
+ * Returns `-1` when `sequence` is a replay (`<= lastSequence`), or the next
+ * effective cursor (`>= 1`) when accepted. Throws on gaps or invalid positions.
+ */
+export function checkNextSequence(sequence, cursor, lastSequence, lastCursor) {
+    if (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) {
+        throw new ChatProtocolError("The chat stream returned an invalid cursor.");
+    }
+    if (!Number.isSafeInteger(sequence) || sequence < 1) {
+        throw new ChatProtocolError("The chat stream returned an invalid sequence.");
+    }
+    if (sequence <= lastSequence)
+        return -1;
+    if (cursor !== undefined && cursor <= (lastCursor ?? lastSequence)) {
+        throw new ChatProtocolError("The chat stream returned an invalid cursor.");
+    }
+    if (sequence !== lastSequence + 1) {
+        throw new IncompleteChatStreamError("The chat stream skipped an event.");
+    }
+    return cursor ?? (lastCursor !== undefined && lastCursor > sequence ? lastCursor : sequence);
+}
 /** Use a copy when acknowledgement must wait for an asynchronous consumer. */
 export function applySequence(event, state) {
     validateState(state);
