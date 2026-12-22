@@ -1,4 +1,5 @@
 node_modules/
+.site/
 .build/
 .swiftpm/
 .DS_Store

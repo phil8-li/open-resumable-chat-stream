@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compare Open Resumable Chat Stream — NDJSON vs SSE &amp; WebSockets</title>
+  <meta name="description" content="Compare Open Resumable Chat Stream against browser EventSource (SSE), custom WebSockets, and full AI SDK stacks across UTF-8 framing, acks, replay, and muxing.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#090d12">
+  <link rel="canonical" href="https://phil8-li.github.io/open-resumable-chat-stream/compare/">
+  <link rel="icon" href="../favicon.svg" type="image/svg+xml">
+  <link rel="alternate" type="text/markdown" href="./index.md" title="Markdown mirror">
+  <link rel="preload" href="../fonts/InstrumentSans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Compare Open Resumable Chat Stream — NDJSON vs SSE &amp; WebSockets">
+  <meta property="og:description" content="Compare Open Resumable Chat Stream against EventSource, custom WebSockets, and AI SDK stacks across split UTF-8, crash-safe acks, replay rings, and multiplexing.">
+  <meta property="og:url" content="https://phil8-li.github.io/open-resumable-chat-stream/compare/">
+  <meta property="og:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <script>
+    try {
+      const saved = localStorage.getItem("orcs-theme");
+      if (saved === "light") {
+        document.documentElement.dataset.theme = "light";
+        const tc = document.querySelector('meta[name="theme-color"]');
+        if (tc) tc.setAttribute("content", "#f8fafc");
+      }
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="../styles.css">
+  <style>
+    .cmp-top { padding: 36px 0 24px; border-bottom: 1px solid var(--line); }
+    .cmp-crumb { display: inline-flex; align-items: center; gap: 8px; color: var(--accent-text); text-decoration: none; font-size: 0.875rem; font-weight: 500; margin-bottom: 18px; }
+    .cmp-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-frame); background: var(--surface); }
+    .cmp-table { width: 100%; border-collapse: collapse; min-width: 720px; font-size: 0.875rem; }
+    .cmp-table th, .cmp-table td { padding: 14px 16px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    .cmp-table thead th { background: var(--surface-2); color: var(--text); font-family: var(--display); font-weight: 600; }
+    .cmp-table tbody th { color: var(--text); font-weight: 600; }
+    .cmp-table tbody td { color: var(--text-2); }
+    .cmp-table tbody td strong { color: var(--accent-text); font-weight: 600; }
+    .cmp-table tbody tr:last-child th, .cmp-table tbody tr:last-child td { border-bottom: 0; }
+    .cmp-foot { padding: 36px 0 56px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; align-items: center; font-size: 0.875rem; color: var(--text-2); }
+    .cmp-foot a { color: var(--accent-text); text-decoration: none; }
+  </style>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/compare/#webpage",
+      "url": "https://phil8-li.github.io/open-resumable-chat-stream/compare/",
+      "name": "Compare Open Resumable Chat Stream — NDJSON vs SSE, WebSockets, and AI SDKs",
+      "description": "Honest comparison of Open Resumable Chat Stream against browser EventSource (SSE), custom WebSockets, and full AI SDK stacks, plus technical FAQ.",
+      "isPartOf": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#website"
+      },
+      "about": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
+      },
+      "dateModified": "2026-12-22",
+      "inLanguage": "en"
+    },
+    {
+      "@type": "FAQPage",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/compare/#faq",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "Does Open Resumable Chat Stream provide exactly-once side effects across process crashes?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. Delivery is at least once across crashes. Breaking before ack() or crashing before persisting the returned cursor causes redelivery from the last durable checkpoint. Make host side effects idempotent using (stream, sequence) as the key, or store effects and the cursor in the same database transaction."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does it handle multi-byte UTF-8 characters split across network chunks?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "ChatNdjsonDecoder buffers incomplete line bytes and decodes complete lines using strict fatal UTF-8 validation. Multi-byte characters such as emoji split across 1-byte chunks reassemble intact, while invalid UTF-8 byte sequences fail closed with ChatProtocolError without advancing the cursor."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What is the difference between sequence and cursor fields?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "sequence starts at 1 and must advance by exactly 1 for every delivered frame; a skipped sequence throws IncompleteChatStreamError. cursor is an optional strictly increasing log position that may skip numbers when non-chat events share the underlying log. Omitting cursor preserves monotonic progress using the greater of the prior cursor and the new sequence."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Can I use it in the browser as well as Node.js?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Yes. The compiled ES modules in dist/ rely only on standard Web APIs (Uint8Array, TextEncoder, TextDecoder, AbortSignal, AsyncIterable) with an optional globalThis.Buffer fast path when running in Node.js or Bun. The interactive labs on the landing page import ./dist/index.js directly in the browser."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Does readResumableFrames own authentication, storage, or HTTP retries for protocol errors?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "No. The host supplies a connect(cursor, signal) function and retains full ownership of authorization, replay storage, and durable checkpoints. By default, readResumableFrames retries transient transport failures up to maxReconnects and never retries ChatProtocolError, parser errors, or AbortSignal cancellations."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "When should I use another tool instead?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Use standard EventSource if you only need browser GET notifications with opaque Last-Event-ID and no crash-safe acks, or use a full messaging broker (Kafka, NATS, Redis Streams) when you need distributed server-side durable persistence and consumer groups. Open Resumable Chat Stream focuses strictly on the wire framing, sequence/cursor invariants, bounded in-memory replay, and demultiplexing layer."
+          }
+        }
+      ]
+    }
+  ]
+}
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <main id="main" tabindex="-1">
+    <section class="cmp-top">
+      <div class="wrap">
+        <a class="cmp-crumb" href="../">← Back to Open Resumable Chat Stream</a>
+        <h1>Compare Open Resumable Chat Stream</h1>
+        <p class="hero-sub">How the MIT-licensed, dependency-free NDJSON stream reader compares with browser EventSource (SSE), custom WebSocket framing, and full AI SDK streaming stacks.</p>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="matrix-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="matrix-heading">Protocol and runtime comparison</h2>
+        </div>
+        <div class="cmp-table-wrap">
+          <table class="cmp-table">
+            <thead>
+              <tr>
+                <th scope="col">Capability</th>
+                <th scope="col">Open Resumable Chat Stream</th>
+                <th scope="col">Browser EventSource (SSE)</th>
+                <th scope="col">Custom WebSockets</th>
+                <th scope="col">Full AI SDK stack</th>
+              </tr>
+            </thead>
+            <tbody>
+            <tr>
+              <th scope="row">Runtime dependencies</th>
+              <td><strong>0 (pure TypeScript / Web Standards)</strong></td>
+              <td>0 (EventSource built-in, GET-only in browsers)</td>
+              <td>Protocol + framing library / server state</td>
+              <td>Multi-package framework stack</td>
+            </tr>
+            <tr>
+              <th scope="row">Split multi-byte UTF-8 + arbitrary chunk cuts</th>
+              <td><strong>Built-in strict fatal UTF-8 decoder with fail-closed recovery</strong></td>
+              <td>Browser decodes SSE lines; custom POST streams need manual decoder</td>
+              <td>Message-framed by WebSocket protocol</td>
+              <td>Varies by adapter</td>
+            </tr>
+            <tr>
+              <th scope="row">Atomic sequence gap &amp; cursor regression detection</th>
+              <td><strong>Built-in (IncompleteChatStreamError &amp; ChatProtocolError)</strong></td>
+              <td>Last-Event-ID is an opaque string with no gap/order check</td>
+              <td>Application must design &amp; implement</td>
+              <td>Optional or provider-specific</td>
+            </tr>
+            <tr>
+              <th scope="row">Crash-before-ack redelivery boundary</th>
+              <td><strong>Explicit in-order ack() returning immutable checkpoint</strong></td>
+              <td>Browser advances Last-Event-ID on receipt, not durable commit</td>
+              <td>Application must build ack protocol</td>
+              <td>Typically fire-and-forget UI stream</td>
+            </tr>
+            <tr>
+              <th scope="row">Bounded O(1) replay ring &amp; N-stream multiplexing</th>
+              <td><strong>Included (/replay and /multiplexer subpaths)</strong></td>
+              <td>Not included (one stream per HTTP connection)</td>
+              <td>Application must build routing &amp; replay log</td>
+              <td>Not included as standalone primitives</td>
+            </tr>
+            <tr>
+              <th scope="row">Host ownership of auth, storage &amp; transport</th>
+              <td><strong>100% host-owned (works over fetch, HTTP/2, sockets, tests)</strong></td>
+              <td>Coupled to HTTP GET EventSource unless polyfilled</td>
+              <td>Coupled to WebSocket upgrade lifecycle</td>
+              <td>Coupled to framework route/provider abstractions</td>
+            </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="fit-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="fit-heading">When it fits and when another tool fits</h2>
+        </div>
+        <div class="arch-grid">
+          <article class="arch-card">
+            <h3>Use Open Resumable Chat Stream when</h3>
+            <p>You stream LLM tokens, tool events, or chat messages over HTTP fetch or custom byte transports, want zero runtime dependencies, need strict split UTF-8 safety, explicit crash-before-ack cursor commits, O(1) bounded replay windows, or N-stream demultiplexing without surrendering auth or storage ownership.</p>
+          </article>
+          <article class="arch-card">
+            <h3>Use another tool when</h3>
+            <p>You only need browser GET notifications with opaque Last-Event-ID (use built-in EventSource), need bidirectional low-latency binary RPC (use WebSockets or WebTransport), or need distributed durable message storage and consumer groups across servers (use Kafka, NATS, or Redis Streams).</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="faq-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <h2 id="faq-heading">Frequently asked technical questions</h2>
+        </div>
+        <div class="arch-grid">
+          <article class="arch-card">
+            <h3>Does Open Resumable Chat Stream provide exactly-once side effects across process crashes?</h3>
+            <p>No. Delivery is at least once across crashes. Breaking before ack() or crashing before persisting the returned cursor causes redelivery from the last durable checkpoint. Make host side effects idempotent using (stream, sequence) as the key, or store effects and the cursor in the same database transaction.</p>
+          </article>
+          <article class="arch-card">
+            <h3>How does it handle multi-byte UTF-8 characters split across network chunks?</h3>
+            <p>ChatNdjsonDecoder buffers incomplete line bytes and decodes complete lines using strict fatal UTF-8 validation. Multi-byte characters such as emoji split across 1-byte chunks reassemble intact, while invalid UTF-8 byte sequences fail closed with ChatProtocolError without advancing the cursor.</p>
+          </article>
+          <article class="arch-card">
+            <h3>What is the difference between sequence and cursor fields?</h3>
+            <p>sequence starts at 1 and must advance by exactly 1 for every delivered frame; a skipped sequence throws IncompleteChatStreamError. cursor is an optional strictly increasing log position that may skip numbers when non-chat events share the underlying log. Omitting cursor preserves monotonic progress using the greater of the prior cursor and the new sequence.</p>
+          </article>
+          <article class="arch-card">
+            <h3>Can I use it in the browser as well as Node.js?</h3>
+            <p>Yes. The compiled ES modules in dist/ rely only on standard Web APIs (Uint8Array, TextEncoder, TextDecoder, AbortSignal, AsyncIterable) with an optional globalThis.Buffer fast path when running in Node.js or Bun. The interactive labs on the landing page import ./dist/index.js directly in the browser.</p>
+          </article>
+          <article class="arch-card">
+            <h3>Does readResumableFrames own authentication, storage, or HTTP retries for protocol errors?</h3>
+            <p>No. The host supplies a connect(cursor, signal) function and retains full ownership of authorization, replay storage, and durable checkpoints. By default, readResumableFrames retries transient transport failures up to maxReconnects and never retries ChatProtocolError, parser errors, or AbortSignal cancellations.</p>
+          </article>
+          <article class="arch-card">
+            <h3>When should I use another tool instead?</h3>
+            <p>Use standard EventSource if you only need browser GET notifications with opaque Last-Event-ID and no crash-safe acks, or use a full messaging broker (Kafka, NATS, Redis Streams) when you need distributed server-side durable persistence and consumer groups. Open Resumable Chat Stream focuses strictly on the wire framing, sequence/cursor invariants, bounded in-memory replay, and demultiplexing layer.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap cmp-foot">
+    <span>Open Resumable Chat Stream · MIT License · Haoyang (Phil) Li (phil8-li)</span>
+    <div style="display:flex;gap:16px;flex-wrap:wrap;">
+      <a href="../">Home</a>
+      <a href="../setup.md">setup.md</a>
+      <a href="../llms.txt">llms.txt</a>
+      <a href="./index.md">compare/index.md</a>
+      <a href="https://github.com/phil8-li/open-resumable-chat-stream" target="_blank" rel="noopener">GitHub</a>
+    </div>
+  </footer>
+</body>
+</html>

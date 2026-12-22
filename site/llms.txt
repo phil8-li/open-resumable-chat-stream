@@ -1,0 +1,30 @@
+# Open Resumable Chat Stream
+
+> Dependency-free MIT TypeScript NDJSON chat stream reader with split UTF-8 decoding, atomic cursor checkpoints, O(1) replay buffer, gap detection, and N-stream multiplexing.
+
+- Package: `@phil8-li/open-resumable-chat-stream` (v0.1.0, MIT)
+- Author: Haoyang (Phil) Li (phil8-li)
+- Website: https://phil8-li.github.io/open-resumable-chat-stream/
+- Repository: https://github.com/phil8-li/open-resumable-chat-stream
+
+## Core documentation
+
+- [Markdown mirror of landing page](https://phil8-li.github.io/open-resumable-chat-stream/index.md): Concise overview, verified measurements, API entry points, and wire error contract.
+- [Agent setup runbook](https://phil8-li.github.io/open-resumable-chat-stream/setup.md): Prerequisites, install commands, verification commands, minimal integration code, and error handling checklist.
+- [Comparison and FAQ](https://phil8-li.github.io/open-resumable-chat-stream/compare/index.md): Comparison against browser EventSource (SSE), custom WebSockets, and AI SDK stacks plus technical FAQ.
+
+## Verified repository facts
+
+- Runtime dependencies: 0
+- Tests: 36/36 passing (`npm test`)
+- Subpath exports: 5 (`.`, `/decoder`, `/sequence`, `/replay`, `/multiplexer`) exposing 17 runtime symbols
+- Tarball size: 20.9 kB (15 files)
+- Throughput (Node 24 in-memory fixture): 5.60M frames/s decoder (16 KiB chunks), 1.06M frames/s (100 streams x 1,000 frames, peakQueuedFrames: 1)
+
+## Repository source docs
+
+- [README](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/README.md)
+- [Architecture](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/ARCHITECTURE.md)
+- [Requirements](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/REQUIREMENTS.md)
+- [Testing](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/TESTING.md)
+- [Contributing](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/CONTRIBUTING.md)

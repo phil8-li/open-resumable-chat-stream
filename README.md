@@ -1,12 +1,24 @@
 # Open Resumable Chat Stream
 
-Resume NDJSON chat streams after a disconnect. A dependency-free TypeScript reader handles split UTF-8, skips replayed frames, detects gaps, buffers replay windows in O(1), demultiplexes concurrent streams, and reconnects from the last acknowledged cursor.
+Resume NDJSON chat streams after a disconnect. A dependency-free MIT TypeScript reader by Haoyang (Phil) Li (`phil8-li`) handles split UTF-8, skips replayed frames, detects gaps, buffers replay windows in O(1), demultiplexes concurrent streams, and reconnects from the last acknowledged cursor.
 
-[![Tests](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml/badge.svg)](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml) · [MIT License](LICENSE)
+[![Tests](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml/badge.svg)](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml) · [Live Demo & Docs](https://phil8-li.github.io/open-resumable-chat-stream/) · [Compare](https://phil8-li.github.io/open-resumable-chat-stream/compare/) · [Agent Setup (`setup.md`)](https://phil8-li.github.io/open-resumable-chat-stream/setup.md) · [`llms.txt`](https://phil8-li.github.io/open-resumable-chat-stream/llms.txt) · [MIT License](LICENSE)
+
+## Who is it for?
+
+Teams streaming chat tokens, tool-call events, or incremental responses over HTTP `fetch` or custom byte transports who want zero runtime dependencies, strict UTF-8 framing across arbitrary chunk splits, crash-safe `ack()` cursor commits, O(1) bounded replay buffers, and N-stream demultiplexing without handing auth, storage, or transport ownership to a framework.
 
 ## Quickstart
 
-Use Node.js 22 or newer and npm.
+Use Node.js 22 or newer and npm (CI runs Node 24).
+
+Install directly from GitHub:
+
+```sh
+npm install github:phil8-li/open-resumable-chat-stream
+```
+
+Or clone and run all 36 tests locally:
 
 ```sh
 git clone https://github.com/phil8-li/open-resumable-chat-stream.git

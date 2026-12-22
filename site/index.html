@@ -1,0 +1,715 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Resumable Chat Stream — Dependency-free NDJSON resume reader</title>
+  <meta name="description" content="Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#090d12">
+  <link rel="canonical" href="https://phil8-li.github.io/open-resumable-chat-stream/">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="alternate" type="text/markdown" href="./index.md" title="Markdown mirror">
+  <link rel="preload" href="./fonts/InstrumentSans-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="./fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Open Resumable Chat Stream">
+  <meta property="og:title" content="Open Resumable Chat Stream — Dependency-free NDJSON resume reader">
+  <meta property="og:description" content="Resume NDJSON chat streams after disconnects with strict split UTF-8 decoding, atomic cursor commits, O(1) replay buffers, and N-stream multiplexing.">
+  <meta property="og:url" content="https://phil8-li.github.io/open-resumable-chat-stream/">
+  <meta property="og:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Open Resumable Chat Stream hero showing live NDJSON byte-chunk decoding, cursor-locked frame sequence, and duplicate suppression.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Open Resumable Chat Stream — Dependency-free NDJSON resume reader">
+  <meta name="twitter:description" content="Resume NDJSON chat streams after disconnects with strict split UTF-8 decoding, atomic cursor commits, O(1) replay buffers, and N-stream multiplexing.">
+  <meta name="twitter:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
+  <script>
+    document.documentElement.classList.add("js-ready");
+    try {
+      const saved = localStorage.getItem("orcs-theme");
+      if (saved === "light") {
+        document.documentElement.dataset.theme = "light";
+        const tc = document.querySelector('meta[name="theme-color"]');
+        if (tc) tc.setAttribute("content", "#f8fafc");
+      }
+    } catch {}
+    if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+    if (!location.hash) window.scrollTo(0, 0);
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+  <!-- AEO:JSONLD:START -->
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "Person",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author",
+      "name": "Haoyang (Phil) Li",
+      "alternateName": "phil8-li",
+      "url": "https://github.com/phil8-li",
+      "sameAs": [
+        "https://github.com/phil8-li"
+      ]
+    },
+    {
+      "@type": "WebSite",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#website",
+      "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
+      "name": "Open Resumable Chat Stream",
+      "description": "Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
+      "publisher": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      },
+      "inLanguage": "en"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software",
+      "name": "Open Resumable Chat Stream",
+      "alternateName": "@phil8-li/open-resumable-chat-stream",
+      "description": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON chat streams after disconnects. Ships five entry points (root, /decoder, /sequence, /replay, /multiplexer) with strict split UTF-8 decoding, duplicate suppression, gap and cursor regression checks, bounded O(1) replay buffers, and N-stream demultiplexing while keeping transport, auth, and durable storage in the host.",
+      "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
+      "codeRepository": "https://github.com/phil8-li/open-resumable-chat-stream",
+      "license": "https://opensource.org/licenses/MIT",
+      "version": "0.1.0",
+      "programmingLanguage": [
+        "TypeScript",
+        "JavaScript"
+      ],
+      "runtimePlatform": [
+        "Node.js 22+",
+        "Web browser"
+      ],
+      "author": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      },
+      "creator": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      }
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#app",
+      "name": "Open Resumable Chat Stream",
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Streaming protocol library",
+      "operatingSystem": "Web, Node.js",
+      "softwareRequirements": "Node.js 22+ or ES-module browser",
+      "softwareVersion": "0.1.0",
+      "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
+      "license": "https://opensource.org/licenses/MIT",
+      "featureList": [
+        "Strict UTF-8 NDJSON framing across arbitrary byte cuts (down to 1-byte chunks) with per-line BOM parity and an 8 MiB default frame cap",
+        "Atomic sequence and cursor checks that skip replayed frames, throw IncompleteChatStreamError on gaps, and reject cursor regressions with ChatProtocolError",
+        "Crash-safe async delivery via readFrames and readResumableFrames where checkpoints commit only on ordered ack() calls",
+        "O(1) bounded circular ring-buffer replay log (createReplayBuffer) with exact gap and evictedBefore() boundary reporting",
+        "O(1) N-stream demultiplexer (createStreamMultiplexer) with isolated cursors, allowlisting, and bounded per-stream queues",
+        "Zero runtime dependencies and payload-free numeric stats() telemetry targeting Node.js 22+ and ES-module browsers"
+      ],
+      "author": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      },
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    },
+    {
+      "@type": "WebPage",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#webpage",
+      "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
+      "name": "Open Resumable Chat Stream — Dependency-free NDJSON resume reader",
+      "description": "Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
+      "isPartOf": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#website"
+      },
+      "about": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
+      },
+      "mainEntity": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
+      },
+      "dateModified": "2026-12-22",
+      "inLanguage": "en"
+    }
+  ]
+}
+  </script>
+  <!-- AEO:JSONLD:END -->
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="ic-mark" viewBox="0 0 24 24" fill="none">
+      <rect x="2" y="4.5" width="9.5" height="2.8" rx="1.4" fill="currentColor"/>
+      <rect x="2" y="10.6" width="13.5" height="2.8" rx="1.4" fill="var(--accent-text)"/>
+      <rect x="2" y="16.7" width="8" height="2.8" rx="1.4" fill="currentColor" opacity="0.6"/>
+      <path d="M18.5 8.5v7.5m0 0-2.6-2.6m2.6 2.6 2.6-2.6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+    <symbol id="ic-github" viewBox="0 0 24 24" fill="currentColor">
+      <path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.49-1.11-1.49-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.9 1.57 2.35 1.12 2.92.85.09-.66.35-1.12.63-1.38-2.22-.26-4.55-1.14-4.55-5.08 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.31.1-2.73 0 0 .84-.28 2.75 1.05A9.36 9.36 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.33 2.75-1.05 2.75-1.05.55 1.42.2 2.47.1 2.73.64.72 1.03 1.64 1.03 2.76 0 3.95-2.34 4.82-4.57 5.07.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.6.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/>
+    </symbol>
+    <symbol id="ic-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="9" width="11" height="11" rx="2"/>
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+    </symbol>
+    <symbol id="ic-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 13l4 4L19 7"/>
+    </symbol>
+    <symbol id="ic-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M5 12h14m-6-6 6 6-6 6"/>
+    </symbol>
+    <symbol id="ic-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="4"/>
+      <path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32 1.41-1.41"/>
+    </symbol>
+    <symbol id="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
+    </symbol>
+  </svg>
+
+  <header class="nav" id="site-nav" data-visible="false" inert>
+    <div class="nav-inner">
+      <a class="nav-brand" href="#top" id="nav-brand-link">
+        <svg width="24" height="24" aria-hidden="true"><use href="#ic-mark"/></svg>
+        <span class="nav-brand-text">Open Resumable Chat Stream</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#demo">Stream lab</a>
+        <a href="#guarantees">Architecture</a>
+        <a href="#start">Get started</a>
+      </nav>
+      <div class="nav-right">
+        <button class="theme-btn" id="theme-toggle" type="button" aria-label="Switch to light theme" aria-pressed="false">
+          <svg class="ic-sun" width="17" height="17" aria-hidden="true"><use href="#ic-sun"/></svg>
+          <svg class="ic-moon" width="17" height="17" aria-hidden="true"><use href="#ic-moon"/></svg>
+        </button>
+        <a class="btn btn-secondary btn-sm" href="https://github.com/phil8-li/open-resumable-chat-stream" target="_blank" rel="noopener">
+          <svg width="16" height="16" aria-hidden="true"><use href="#ic-github"/></svg>
+          <span class="nav-gh-label">GitHub</span>
+        </a>
+        <a class="btn btn-primary btn-sm" href="#start">
+          <span class="nav-cta-long">Get started</span>
+          <span class="nav-cta-short">Install</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero" id="top" aria-labelledby="hero-heading">
+      <div class="shader-host hero-shader" data-shader-host="hero" aria-hidden="true"></div>
+      <div class="hero-inner">
+        <div class="hero-copy" data-act="1">
+          <h1 id="hero-heading"><span class="hero-brand">Open Resumable Chat Stream</span> for NDJSON chat over flaky links</h1>
+          <p class="visually-hidden">Open Resumable Chat Stream (@phil8-li/open-resumable-chat-stream) is an MIT-licensed, dependency-free TypeScript NDJSON stream reader, replay buffer, and multiplexer by Haoyang (Phil) Li (phil8-li) for resuming chat streams after disconnects.</p>
+          <p class="hero-sub">Decode split UTF-8 frames, skip replayed sequences, detect gaps, buffer replay windows in O(1), and reconnect from the last acknowledged cursor with zero runtime dependencies.</p>
+          <div class="hero-actions" data-act="2">
+            <a class="btn btn-primary" href="#demo">Try the stream lab</a>
+            <a class="btn btn-secondary" href="https://github.com/phil8-li/open-resumable-chat-stream" target="_blank" rel="noopener">
+              <svg width="17" height="17" aria-hidden="true"><use href="#ic-github"/></svg>
+              <span>View on GitHub</span>
+            </a>
+          </div>
+        </div>
+
+        <div class="hero-deck" data-act="3" id="hero-deck">
+          <div class="hero-deck-inner">
+            <div class="hd-bar">
+              <div class="hd-meta">
+                <span class="hd-title">stream: chat:main</span>
+                <span class="hd-cursor" id="hero-cursor">afterSequence: 0</span>
+              </div>
+              <div class="hd-controls">
+                <button class="chip-btn" id="hero-drop-btn" type="button">Drop &amp; resume</button>
+                <button class="chip-btn" id="hero-dupe-btn" type="button">Replay (2,14)</button>
+                <button class="chip-btn" id="hero-pause-btn" type="button" aria-pressed="false">Pause</button>
+              </div>
+            </div>
+            <div class="hd-body">
+              <div class="hd-pane">
+                <div class="hd-pane-head">
+                  <span>Wire byte slices (UTF-8 cuts)</span>
+                  <code id="hero-slice-badge">slice: 11 B</code>
+                </div>
+                <div class="hd-chunks" id="hero-chunks">
+                  <span class="byte-pill">chunk #1 · 11 B</span>
+                  <span class="byte-pill is-split">UTF-8 split · F0 9F</span>
+                  <span class="byte-pill is-split">UTF-8 cont · 8C 8D</span>
+                </div>
+              </div>
+              <div class="hd-pane">
+                <div class="hd-pane-head">
+                  <span>Committed frames</span>
+                  <code id="hero-stats-badge">delivered: 0 · dupes: 0</code>
+                </div>
+                <div class="hd-frames" id="hero-frames">
+                  <div class="hd-frame-row is-ack">
+                    <span class="hd-seq">#1 · c10</span>
+                    <span class="hd-payload">Hello 🌍 opening connection</span>
+                    <span class="hd-tag">ACK</span>
+                  </div>
+                  <div class="hd-frame-row is-ack">
+                    <span class="hd-seq">#2 · c14</span>
+                    <span class="hd-payload">Checkpoint persisted before pull</span>
+                    <span class="hd-tag">ACK</span>
+                  </div>
+                  <div class="hd-frame-row is-ack">
+                    <span class="hd-seq">#3 · c21</span>
+                    <span class="hd-payload">Resumed cleanly after drop ✓</span>
+                    <span class="hd-tag">ACK</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="hd-foot">
+              <span class="hd-status" id="hero-status" role="status">Live runtime: ./dist/index.js · 0 gaps · cursor locked</span>
+              <a class="hd-jump" href="#demo">Open fault-injection lab →</a>
+            </div>
+          </div>
+          <noscript>
+            <div class="noscript-box">
+              JavaScript is disabled. Open Resumable Chat Stream decodes UTF-8 NDJSON lines like <code>{"stream":"chat:main","sequence":1,"cursor":10,"data":"Hello 🌍"}</code> across arbitrary byte splits, suppresses replayed frames, throws <code>IncompleteChatStreamError</code> on gaps, and commits checkpoints only after synchronous delivery or explicit <code>ack()</code>. Read the <a href="./index.md">Markdown documentation</a> or <a href="./setup.md">agent setup guide</a>.
+            </div>
+          </noscript>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="demo" aria-labelledby="demo-heading">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <h2 id="demo-heading">Test split UTF-8, faults, and multiplexing live</h2>
+          <p class="section-sub">Every button below executes the compiled <code>./dist/index.js</code> library directly in your browser. Slice NDJSON packets down to 1 byte, drop connections before acknowledgement, and inspect real protocol errors.</p>
+        </div>
+
+        <div class="demo-error" id="demo-error" role="alert" hidden>
+          <span id="demo-error-msg">Could not load the live stream module (./dist/index.js).</span>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button class="btn btn-secondary btn-sm" id="demo-retry" type="button">Retry</button>
+            <a class="btn btn-secondary btn-sm" href="./index.md">Read docs</a>
+          </div>
+        </div>
+
+        <div class="lab-shell reveal">
+          <div class="switcher-tabs" role="tablist" aria-label="Interactive runtime labs" id="lab-tabs">
+            <div class="switcher-pill" id="lab-pill" aria-hidden="true"></div>
+            <button role="tab" id="tab-faults" aria-selected="true" aria-controls="panel-faults" type="button">NDJSON Stream &amp; Fault Lab</button>
+            <button role="tab" id="tab-mux" aria-selected="false" aria-controls="panel-mux" tabindex="-1" type="button">Multiplexer &amp; Replay Ring</button>
+          </div>
+
+          <div class="lab-stage">
+            <div class="lab-panel" id="panel-faults" role="tabpanel" aria-labelledby="tab-faults">
+              <div class="lab-toolbar">
+                <div class="lab-slider-group">
+                  <label class="lab-slider-label" for="chunk-slider">Chunk slice</label>
+                  <input class="lab-range" id="chunk-slider" type="range" min="1" max="256" value="13">
+                  <output class="lab-slider-val" id="chunk-slider-val" for="chunk-slider">13 B</output>
+                </div>
+                <div class="hd-controls">
+                  <button class="btn btn-secondary btn-sm" id="lab-step-btn" type="button">Send next frame</button>
+                  <button class="btn btn-secondary btn-sm" id="lab-play-btn" type="button" aria-pressed="false">Auto-stream</button>
+                  <button class="btn btn-secondary btn-sm" id="lab-reset-btn" type="button">Reset</button>
+                </div>
+              </div>
+
+              <div class="lab-faults" role="group" aria-label="Fault injection controls">
+                <button class="fault-btn is-warn" id="btn-crash-ack" type="button">Crash before ack</button>
+                <button class="fault-btn is-warn" id="btn-inject-dupe" type="button">Inject duplicate (2,14)</button>
+                <button class="fault-btn is-danger" id="btn-inject-gap" type="button">Inject sequence gap</button>
+                <button class="fault-btn is-danger" id="btn-inject-regress" type="button">Inject cursor regression</button>
+                <button class="fault-btn is-danger" id="btn-inject-utf8" type="button">Inject invalid UTF-8</button>
+                <button class="fault-btn is-danger" id="btn-inject-abort" type="button">Abort signal</button>
+              </div>
+
+              <div class="diag-box" id="lab-diag" role="status">Ready. Send frames or inject a fault to inspect real ChatProtocolError / IncompleteChatStreamError diagnostics and atomic cursor preservation.</div>
+
+              <dl class="stats-row" aria-label="Stream reader telemetry">
+                <div class="stat-chip">
+                  <dt>framesDelivered</dt>
+                  <dd id="st-delivered">0</dd>
+                </div>
+                <div class="stat-chip">
+                  <dt>duplicatesSuppressed</dt>
+                  <dd id="st-dupes">0</dd>
+                </div>
+                <div class="stat-chip">
+                  <dt>bytesDecoded</dt>
+                  <dd id="st-bytes">0</dd>
+                </div>
+                <div class="stat-chip">
+                  <dt>committedCursor</dt>
+                  <dd id="st-cursor">seq 0</dd>
+                </div>
+              </dl>
+
+              <div class="lab-grid">
+                <div class="lab-card">
+                  <div class="lab-card-head">
+                    <h3 class="lab-card-title">Wire chunk stream (Uint8Array slices)</h3>
+                    <span class="lab-mono-pill" id="wire-chunk-count">0 chunks</span>
+                  </div>
+                  <div class="hd-chunks" id="lab-chunks"></div>
+                </div>
+                <div class="lab-card">
+                  <div class="lab-card-head">
+                    <h3 class="lab-card-title">Committed timeline &amp; fault trace</h3>
+                    <span class="lab-mono-pill" id="lab-replay-window">replay: 0 retained</span>
+                  </div>
+                  <div class="log-list" id="lab-log"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="lab-panel" id="panel-mux" role="tabpanel" aria-labelledby="tab-mux" hidden>
+              <div class="lab-toolbar">
+                <div class="hd-controls" role="group" aria-label="Concurrent stream count">
+                  <button class="chip-btn" id="mux-1-btn" type="button" aria-pressed="false">1 stream</button>
+                  <button class="chip-btn" id="mux-8-btn" type="button" aria-pressed="true">8 interleaved streams</button>
+                </div>
+                <div class="hd-controls">
+                  <button class="btn btn-secondary btn-sm" id="mux-push-btn" type="button">Push interleaved batch</button>
+                  <button class="btn btn-secondary btn-sm" id="mux-ack-btn" type="button">Ack all queued</button>
+                  <button class="btn btn-secondary btn-sm" id="mux-evict-btn" type="button">Trigger ring eviction</button>
+                  <button class="btn btn-secondary btn-sm" id="mux-reset-btn" type="button">Reset</button>
+                </div>
+              </div>
+
+              <div class="diag-box" id="mux-diag" role="status">Multiplexer active with 8 isolated streams and bounded 6-frame replay rings (createStreamMultiplexer + createReplayBuffer).</div>
+
+              <dl class="stats-row" aria-label="Multiplexer telemetry">
+                <div class="stat-chip">
+                  <dt>framesDelivered</dt>
+                  <dd id="mx-delivered">0</dd>
+                </div>
+                <div class="stat-chip">
+                  <dt>duplicatesSuppressed</dt>
+                  <dd id="mx-dupes">0</dd>
+                </div>
+                <div class="stat-chip">
+                  <dt>bytesDecoded</dt>
+                  <dd id="mx-bytes">0</dd>
+                </div>
+                <div class="stat-chip">
+                  <dt>peakQueuedFrames</dt>
+                  <dd id="mx-peak">0</dd>
+                </div>
+              </dl>
+
+              <div class="mux-lanes" id="mux-lanes"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="guarantees" aria-labelledby="guarantees-heading">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <h2 id="guarantees-heading">Five entry points with strict wire invariants</h2>
+          <p class="section-sub">Import the complete package from the root entry or tree-shake individual protocol primitives while keeping transport, auth, and durable storage in your host.</p>
+        </div>
+
+        <div class="arch-grid reveal">
+          <article class="arch-card">
+            <span class="arch-path">/decoder · ChatNdjsonDecoder</span>
+            <h3>Bounded strict UTF-8 line decoding</h3>
+            <p>Handles arbitrary byte cuts across multi-byte UTF-8 sequences and per-line BOM parity without allocating per-line generators via <code>pushEach</code> and <code>nextLine</code>. Enforces an 8 MiB default frame cap and optional <code>maxPendingBytes</code> backpressure.</p>
+          </article>
+          <article class="arch-card">
+            <span class="arch-path">/sequence · applySequence &amp; checkNextSequence</span>
+            <h3>Atomic cursor and gap validation</h3>
+            <p>Suppresses replayed frames (<code>sequence &lt;= lastSequence</code>), rejects sequence gaps with <code>IncompleteChatStreamError</code>, blocks cursor regressions with <code>ChatProtocolError</code>, and never mutates committed checkpoints on failure.</p>
+          </article>
+          <article class="arch-card">
+            <span class="arch-path">/replay · createReplayBuffer</span>
+            <h3>O(1) circular ring-buffer replay</h3>
+            <p>Retains pre-encoded NDJSON bytes bounded by <code>maxFrames</code> and optional <code>maxBytes</code>. Returns detached copies from <code>replayAfter()</code> and sets <code>gap: true</code> with exact <code>evictedBefore()</code> boundaries once old history rolls off.</p>
+          </article>
+          <article class="arch-card">
+            <span class="arch-path">/multiplexer &amp; root · readResumableFrames</span>
+            <h3>N-stream routing and crash-safe acks</h3>
+            <p>Demultiplexes concurrent streams over one byte transport with isolated cursors and per-stream queue caps. Async consumers commit via ordered <code>ack()</code> calls and reconnect automatically from the last durable cursor via <code>readResumableFrames</code>.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="facts" aria-labelledby="facts-heading">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <h2 id="facts-heading">Verified directly against the test and benchmark suite</h2>
+        </div>
+        <dl class="facts reveal">
+          <div class="facts-cell">
+            <dt>0</dt>
+            <dd>Runtime dependencies. Pure TypeScript targeting Node.js 22+ and ES-module browsers (20.9 kB packed across 15 files).</dd>
+          </div>
+          <div class="facts-cell">
+            <dt>36 / 36</dt>
+            <dd>Passing tests in <code>test.mjs</code> covering split UTF-8, crash-before-ack, live HTTP replay, and 200,000-frame reconnect stress.</dd>
+          </div>
+          <div class="facts-cell">
+            <dt>5.60M/s</dt>
+            <dd><code>ChatNdjsonDecoder</code> frames/s on 16 KiB chunks in <code>bench.mjs</code> (1.06M/s across 100 concurrent multiplexed streams, Node 24).</dd>
+          </div>
+          <div class="facts-cell">
+            <dt>5</dt>
+            <dd>Exported entry points (<code>.</code>, <code>/decoder</code>, <code>/sequence</code>, <code>/replay</code>, <code>/multiplexer</code>) exposing 17 verified runtime symbols.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+
+    <section class="section" id="start" aria-labelledby="start-heading">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <h2 id="start-heading">Install or verify locally in two commands</h2>
+        </div>
+        <div class="paths reveal">
+          <article class="path-card">
+            <h3>Add to a Node.js or web project</h3>
+            <p>Install the dependency-free MIT package directly from GitHub with strict TypeScript declarations for all five entry points.</p>
+            <div class="path-cmd">
+              <button class="copy-btn" type="button" data-copy="npm install github:phil8-li/open-resumable-chat-stream" aria-label="Copy npm install command">
+                <svg class="ic-copy" width="16" height="16" aria-hidden="true"><use href="#ic-copy"/></svg>
+                <svg class="ic-check" width="16" height="16" aria-hidden="true"><use href="#ic-check"/></svg>
+              </button>
+              <code><span class="cmd-line">npm install github:phil8-li/<wbr>open-resumable-chat-stream</span></code>
+            </div>
+          </article>
+          <article class="path-card">
+            <h3>Clone and run all 36 tests</h3>
+            <p>Requires Node.js 22+ (Node 24 in CI). Builds <code>dist/</code>, runs the full test suite, and executes the loopback example.</p>
+            <div class="path-cmd">
+              <button class="copy-btn" type="button" data-copy="git clone https://github.com/phil8-li/open-resumable-chat-stream.git&#10;cd open-resumable-chat-stream&#10;npm ci &amp;&amp; npm test &amp;&amp; node example.mjs" aria-label="Copy clone and test commands">
+                <svg class="ic-copy" width="16" height="16" aria-hidden="true"><use href="#ic-copy"/></svg>
+                <svg class="ic-check" width="16" height="16" aria-hidden="true"><use href="#ic-check"/></svg>
+              </button>
+              <code><span class="cmd-line">git clone https://github.com/phil8-li/<wbr>open-resumable-chat-stream.git</span><span class="cmd-line">cd open-resumable-chat-stream</span><span class="cmd-line">npm ci &amp;&amp; npm test &amp;&amp; node example.mjs</span></code>
+            </div>
+          </article>
+        </div>
+        <p class="paths-note reveal">Setting up with a coding agent? Read <a href="./setup.md">setup.md</a> or inspect the trade-off matrix in <a href="./compare/">compare</a>.</p>
+        <span class="visually-hidden" id="copy-status" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <section class="section" id="contribute" aria-labelledby="contribute-heading">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <h2 id="contribute-heading">Built in the open under the MIT license</h2>
+        </div>
+        <ol class="ways reveal">
+          <li>
+            <a class="way-card" href="https://github.com/phil8-li/open-resumable-chat-stream/issues/new" target="_blank" rel="noopener">
+              <span class="way-num" aria-hidden="true">1</span>
+              <h3>Report an edge case</h3>
+              <p>Found a framing boundary, UTF-8 split, or reconnect invariant to tighten? File a minimal reproduction case.</p>
+              <span class="way-cta">Open an issue <svg width="15" height="15" aria-hidden="true"><use href="#ic-arrow"/></svg></span>
+            </a>
+          </li>
+          <li>
+            <a class="way-card" href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">
+              <span class="way-num" aria-hidden="true">2</span>
+              <h3>Send a tested pull request</h3>
+              <p>Read CONTRIBUTING.md, keep runtime dependencies at zero, and run all 36 tests plus offline tarball checks.</p>
+              <span class="way-cta">Read CONTRIBUTING.md <svg width="15" height="15" aria-hidden="true"><use href="#ic-arrow"/></svg></span>
+            </a>
+          </li>
+          <li>
+            <a class="way-card" href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/ROADMAP.md" target="_blank" rel="noopener">
+              <span class="way-num" aria-hidden="true">3</span>
+              <h3>Propose a benchmark or adapter</h3>
+              <p>Compare before-vs-after numbers with <code>node bench.mjs --baseline</code> or suggest host integration recipes.</p>
+              <span class="way-cta">View roadmap <svg width="15" height="15" aria-hidden="true"><use href="#ic-arrow"/></svg></span>
+            </a>
+          </li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer" id="footer">
+    <div class="shader-host footer-shader" data-shader-host="footer" aria-hidden="true"></div>
+
+    <div class="footer-stage">
+      <div class="footer-specimen-wrap" id="footer-specimen-wrap">
+        <div class="footer-sel" aria-hidden="true">
+          <i></i><i></i><i></i><i></i>
+          <span class="footer-sel-tag" id="footer-sel-tag">seq 1 · cursor 10 · ACK LOCKED</span>
+        </div>
+        <div class="footer-specimen" id="footer-specimen">
+          <div class="fs-top">
+            <span class="fs-title">Packet Timeline &amp; Cursor Lock</span>
+            <span class="fs-lock" id="fs-lock-badge">ACK GATE OPEN</span>
+          </div>
+          <div class="fs-body">
+            <div class="fs-gate">
+              <div class="fs-gate-cell">
+                <span>CHUNK SLICE</span>
+                <strong id="fs-chunk-val">24 B</strong>
+              </div>
+              <div class="fs-gate-cell">
+                <span>STREAMS</span>
+                <strong id="fs-streams-val">4 mux</strong>
+              </div>
+              <div class="fs-gate-cell">
+                <span>DUPES SKIPPED</span>
+                <strong id="fs-dupes-val">0</strong>
+              </div>
+            </div>
+            <div class="fs-timeline" id="fs-timeline">
+              <div class="fs-packet is-acked">
+                <span>s1 #1</span>
+                <div class="fs-packet-bar"><div class="fs-packet-fill" style="width:100%"></div></div>
+                <span class="fs-packet-state">ACK</span>
+              </div>
+            </div>
+          </div>
+          <div class="fs-foot">
+            <span id="fs-foot-mode">mode: clean</span>
+            <span id="fs-foot-bytes">0 B decoded</span>
+          </div>
+        </div>
+      </div>
+
+      <aside class="tweak" id="footer-tweak" aria-label="Try it on this page inspector">
+        <div class="tweak-head">
+          <span class="tweak-title">Try it on this page</span>
+          <span class="tweak-scope">Specimen</span>
+        </div>
+
+        <div class="tweak-field">
+          <label class="tweak-label" for="tw-chunk">
+            <span>Chunk slice bytes</span>
+            <output id="tw-chunk-out" for="tw-chunk">24 B</output>
+          </label>
+          <input class="tweak-range" id="tw-chunk" type="range" min="4" max="128" value="24" step="4">
+        </div>
+
+        <fieldset class="tweak-field">
+          <legend class="tweak-label"><span>Fault mode</span></legend>
+          <div class="tweak-radios">
+            <label class="tweak-radio">
+              <input type="radio" name="tw-fault" value="clean" checked>
+              <span>Clean</span>
+            </label>
+            <label class="tweak-radio">
+              <input type="radio" name="tw-fault" value="replay">
+              <span>Replay</span>
+            </label>
+            <label class="tweak-radio">
+              <input type="radio" name="tw-fault" value="dupes">
+              <span>Dupes</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <fieldset class="tweak-field">
+          <legend class="tweak-label"><span>Concurrent streams</span></legend>
+          <div class="tweak-radios">
+            <label class="tweak-radio">
+              <input type="radio" name="tw-streams" value="1">
+              <span>1</span>
+            </label>
+            <label class="tweak-radio">
+              <input type="radio" name="tw-streams" value="4" checked>
+              <span>4</span>
+            </label>
+            <label class="tweak-radio">
+              <input type="radio" name="tw-streams" value="8">
+              <span>8</span>
+            </label>
+          </div>
+        </fieldset>
+
+        <button class="btn btn-secondary btn-sm tweak-toggle-btn" id="tw-pause" type="button" aria-pressed="false">Pause specimen</button>
+
+        <fieldset class="tweak-field tweak-divider">
+          <legend class="tweak-label"><span>Accent swatch</span><span class="tweak-scope">Page-wide</span></legend>
+          <div class="swatch-wheel">
+            <label class="swatch-opt swatch-emerald">
+              <input type="radio" name="tw-accent" value="emerald" checked aria-label="Emerald accent">
+              <span></span>
+            </label>
+            <label class="swatch-opt swatch-cyan">
+              <input type="radio" name="tw-accent" value="cyan" aria-label="Cyan accent">
+              <span></span>
+            </label>
+            <label class="swatch-opt swatch-amber">
+              <input type="radio" name="tw-accent" value="amber" aria-label="Amber accent">
+              <span></span>
+            </label>
+            <label class="swatch-opt swatch-blue">
+              <input type="radio" name="tw-accent" value="blue" aria-label="Blue accent">
+              <span></span>
+            </label>
+          </div>
+        </fieldset>
+      </aside>
+    </div>
+
+    <div class="footer-band" id="footer-band">
+      <div class="footer-left">
+        <p class="footer-promise">Resume every frame from the last acked cursor</p>
+        <p class="footer-line">MIT-licensed TypeScript NDJSON stream reader, replay buffer, and multiplexer with zero runtime dependencies.</p>
+        <div class="footer-actions">
+          <a class="btn btn-primary" href="#demo">Try the stream lab</a>
+          <a class="btn btn-secondary" href="https://github.com/phil8-li/open-resumable-chat-stream" target="_blank" rel="noopener">
+            <svg width="16" height="16" aria-hidden="true"><use href="#ic-github"/></svg>
+            <span>GitHub</span>
+          </a>
+        </div>
+      </div>
+
+      <div class="footer-cols">
+        <div>
+          <p class="footer-head">Use it</p>
+          <ul>
+            <li><a href="#demo">Stream lab</a></li>
+            <li><a href="./compare/">Compare</a></li>
+            <li><a href="./setup.md">Agent setup</a></li>
+            <li><a href="./llms.txt">llms.txt</a></li>
+            <li><a href="./index.md">Markdown mirror</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="footer-head">Project</p>
+          <ul>
+            <li><a href="https://github.com/phil8-li/open-resumable-chat-stream" target="_blank" rel="noopener">Repository</a></li>
+            <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a></li>
+            <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/issues" target="_blank" rel="noopener">Issues</a></li>
+            <li><a href="https://github.com/phil8-li/open-answer-markdown" target="_blank" rel="noopener">Open Answer Markdown</a></li>
+            <li><a href="https://github.com/phil8-li/open-genui-protocol" target="_blank" rel="noopener">Open GenUI Protocol</a></li>
+            <li><a href="https://github.com/phil8-li/open-ios-web-shell" target="_blank" rel="noopener">Open iOS Web Shell</a></li>
+            <li><a href="https://github.com/phil8-li/open-local-voice-runtime" target="_blank" rel="noopener">Open Local Voice Runtime</a></li>
+          </ul>
+        </div>
+        <div>
+          <p class="footer-head">Help</p>
+          <ul>
+            <li><a href="https://phil8-li.github.io/open-note-editor/" target="_blank" rel="noopener">Open Note Editor</a></li>
+            <li><a href="https://phil8-li.github.io/open-design-system/" target="_blank" rel="noopener">Open Design System</a></li>
+            <li><a href="https://phil8-li.github.io/open-icon-library/" target="_blank" rel="noopener">Open Icon Library</a></li>
+            <li><a href="https://phil8-li.github.io/open-illustration/" target="_blank" rel="noopener">Open Illustration</a></li>
+            <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a></li>
+          </ul>
+        </div>
+      </div>
+
+      <details class="footer-notices">
+        <summary>Licenses and font attributions</summary>
+        <p>Open Resumable Chat Stream and its landing page shaders are © 2026 Haoyang (Phil) Li (phil8-li) under the MIT License. Self-hosted typography uses Instrument Sans and Inter Variable under the SIL Open Font License 1.1 (see <code>fonts/LICENSE-OFL.txt</code> and <code>fonts/LICENSE-Inter.txt</code>).</p>
+      </details>
+    </div>
+  </footer>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
