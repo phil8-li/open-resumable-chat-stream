@@ -16,6 +16,7 @@ export declare class ChatNdjsonDecoder {
     private batchText;
     private batchCharPos;
     private batchIsAscii;
+    private batchHasBom;
     private batchByteEnd;
     private failed;
     private _decodedBytes;
@@ -51,6 +52,7 @@ export declare class ChatNdjsonDecoder {
      * the slice, return false to fall back to exact line-by-line decoding.
      */
     private tryStartBatch;
+    private drainBatch;
     private consumeBatchLine;
     private advanceHeadToNext;
     private fail;

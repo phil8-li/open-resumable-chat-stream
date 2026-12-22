@@ -1,15 +1,19 @@
 import { ChatProtocolError } from "./decoder.js"
-import { checkNextSequence } from "./sequence.js"
+import { checkNextSequence, ReplayWindowExpiredError } from "./sequence.js"
 import {
   checkpointCursor,
   decodeFrameLine,
   encodeLineUtf8,
+  encodeValidatedPrimitiveFrame,
   serializeFrameLine,
+  serializeValidatedObjectFrame,
   type Cursor,
   type Frame,
 } from "./wire.js"
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
+const REPLAY_DECODE_SCRATCH_BYTES = 65536
+let replayDecodeScratch: Uint8Array | undefined
 
 export const DEFAULT_REPLAY_MAX_FRAMES = 1024
 
@@ -58,6 +62,8 @@ export type ReplayBuffer<T> = {
   readonly size: number
   append: (data: T, cursor?: number) => ReplayEntry<T>
   replayAfter: (afterSequence: number | Cursor) => ReplayResult<T>
+  /** Same as `replayAfter`, but throws `ReplayWindowExpiredError` when history is unavailable (`gap: true`). */
+  replayOrThrow: (afterSequence: number | Cursor) => ReplayResult<T>
   latestCursor: () => Cursor
   /**
    * Returns 0 when no frames have been evicted. Once eviction occurs, returns
@@ -68,11 +74,6 @@ export type ReplayBuffer<T> = {
   stats: () => ReplayBufferStats
 }
 
-type StoredSlot = {
-  encoded: Uint8Array
-  bytes: number
-}
-
 /**
  * Bounded O(1) circular ring-buffer replay log for a single stream.
  * Retains only private pre-encoded NDJSON bytes and returns detached decoded
@@ -80,17 +81,17 @@ type StoredSlot = {
  */
 export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffer<T> {
   if (!options || typeof options !== "object" || typeof options.stream !== "string" || !options.stream) {
-    throw new ChatProtocolError("Invalid replay buffer stream")
+    throw new ChatProtocolError("Invalid replay buffer stream", "INVALID_OPTIONS")
   }
   const { stream, maxFrames = DEFAULT_REPLAY_MAX_FRAMES, maxBytes } = options
   if (!Number.isSafeInteger(maxFrames) || maxFrames < 1) {
-    throw new ChatProtocolError("Invalid replay buffer frame limit")
+    throw new ChatProtocolError("Invalid replay buffer frame limit", "INVALID_OPTIONS")
   }
   if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1)) {
-    throw new ChatProtocolError("Invalid replay buffer byte limit")
+    throw new ChatProtocolError("Invalid replay buffer byte limit", "INVALID_OPTIONS")
   }
 
-  let slots: Array<StoredSlot | undefined> = new Array(Math.min(maxFrames, 64))
+  let slots: Array<Uint8Array | undefined> = new Array(Math.min(maxFrames, 64))
   let head = 0
   let count = 0
   let totalBytes = 0
@@ -108,13 +109,13 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     head = (head + 1) % slots.length
     count--
     totalEvicted++
-    if (oldest !== undefined) totalBytes -= oldest.bytes
+    if (oldest !== undefined) totalBytes -= oldest.byteLength
   }
 
   function growIfNeeded(): void {
     if (count < slots.length || slots.length >= maxFrames) return
     const nextCap = Math.min(maxFrames, slots.length * 2)
-    const nextSlots = new Array<StoredSlot | undefined>(nextCap)
+    const nextSlots = new Array<Uint8Array | undefined>(nextCap)
     const oldCap = slots.length
     for (let i = 0; i < count; i++) {
       nextSlots[i] = slots[(head + i) % oldCap]
@@ -131,15 +132,47 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     try {
       const nextSeq = latestSeq + 1
       const effectiveCursor = checkNextSequence(nextSeq, cursor, latestSeq, lastCursor)
-      const frame: Frame<T> =
-        cursor === undefined
-          ? { stream, sequence: nextSeq, data }
-          : { stream, sequence: nextSeq, cursor, data }
-      const json = serializeFrameLine(frame)
-      const privateEncoded = encodeLineUtf8(json)
+      const isJsonPrimitive =
+        data === null ||
+        typeof data === "string" ||
+        typeof data === "boolean" ||
+        typeof data === "number"
+
+      let privateEncoded: Uint8Array
+      let detachedFrame: Frame<T>
+
+      if (isJsonPrimitive) {
+        privateEncoded = encodeValidatedPrimitiveFrame(
+          stream,
+          nextSeq,
+          cursor,
+          data as string | number | boolean | null,
+        )
+        // Normalize -0 -> +0 and non-finite numbers -> null to match JSON round-trip semantics.
+        const detachedData = (
+          typeof data === "number" ? (Number.isFinite(data) ? (data === 0 ? 0 : data) : null) : data
+        ) as T
+        detachedFrame =
+          cursor === undefined
+            ? { stream, sequence: nextSeq, data: detachedData }
+            : { stream, sequence: nextSeq, cursor, data: detachedData }
+      } else if (typeof data === "object" && data !== null) {
+        const json = serializeValidatedObjectFrame(stream, nextSeq, cursor, data)
+        privateEncoded = encodeLineUtf8(json)
+        detachedFrame = decodeFrameLine(json) as Frame<T>
+      } else {
+        const frame: Frame<T> =
+          cursor === undefined
+            ? { stream, sequence: nextSeq, data }
+            : { stream, sequence: nextSeq, cursor, data }
+        const json = serializeFrameLine(frame)
+        privateEncoded = encodeLineUtf8(json)
+        detachedFrame = decodeFrameLine(json) as Frame<T>
+      }
+
       const bytes = privateEncoded.byteLength
       if (maxBytes !== undefined && bytes > maxBytes) {
-        throw new ChatProtocolError("Replay frame exceeds maxBytes")
+        throw new ChatProtocolError("Replay frame exceeds maxBytes", "FRAME_BYTE_LIMIT")
       }
 
       if (count === maxFrames) evictOldest()
@@ -149,7 +182,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
       growIfNeeded()
 
       const tail = (head + count) % slots.length
-      slots[tail] = { encoded: privateEncoded, bytes }
+      slots[tail] = privateEncoded
       count++
       totalBytes += bytes
       latestSeq = nextSeq
@@ -161,7 +194,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
       if (totalBytes > peakBytes) peakBytes = totalBytes
 
       return {
-        frame: decodeFrameLine(json) as Frame<T>,
+        frame: detachedFrame,
         encoded: privateEncoded.slice(),
         bytes,
       }
@@ -174,12 +207,12 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     let afterSequence: number
     if (typeof after === "object" && after !== null) {
       const checked = checkpointCursor(after)
-      if (checked.stream !== stream) throw new ChatProtocolError("Wrong stream")
+      if (checked.stream !== stream) throw new ChatProtocolError("Wrong stream", "WRONG_STREAM")
       afterSequence = checked.afterSequence
     } else if (typeof after === "number" && Number.isSafeInteger(after) && after >= 0) {
       afterSequence = after
     } else {
-      throw new ChatProtocolError("Invalid cursor")
+      throw new ChatProtocolError("Invalid cursor", "INVALID_CURSOR")
     }
 
     const earliestSequence = count === 0 ? 0 : totalEvicted + 1
@@ -225,12 +258,55 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     const frames = new Array<Frame<T>>(n)
     const encoded = new Array<Uint8Array>(n)
     const cap = slots.length
-    for (let i = 0; i < n; i++) {
-      const entry = slots[(head + startOffset + i) % cap]!
-      const line = UTF8_DECODER.decode(entry.encoded.subarray(0, entry.bytes - 1))
-      frames[i] = decodeFrameLine(line) as Frame<T>
-      encoded[i] = entry.encoded.slice()
+
+    if (n === 1) {
+      const entry = slots[(head + startOffset) % cap]!
+      const line = UTF8_DECODER.decode(entry.subarray(0, entry.byteLength - 1))
+      frames[0] = decodeFrameLine(line) as Frame<T>
+      encoded[0] = entry.slice()
+    } else {
+      let scratch = replayDecodeScratch
+      if (scratch === undefined) {
+        scratch = new Uint8Array(REPLAY_DECODE_SCRATCH_BYTES)
+        replayDecodeScratch = scratch
+      }
+      const scratchCap = scratch.byteLength
+      let i = 0
+      while (i < n) {
+        const firstEntry = slots[(head + startOffset + i) % cap]!
+        if (firstEntry.byteLength > scratchCap) {
+          const line = UTF8_DECODER.decode(firstEntry.subarray(0, firstEntry.byteLength - 1))
+          frames[i] = decodeFrameLine(line) as Frame<T>
+          encoded[i] = firstEntry.slice()
+          i++
+          continue
+        }
+        const batchStart = i
+        let packedBytes = 0
+        while (i < n) {
+          const entry = slots[(head + startOffset + i) % cap]!
+          if (packedBytes + entry.byteLength > scratchCap) break
+          scratch.set(entry, packedBytes)
+          packedBytes += entry.byteLength
+          encoded[i] = entry.slice()
+          i++
+        }
+        // Stored frames are always valid NDJSON lines ending in LF without leading BOM.
+        const text = UTF8_DECODER.decode(scratch.subarray(0, packedBytes - 1))
+        let pos = 0
+        const batchEnd = i
+        for (let k = batchStart; k < batchEnd; k++) {
+          if (k + 1 < batchEnd) {
+            const nl = text.indexOf("\n", pos)
+            frames[k] = decodeFrameLine(text.slice(pos, nl)) as Frame<T>
+            pos = nl + 1
+          } else {
+            frames[k] = decodeFrameLine(pos === 0 ? text : text.slice(pos)) as Frame<T>
+          }
+        }
+      }
     }
+
     return {
       frames,
       encoded,
@@ -238,6 +314,20 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
       earliestSequence,
       latestSequence: latestSeq,
     }
+  }
+
+  function replayOrThrow(after: number | Cursor): ReplayResult<T> {
+    const result = replayAfter(after)
+    if (result.gap) {
+      const requestedAfterSequence = typeof after === "number" ? after : after.afterSequence
+      throw new ReplayWindowExpiredError({
+        stream,
+        requestedAfterSequence,
+        earliestSequence: result.earliestSequence,
+        latestSequence: result.latestSequence,
+      })
+    }
+    return result
   }
 
   function latestCursor(): Cursor {
@@ -272,6 +362,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     },
     append,
     replayAfter,
+    replayOrThrow,
     latestCursor,
     evictedBefore,
     stats,

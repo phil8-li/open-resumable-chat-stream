@@ -41,6 +41,8 @@ export type ReplayBuffer<T> = {
     readonly size: number;
     append: (data: T, cursor?: number) => ReplayEntry<T>;
     replayAfter: (afterSequence: number | Cursor) => ReplayResult<T>;
+    /** Same as `replayAfter`, but throws `ReplayWindowExpiredError` when history is unavailable (`gap: true`). */
+    replayOrThrow: (afterSequence: number | Cursor) => ReplayResult<T>;
     latestCursor: () => Cursor;
     /**
      * Returns 0 when no frames have been evicted. Once eviction occurs, returns
