@@ -53,9 +53,10 @@ export async function consumeDurable(options) {
                 const { state, cursor } = await snapshot(error, signal);
                 if (cursor?.stream !== stream)
                     throw wrongStream();
-                // An older save must not land after the snapshot.
+                // An older save must not land after the snapshot, and a late snapshot must not land at all.
                 while (saving)
                     await saving;
+                signal?.throwIfAborted();
                 clearTimeout(timer);
                 timer = undefined;
                 open = [];

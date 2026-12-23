@@ -401,7 +401,11 @@ test("retry replaces the numeric options, reports progress and may wait on its o
   const controller = new AbortController(), stopped = new Error("stop")
   setTimeout(() => controller.abort(stopped), 20)
   await assert.rejects(readResumableFrames(() => { throw cause }, { ...options, retry: instant(), signal: controller.signal }).next(), error => error === stopped)
-  await assert.rejects(readResumableFrames(() => [], { ...options, maxReconnects: Infinity }).next(), code("INVALID_OPTIONS"))
+  for (const wrong of [() => [], () => undefined, async () => undefined, async () => ({})]) {
+    for (const extra of [{ maxReconnects: Infinity }, { retry: instant() }]) {
+      await assert.rejects(readResumableFrames(wrong, { ...options, ...extra }).next(), error => code("INVALID_OPTIONS")(error) || error instanceof TypeError)
+    }
+  }
 })
 
 // --- Completion ---
@@ -788,6 +792,17 @@ test("consumeDurable stores a snapshot before the first tail frame, and learns a
   assert.deepEqual(store.saves[0], { state: ["snapshot"], cursor: at(10, { epoch: "b" }) })
   assert.ok(sent >= 1)
   await assert.rejects(consumeDurable(durable(memoryStore({ state: [], cursor: at(1, { epoch: "a" }) }), { ...extra, snapshot: undefined })), error => error.reason === "epoch")
+
+  // A snapshot that arrives after the abort must not overwrite what another consumer saved in the meantime.
+  const late = memoryStore({ state: ["old"], cursor: at(1, { epoch: "a" }) }), controller = new AbortController()
+  let answer
+  const run = consumeDurable(durable(late, { ...extra, signal: controller.signal, snapshot: () => new Promise(resolve => { answer = resolve }) }))
+  while (!answer) await turns(1)
+  controller.abort(new Error("stop"))
+  await assert.rejects(run, /stop/)
+  answer({ state: ["late"], cursor: at(10, { epoch: "b" }) })
+  await turns()
+  assert.deepEqual(late.saves, [])
 
   const missed = memoryStore({ state: ["all"], cursor: at(12, { epoch: "b" }) })
   assert.deepEqual(await consumeDurable(durable(missed, extra)), { state: ["all"], cursor: at(12, { epoch: "b" }), end: "completed" })

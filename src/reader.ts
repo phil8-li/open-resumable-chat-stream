@@ -207,6 +207,11 @@ export function reader<T>(
   }
 }
 
+/** Without a limit on attempts, a wrong return type would look like an outage that never ends. */
+function notIterable() {
+  return new ChatProtocolError("connect must return an AsyncIterable of bytes", "INVALID_OPTIONS")
+}
+
 function incomplete() {
   return new StreamInterruptedError("The connection closed before the stream ended.", "STREAM_INCOMPLETE")
 }
@@ -407,6 +412,7 @@ function frameStream<T>(
     const {
       shouldReconnect, backoffMs = 0, onReconnect, retry, connectTimeoutMs, keepDeliveries: keep = false, onResync,
     } = resumable && options ? options : {}
+    const unlimited = retry !== undefined || maxReconnects === Infinity
     const linked = resumable && (retry ?? idleTimeoutMs ?? connectTimeoutMs) !== undefined
     let committed: Cursor
     /** Deliveries of an older generation cannot be acknowledged. */
@@ -646,12 +652,10 @@ function frameStream<T>(
           const current = scanner = new FrameScanner(options.maxBytes, options.maxPendingBytes)
           if (linked) link = new AbortController()
           const source = connect(laneCursor(lane), link?.signal ?? signal)
+          if (unlimited && !source) throw notIterable()
           const opened = Symbol.asyncIterator in source ? source : await opening(source)
           checkOpen()
-          if ((retry !== undefined || maxReconnects === Infinity) && typeof opened?.[Symbol.asyncIterator] !== "function") {
-            // Without a limit on attempts, a wrong return type would look like an outage for ever.
-            throw new ChatProtocolError("connect must return an AsyncIterable of bytes", "INVALID_OPTIONS")
-          }
+          if (unlimited && typeof opened?.[Symbol.asyncIterator] !== "function") throw notIterable()
           const iterator = opened[Symbol.asyncIterator]()
           input = iterator
           while (!eof) {
@@ -777,7 +781,7 @@ function frameStream<T>(
         onReconnect?.({ attempt, cursor: laneCursor(lane), error, delayMs })
         checkOpen()
         // Without a limit and without progress, attempts must leave room for other work, also without a delay.
-        if (delayMs > 0 || (fresh && (retry !== undefined || maxReconnects === Infinity))) {
+        if (delayMs > 0 || (fresh && unlimited)) {
           let timer: ReturnType<typeof setTimeout> | undefined
           try {
             if (retry?.wait) {

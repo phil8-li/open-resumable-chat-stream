@@ -88,6 +88,10 @@ export function reader(initial, parse, maxBytes, signal) {
         }),
     };
 }
+/** Without a limit on attempts, a wrong return type would look like an outage that never ends. */
+function notIterable() {
+    return new ChatProtocolError("connect must return an AsyncIterable of bytes", "INVALID_OPTIONS");
+}
 function incomplete() {
     return new StreamInterruptedError("The connection closed before the stream ended.", "STREAM_INCOMPLETE");
 }
@@ -270,6 +274,7 @@ function frameStream(connect, options, resumable) {
         const maxReconnects = resumable ? options?.maxReconnects ?? 3 : 0;
         const { parse, maxQueuedFrames = 1, maxQueuedBytes = Infinity, backpressure = "error", highWaterMarkFrames = Infinity, highWaterMarkBytes = Infinity, completion = "eof", idleTimeoutMs, closeTimeoutMs = 500, maxBytes = CHAT_STREAM_MAX_FRAME_BYTES, } = options ?? {};
         const { shouldReconnect, backoffMs = 0, onReconnect, retry, connectTimeoutMs, keepDeliveries: keep = false, onResync, } = resumable && options ? options : {};
+        const unlimited = retry !== undefined || maxReconnects === Infinity;
         const linked = resumable && (retry ?? idleTimeoutMs ?? connectTimeoutMs) !== undefined;
         let committed;
         /** Deliveries of an older generation cannot be acknowledged. */
@@ -521,12 +526,12 @@ function frameStream(connect, options, resumable) {
                     if (linked)
                         link = new AbortController();
                     const source = connect(laneCursor(lane), link?.signal ?? signal);
+                    if (unlimited && !source)
+                        throw notIterable();
                     const opened = Symbol.asyncIterator in source ? source : await opening(source);
                     checkOpen();
-                    if ((retry !== undefined || maxReconnects === Infinity) && typeof opened?.[Symbol.asyncIterator] !== "function") {
-                        // Without a limit on attempts, a wrong return type would look like an outage for ever.
-                        throw new ChatProtocolError("connect must return an AsyncIterable of bytes", "INVALID_OPTIONS");
-                    }
+                    if (unlimited && typeof opened?.[Symbol.asyncIterator] !== "function")
+                        throw notIterable();
                     const iterator = opened[Symbol.asyncIterator]();
                     input = iterator;
                     while (!eof) {
@@ -669,7 +674,7 @@ function frameStream(connect, options, resumable) {
                 onReconnect?.({ attempt, cursor: laneCursor(lane), error, delayMs });
                 checkOpen();
                 // Without a limit and without progress, attempts must leave room for other work, also without a delay.
-                if (delayMs > 0 || (fresh && (retry !== undefined || maxReconnects === Infinity))) {
+                if (delayMs > 0 || (fresh && unlimited)) {
                     let timer;
                     try {
                         if (retry?.wait) {
