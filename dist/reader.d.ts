@@ -48,11 +48,18 @@ export type StreamStats = {
 };
 export type FrameDelivery<T> = {
     frame: Frame<T>;
-    /** The checkpoint that `ack()` will return. Store it together with the effect of this frame. */
-    readonly cursor: Cursor;
+    /**
+     * The checkpoint that `ack()` will return. Store it together with the effect of this frame. The readers
+     * always set it. It is optional here because code from before this field builds the type without it.
+     */
+    readonly cursor?: Cursor;
     ack: () => Cursor;
 };
 export type FrameStream<T> = AsyncGenerator<FrameDelivery<T>, void, unknown> & {
+    stats: () => StreamStats;
+};
+/** What `readFrames` and `readResumableFrames` return: a `FrameStream` with every field set. */
+export type FrameReader<T> = AsyncGenerator<Required<FrameDelivery<T>>, void, unknown> & {
     stats: () => StreamStats;
     /** How the stream ended, once its last frame arrived. */
     ended: () => StreamEnd | undefined;
@@ -123,6 +130,6 @@ export declare function reader<T>(initial: Cursor, parse: (value: unknown) => T,
     stats: () => StreamStats;
 };
 /** Pull frames lazily. Acknowledge in delivery order before leaving the loop. */
-export declare function readFrames<T>(source: AsyncIterable<Uint8Array>, options: ReadFramesOptions<T>): FrameStream<T>;
+export declare function readFrames<T>(source: AsyncIterable<Uint8Array>, options: ReadFramesOptions<T>): FrameReader<T>;
 /** Retry transport interruptions from the last successfully acknowledged cursor. */
-export declare function readResumableFrames<T>(connect: ResumableConnect, options: ResumableFramesOptions<T>): FrameStream<T>;
+export declare function readResumableFrames<T>(connect: ResumableConnect, options: ResumableFramesOptions<T>): FrameReader<T>;

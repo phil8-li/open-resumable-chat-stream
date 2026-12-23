@@ -158,11 +158,11 @@ test("lane: nothing follows an end, and a repeated last frame teaches the end", 
   refuses(lane, { sequence: 3, data: 3 }, code("STREAM_ENDED"))
   refuses(lane, { sequence: 9, data: 3 }, code("STREAM_ENDED"))
   assert.equal(take(lane, { sequence: 1, data: 1 }), "duplicate")
-
   for (const sequence of [2 ** 53, Infinity, 2.5, NaN, 0]) refuses(lane, { sequence, data: 3 }, code("INVALID_SEQUENCE"))
   // The first end stays, also when a repeated frame carries another one or none.
   for (const end of ["completed", undefined]) assert.equal(take(lane, { sequence: 2, end, data: 2 }), "duplicate")
   assert.equal(lane.end, "failed")
+
   const resumed = createLane(at(2))
   assert.equal(take(resumed, { sequence: 1, end: "completed", data: 1 }), "duplicate")
   assert.equal(resumed.end, undefined)
@@ -196,7 +196,6 @@ test("lane: parts keep their order, one total and one checkpoint", () => {
   assert.deepEqual(laneCheckpoint(lane), at(6, { cursor: 99, epoch: "a" }))
 })
 
-test("lane: the parts of one value share one byte limit", () => {
 test("lane: a value that did not arrive in full leaves no trace of its epoch", () => {
   const first = { sequence: 4, part: 1, parts: 2, epoch: "a", data: "[1," }
   const lane = createLane(at(3))
@@ -237,6 +236,7 @@ test("lane: a value that did not arrive in full leaves no trace of its epoch", (
   assert.deepEqual(sync.cursor(), at(0))
 })
 
+test("lane: the parts of one value share one byte limit", () => {
   const lane = createLane(at(0))
   const part = (n, bytes) => ({ sequence: n, part: n, parts: 3, data: "1", bytes })
   take(lane, part(1, 40), 100)
@@ -311,6 +311,22 @@ test("onResync replaces the state, continues without a delay and refuses a snaps
   })
   await assert.rejects(useless.next(), error => error.reason === "epoch")
   assert.equal(snapshots, 1)
+  // Dropped connections, heartbeats and duplicates between two refusals are no progress. A new event is.
+  for (const [between, progress] of [[[], false], [["\n"], false], [[line(4, "x", { epoch: "b" })], false], [[line(5, "x", { epoch: "b" })], true]]) {
+    let connections = 0, calls = 0
+    const stream = readResumableFrames(async function* ({ epoch }) {
+      connections++
+      if (epoch === "a" || connections > 3) return yield line(9, "x", { epoch: `run${connections}` })
+      for (const bytes of between) yield typeof bytes === "string" ? text.encode(bytes) : bytes
+      throw new Error("ECONNRESET")
+    }, {
+      ...options, cursor: at(3, { epoch: "a" }), retry: instant(), keepDeliveries: true, maxQueuedFrames: 4,
+      onResync: () => { if (++calls === 3) throw new RangeError("enough"); return at(4, { epoch: "b" }) },
+      shouldReconnect: error => error.message === "ECONNRESET",
+    })
+    await assert.rejects(collect(stream), error => progress ? error.message === "enough" || error.reason === "epoch" : error.reason === "epoch")
+    assert.equal(calls, progress ? 2 : 1)
+  }
   await assert.rejects(readResumableFrames(() => source([line(9, "x", { epoch: "c" })]), {
     ...options, cursor: at(3, { epoch: "a" }), onResync: () => ({ stream: "other", afterSequence: 0 }),
   }).next(), code("INVALID_CURSOR"))
@@ -401,6 +417,9 @@ test("createRetry: growing full jitter, Retry-After, progress and a clock that i
 
   const never = createRetry({ giveUpAfterMs: Infinity, now: () => (now += 1e9) })
   for (let i = 0; i < 2000; i++) assert.ok(never.next() <= 30_000)
+  assert.equal(createRetry({ giveUpAfterMs: 0 }).next(new Error("down")), undefined)
+  const short = createRetry({ firstDelayMs: 5000, maxDelayMs: 1000, random: () => 1 })
+  assert.deepEqual([short.next(), short.next(), short.next(), short.next({ retryAfterMs: 3000 })], [1000, 500, 1000, 4000])
   for (const bad of [{ firstDelayMs: -1 }, { maxDelayMs: Infinity }, { baseDelayMs: NaN }, { giveUpAfterMs: "1" }, { random: 1 }, { wait: 1 }]) {
     assert.throws(() => createRetry(bad), code("INVALID_OPTIONS"))
   }
@@ -418,9 +437,6 @@ test("retry replaces the numeric options, reports progress and may wait on its o
       error => code("INVALID_OPTIONS")(error) && message.test(error.message))
   }
   const calls = [], waits = []
-  assert.equal(createRetry({ giveUpAfterMs: 0 }).next(new Error("down")), undefined)
-  const short = createRetry({ firstDelayMs: 5000, maxDelayMs: 1000, random: () => 1 })
-  assert.deepEqual([short.next(), short.next(), short.next(), short.next({ retryAfterMs: 3000 })], [1000, 500, 1000, 4000])
   let connections = 0
   const stream = readResumableFrames(async function* ({ afterSequence }) {
     if (++connections === 2) throw new Error("refused")
@@ -450,9 +466,14 @@ test("retry replaces the numeric options, reports progress and may wait on its o
   const controller = new AbortController(), stopped = new Error("stop")
   setTimeout(() => controller.abort(stopped), 20)
   await assert.rejects(readResumableFrames(() => { throw cause }, { ...options, retry: instant(), signal: controller.signal }).next(), error => error === stopped)
-  for (const wrong of [() => [], () => undefined, async () => undefined, async () => ({})]) {
+  for (const wrong of [
+    () => [], () => undefined, () => null, () => 42, () => "text", () => true, async () => undefined, async () => "text", async () => ({}),
+    () => ({ [Symbol.asyncIterator]: 1 }), () => ({ [Symbol.asyncIterator]() {} }),
+  ]) {
     for (const extra of [{ maxReconnects: Infinity }, { retry: instant() }]) {
-      await assert.rejects(readResumableFrames(wrong, { ...options, ...extra }).next(), error => code("INVALID_OPTIONS")(error) || error instanceof TypeError)
+      let attempts = 0
+      await assert.rejects(readResumableFrames(() => { attempts++; return wrong() }, { ...options, ...extra }).next(), code("INVALID_OPTIONS"))
+      assert.equal(attempts, 1)
     }
   }
 })
@@ -589,6 +610,46 @@ test("R06 a close that never settles delays neither recovery nor break for long"
   }
 })
 
+test("leaving a blocked source leaves no close timer, and an abort ends a close that hangs", timed, async () => {
+  const never = () => new Promise(() => {})
+  const timers = () => process.getActiveResourcesInfo().filter(name => name === "Timeout").length
+  const before = timers()
+  for (const leave of [stream => stream.return(), stream => stream.throw(new Error("left")).catch(() => {})]) {
+    for (const waiting of [true, false]) {
+      const stream = readFrames(source([line(1, 1)], never, never), { ...options, closeTimeoutMs: 60_000 })
+      if (waiting) (await stream.next()).value.ack()
+      const pull = waiting ? stream.next() : undefined
+      await turns(1)
+      await leave(stream)
+      await pull?.catch(() => {})
+      assert.equal(timers(), before)
+    }
+  }
+  // The reader is closing a failed connection when the consumer leaves or aborts.
+  for (const how of ["return", "abort"]) {
+    const controller = new AbortController(), reason = new Error("stop")
+    const stream = readResumableFrames(() => source([], () => { throw new Error("reset") }, never), { ...options, closeTimeoutMs: 60_000, signal: controller.signal })
+    const pull = stream.next()
+    await turns(2)
+    if (how === "abort") { controller.abort(reason); await assert.rejects(pull, error => error === reason) }
+    else { await stream.return(); assert.equal((await pull).done, true) }
+    assert.equal(timers(), before)
+  }
+  // The consumer left with break, and the source does not answer the close.
+  const controller = new AbortController(), start = performance.now()
+  setTimeout(() => controller.abort(new Error("stop")), 20)
+  for await (const { ack } of readFrames(source([line(1, 1)], never, never), { ...options, closeTimeoutMs: 10_000, signal: controller.signal })) { ack(); break }
+  assert.ok(performance.now() - start < 5000)
+  assert.equal(timers(), before)
+  // A second return() does not cut the first one short, so the error of the close still arrives.
+  const slow = readFrames(source([line(1, 1)], never, () => new Promise((_, reject) => { setTimeout(reject, 20, new Error("close failed")) })), options)
+  ;(await slow.next()).value.ack()
+  const leaving = slow.return()
+  await turns(1)
+  const [first, second] = await Promise.allSettled([leaving, slow.return()])
+  assert.deepEqual([first.reason?.message, second.value], ["close failed", { value: undefined, done: true }])
+})
+
 test("without the new options connect gets the host's own signal; with them one signal per connection", timed, async () => {
   const { signal } = new AbortController()
   const seen = []
@@ -653,6 +714,20 @@ test("pulls without await keep their order across frames in memory, waits, error
   await inside.next()
   const second = await inside.next()
   assert.deepEqual([second.value.frame.data, (await nested).value.frame.data, (await inside.next()).value.frame.data], [2, 3, 4])
+
+  // A pull from inside parse comes before every pull that starts later, also when each parse pulls again.
+  for (const [again, expected] of [[1, ["p1", "p2", "n2", "p3", "p4"]], [3, ["p1", "p2", "n2", "p3", "p4", "n3", "n4"]]]) {
+    const order = [], all = []
+    const pull = name => { all.push(stream.next().then(({ value }) => { order[value.frame.sequence - 1] = name })) }
+    const stream = readFrames(source([Buffer.concat(numbers(1, 8).map(i => line(i, i)))]), {
+      ...options, maxQueuedFrames: 9, parse(value) { if (value > 1 && value < 2 + again) pull(`n${value}`); return value },
+    })
+    pull("p1")
+    await all[0]
+    for (const name of ["p2", "p3", "p4"]) pull(name)
+    for (const one of all) await one // Parse adds more while this runs.
+    assert.deepEqual(order, expected)
+  }
 
   // An error behind a delivered frame reaches the next pull, not the one before it, and ends the stream.
   const bad = readFrames(source([Buffer.concat([line(1, 1), line(3, 3), line(4, 4)])]), { ...options, maxQueuedFrames: 9 })
@@ -801,6 +876,30 @@ test("consumeDurable saves on time while the next pull is open, and when the byt
   }
 })
 
+test("consumeDurable does not wait for the timer when the queue fills up during a save", timed, async () => {
+  // Two events start a save. During it the third fits into the byte queue and the fourth does not, also not
+  // after the first two are acknowledged. Only a save of the third makes room.
+  const lines = [line(1, "a".repeat(15)), line(2, "b".repeat(15)), line(3, "c".repeat(25)), line(4, "d".repeat(95), { end: "completed" })]
+  const store = memoryStore(undefined, 20), start = performance.now()
+  const { cursor } = await consumeDurable(durable(store, { connect: () => source(lines), saveEveryFrames: 2, saveEveryMs: 15_000, maxQueuedBytes: 180 }))
+  assert.ok(performance.now() - start < 10_000)
+  assert.deepEqual([cursor, store.saves.map(({ state }) => state.length)], [at(4), [2, 3, 4]])
+})
+
+test("consumeDurable checks a stored checkpoint before it believes its end", timed, async () => {
+  const run = (stored, extra) => consumeDurable(durable(memoryStore(stored), { connect: () => assert.fail("no connection"), ...extra }))
+  for (const stored of [
+    { cursor: { stream: "t", afterSequence: 5 }, end: "completed" }, { cursor: at(-1), end: "completed" }, { end: "completed" },
+    { cursor: at(5, { epoch: "" }), end: "completed" }, { cursor: at(5), end: null }, { cursor: at(5), end: "done" }, {}, "",
+  ]) await assert.rejects(run(typeof stored === "string" ? stored : { state: [], ...stored }), code("INVALID_CURSOR"))
+  let loads = 0
+  for (const stream of ["", undefined, 7]) {
+    await assert.rejects(run(undefined, { stream, store: { load: async () => { loads++ }, save: async () => {} } }), code("INVALID_CURSOR"))
+  }
+  assert.equal(loads, 0)
+  assert.deepEqual((await run({ state: ["x"], cursor: at(5), end: "failed" })).state, ["x"])
+})
+
 test("consumeDurable stops with the first error, never repeats a save and waits for the write in progress", timed, async () => {
   const broken = new Error("disk full")
   let saves = 0
@@ -877,30 +976,6 @@ test("consumeDurable: SIGKILL at four points, 25 times each, repeats and loses n
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let job; (job = jobs.pop());) {
       const dir = await mkdtemp(join(root, "run-"))
-test("consumeDurable does not wait for the timer when the queue fills up during a save", timed, async () => {
-  // Two events start a save. During it the third fits into the byte queue and the fourth does not, also not
-  // after the first two are acknowledged. Only a save of the third makes room.
-  const lines = [line(1, "a".repeat(15)), line(2, "b".repeat(15)), line(3, "c".repeat(25)), line(4, "d".repeat(95), { end: "completed" })]
-  const store = memoryStore(undefined, 20), start = performance.now()
-  const { cursor } = await consumeDurable(durable(store, { connect: () => source(lines), saveEveryFrames: 2, saveEveryMs: 15_000, maxQueuedBytes: 180 }))
-  assert.ok(performance.now() - start < 10_000)
-  assert.deepEqual([cursor, store.saves.map(({ state }) => state.length)], [at(4), [2, 3, 4]])
-})
-
-test("consumeDurable checks a stored checkpoint before it believes its end", timed, async () => {
-  const run = (stored, extra) => consumeDurable(durable(memoryStore(stored), { connect: () => assert.fail("no connection"), ...extra }))
-  for (const stored of [
-    { cursor: { stream: "t", afterSequence: 5 }, end: "completed" }, { cursor: at(-1), end: "completed" }, { end: "completed" },
-    { cursor: at(5, { epoch: "" }), end: "completed" }, { cursor: at(5), end: null }, { cursor: at(5), end: "done" }, {}, "",
-  ]) await assert.rejects(run(typeof stored === "string" ? stored : { state: [], ...stored }), code("INVALID_CURSOR"))
-  let loads = 0
-  for (const stream of ["", undefined, 7]) {
-    await assert.rejects(run(undefined, { stream, store: { load: async () => { loads++ }, save: async () => {} } }), code("INVALID_CURSOR"))
-  }
-  assert.equal(loads, 0)
-  assert.deepEqual((await run({ state: ["x"], cursor: at(5), end: "failed" })).state, ["x"])
-})
-
       const first = await run({ ...job, dir })
       assert.equal(first.signal, "SIGKILL", `${job.point} at ${job.sequence}: ${first.errors}`)
       killed++
@@ -910,4 +985,36 @@ test("consumeDurable checks a stored checkpoint before it believes its end", tim
     }
   }))
   assert.equal(killed, 100)
+})
+
+// --- Types ---
+
+test("typed code from 0.1.0 compiles, also code that builds the types itself", { timeout: 120_000 }, async () => {
+  // Not at the top: the crash test starts this file 200 times.
+  const { default: ts } = await import("typescript")
+  const file = fileURLToPath(new URL("./old-consumer.ts", import.meta.url))
+  const program = `
+    import { readFrames, readResumableFrames, type Cursor, type FrameDelivery, type FrameStream, type ResumableConnect, type StreamStats } from "./dist/index.js"
+    export function wrap(gen: AsyncGenerator<FrameDelivery<string>, void, unknown>, stats: () => StreamStats): FrameStream<string> {
+      return Object.assign(gen, { stats })
+    }
+    export const fake: FrameDelivery<string> = { frame: { stream: "s", sequence: 1, data: "x" }, ack: () => ({ stream: "s", afterSequence: 1 }) }
+    export async function use(connect: ResumableConnect, source: AsyncIterable<Uint8Array>): Promise<Cursor[]> {
+      const options = { cursor: { stream: "s", afterSequence: 0 }, parse: String }
+      const streams: FrameStream<string>[] = [readResumableFrames(connect, options), readFrames(source, options)]
+      const seen: Cursor[] = []
+      for (const stream of streams) for await (const { frame, ack } of stream) if (frame.data) seen.push(ack())
+      // New code reads the new members without a check.
+      const stream = readFrames(source, options)
+      for await (const { cursor } of stream) seen.push(cursor)
+      const end: "completed" | "failed" | "cancelled" | undefined = stream.ended()
+      return end ? seen : []
+    }`
+  const settings = { strict: true, noEmit: true, types: [], target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext }
+  const host = ts.createCompilerHost(settings), { readFile, fileExists } = host
+  host.readFile = name => name === file ? program : readFile(name)
+  host.fileExists = name => name === file || fileExists(name)
+  host.getSourceFile = (name, version) => { const content = host.readFile(name); return content === undefined ? undefined : ts.createSourceFile(name, content, version) }
+  const problems = ts.getPreEmitDiagnostics(ts.createProgram([file], settings, host))
+  assert.deepEqual(problems.map(({ messageText }) => ts.flattenDiagnosticMessageText(messageText, "\n")), [])
 })

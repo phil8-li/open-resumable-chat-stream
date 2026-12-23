@@ -54,12 +54,20 @@ const initialMetrics = {
 
 export type FrameDelivery<T> = {
   frame: Frame<T>
-  /** The checkpoint that `ack()` will return. Store it together with the effect of this frame. */
-  readonly cursor: Cursor
+  /**
+   * The checkpoint that `ack()` will return. Store it together with the effect of this frame. The readers
+   * always set it. It is optional here because code from before this field builds the type without it.
+   */
+  readonly cursor?: Cursor
   ack: () => Cursor
 }
 
 export type FrameStream<T> = AsyncGenerator<FrameDelivery<T>, void, unknown> & {
+  stats: () => StreamStats
+}
+
+/** What `readFrames` and `readResumableFrames` return: a `FrameStream` with every field set. */
+export type FrameReader<T> = AsyncGenerator<Required<FrameDelivery<T>>, void, unknown> & {
   stats: () => StreamStats
   /** How the stream ended, once its last frame arrived. */
   ended: () => StreamEnd | undefined
@@ -220,7 +228,7 @@ function incomplete() {
 export function readFrames<T>(
   source: AsyncIterable<Uint8Array>,
   options: ReadFramesOptions<T>,
-): FrameStream<T> {
+): FrameReader<T> {
   return frameStream(() => source, options, false)
 }
 
@@ -228,7 +236,7 @@ export function readFrames<T>(
 export function readResumableFrames<T>(
   connect: ResumableConnect,
   options: ResumableFramesOptions<T>,
-): FrameStream<T> {
+): FrameReader<T> {
   return frameStream(connect, options, true)
 }
 
@@ -291,7 +299,7 @@ function validateDelay(ms: number) {
 const PEEK = Symbol("peek")
 const WAIT = Symbol("wait")
 
-class Delivery<T> implements FrameDelivery<T> {
+class Delivery<T> implements Required<FrameDelivery<T>> {
   constructor(public frame: Frame<T>, public ack: (peek?: unknown) => Cursor) {}
 
   // A getter that asks the closure of `ack`, so a host that does not use it pays nothing.
@@ -306,7 +314,7 @@ function frameStream<T>(
   connect: ResumableConnect,
   options: ResumableFramesOptions<T>,
   resumable: boolean,
-): FrameStream<T> {
+): FrameReader<T> {
   const stats: StreamStats = {
     ...initialMetrics,
     framesDelivered: 0, duplicatesSuppressed: 0, bytesDecoded: 0, bufferedBytes: 0,
@@ -324,7 +332,10 @@ function frameStream<T>(
   let takeNow: (() => Delivery<T> | undefined) | undefined
   /** The generator is suspended at its yield. */
   let parked = false
-  let taking = false
+  /** A pull is starting. Host code inside it can pull again. */
+  let pulling = false
+  /** Pulls from inside another pull, and the pulls after them. */
+  const waiting: Array<(result: Promise<IteratorResult<Delivery<T>, void>>) => void> = []
   let pulls = 0
   let thrown: { error: unknown } | undefined
   const stop = Symbol("iterator closed")
@@ -402,7 +413,7 @@ function frameStream<T>(
     return failure
   }
 
-  async function* generate(): AsyncGenerator<FrameDelivery<T>, void, unknown> {
+  async function* generate(): AsyncGenerator<Delivery<T>, void, unknown> {
     const maxReconnects = resumable ? options?.maxReconnects ?? 3 : 0
     const {
       parse, maxQueuedFrames = 1, maxQueuedBytes = Infinity, backpressure = "error",
@@ -593,12 +604,19 @@ function frameStream<T>(
       }
     }
 
-    /** Waits at most `closeTimeoutMs`. A dead peer may never answer a close. */
-    async function closed(cleanup: Promise<void>) {
+    /**
+     * Closes the source and waits at most `closeTimeoutMs`. A dead peer may never answer a close. An abort
+     * ends the wait. So does `return()` or `throw()`, unless the consumer is `leaving` and waits for this close.
+     */
+    async function closed(leaving: boolean) {
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
-        await Promise.race([cleanup, new Promise<void>(resolve => { timer = setTimeout(resolve, closeTimeoutMs) })])
+        await Promise.race([closeInput(), new Promise<void>(resolve => {
+          interrupt = reason => { if (!leaving || reason !== stop) resolve() }
+          timer = setTimeout(resolve, closeTimeoutMs)
+        })])
       } finally {
+        interrupt = undefined
         clearTimeout(timer)
       }
     }
@@ -623,7 +641,7 @@ function frameStream<T>(
       if (idleTimer === undefined) watch()
       try {
         const result = await pending(iterator.next())
-        if (!result.done && result.value.byteLength > 0) quietSince = undefined
+        if (!result.done && result.value?.byteLength > 0) quietSince = undefined
         return result
       } finally {
         reading = false
@@ -652,11 +670,13 @@ function frameStream<T>(
           const current = scanner = new FrameScanner(options.maxBytes, options.maxPendingBytes)
           if (linked) link = new AbortController()
           const source = connect(laneCursor(lane), link?.signal ?? signal)
-          if (unlimited && !source) throw notIterable()
+          // "in" throws a TypeError for a primitive, which would look like a failed fetch.
+          if (unlimited && (source === null || (typeof source !== "object" && typeof source !== "function"))) throw notIterable()
           const opened = Symbol.asyncIterator in source ? source : await opening(source)
           checkOpen()
           if (unlimited && typeof opened?.[Symbol.asyncIterator] !== "function") throw notIterable()
           const iterator = opened[Symbol.asyncIterator]()
+          if (unlimited && typeof iterator?.next !== "function") throw notIterable()
           input = iterator
           while (!eof) {
             // If even one more byte cannot fit, don't pull another chunk yet.
@@ -671,7 +691,7 @@ function frameStream<T>(
               if (completion === "end") throw incomplete()
             } else {
               current.enqueue(result.value)
-              if (silent && result.value.byteLength > 0) {
+              if (silent && result.value?.byteLength > 0) {
                 silent = false
                 progress(false)
               }
@@ -721,10 +741,10 @@ function frameStream<T>(
           if (failed) controller?.abort(error)
           try {
             if (input) {
-              const cleanup = closed(closeInput())
-              if (signal?.aborted) void cleanup.catch(() => {})
-              else if (failed || completed) await pending(cleanup).catch(() => {})
-              else await cleanup
+              const leaving = !failed && !completed
+              if (signal?.aborted || (stopping && !leaving)) void closeInput().catch(() => {})
+              else if (leaving) await closed(true)
+              else await closed(false).catch(() => {})
             }
           } finally {
             controller?.abort()
@@ -735,8 +755,8 @@ function frameStream<T>(
         reported = true
         let failure = reportFailure(error, parser)
         if (!keep) lane = createLane(committed)
-        if (!failure.resyncRequired) resynced = false
-        else if (!parser && onResync !== undefined && !resynced) {
+        // Only a new frame allows another snapshot. A dropped connection in between is no progress.
+        if (failure.resyncRequired && !parser && onResync !== undefined && !resynced) {
           // A snapshot that the server refuses at once is a mistake in the host, so that error is thrown.
           const controller = link = new AbortController()
           try {
@@ -811,23 +831,35 @@ function frameStream<T>(
     }
   }
 
-  const gen = generate() as FrameStream<T>
+  const gen = generate() as FrameReader<T>
   const pull = gen.next.bind(gen)
   const pulled = () => { pulls-- }
-  gen.next = () => {
-    // Host code can call this from inside `parse` or a hook. That pull comes after the current one.
-    if (taking) return Promise.resolve().then(() => gen.next())
-    // Only without an older pull, so that deliveries keep their order.
-    if (parked && pulls === 0 && !stopping && !signal?.aborted) {
-      taking = true
-      const value = takeNow!()
-      taking = false
-      if (value !== undefined) return Promise.resolve({ value, done: false })
-    }
+  function queuePull() {
     pulls++
-    const result = pull()
+    const result = pull() as Promise<IteratorResult<Delivery<T>, void>>
     result.then(pulled, pulled)
     return result
+  }
+  function queueWaiting() {
+    pulling = true
+    while (waiting.length > 0) waiting.shift()!(queuePull())
+    pulling = false
+  }
+  gen.next = () => {
+    // Host code can call this from inside `parse` or a hook. That pull starts after the current one, and
+    // later pulls start after it, as in a native async generator.
+    if (pulling || waiting.length > 0) {
+      if (waiting.length === 0) queueMicrotask(queueWaiting)
+      return new Promise(resolve => { waiting.push(resolve) })
+    }
+    pulling = true
+    try {
+      // Only without an older pull, so that deliveries keep their order.
+      const value = parked && pulls === 0 && !stopping && !signal?.aborted ? takeNow!() : undefined
+      return value === undefined ? queuePull() : Promise.resolve({ value, done: false })
+    } finally {
+      pulling = false
+    }
   }
   // Native generator.return() queues behind next(). Wake a blocked next() first.
   const end = gen.return.bind(gen)

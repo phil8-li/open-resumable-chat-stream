@@ -48,7 +48,7 @@ This example retries every HTTP error. Throw a plain `ChatProtocolError` for a s
 | `idleTimeoutMs` | 45,000 | off | Longest time without a byte while the reader waits. A heartbeat (an empty line) counts as a byte. Send one every 15 s. |
 | `connectTimeoutMs` | 15,000 | off | Longest wait for the promise of `connect`. If `connect` is an async generator, the wait for its first byte counts as idle time. |
 | `keepDeliveries` | `true` | `false` | A reconnect continues after the last event received, and open `ack()` calls stay valid. |
-| `closeTimeoutMs` | 500 | 500 | Longest wait for the source to close. Always on. |
+| `closeTimeoutMs` | 500 | 500 | Longest wait for the source to close. Always on. Your abort ends the wait. |
 | `onResync` | none | none | Replaces the state when the server cannot continue from the cursor. |
 | `maxReconnects` | none | 3 | Also accepts `Infinity`. |
 
@@ -63,7 +63,7 @@ With `retry`, `idleTimeoutMs` or `connectTimeoutMs`, `connect` gets a signal of 
 - The random part spreads clients that lost the same server.
 - A new event resets the delays. Bytes without a new event, such as a heartbeat, reset only the outage clock. So a server that accepts connections and then fails still sees growing delays.
 - An error with `retryAfterMs` sets a lower bound, for example from a `Retry-After` header.
-- It gives up after 60 minutes awake without one byte (`giveUpAfterMs`) and throws the last error. Time in which the device sleeps counts only as one short step.
+- It gives up after 60 minutes awake without one byte (`giveUpAfterMs`) and throws the last error. With `giveUpAfterMs: 0` it never retries. Time in which the device sleeps counts only as one short step.
 - `wait(delayMs, signal)` replaces the timer. Use it to wake early on an `online` event.
 
 The object keeps state. Create one for each stream.
@@ -80,7 +80,7 @@ The object keeps state. Create one for each stream.
 | `"ahead"` | The cursor is past the last event. The server lost events, or it is another log. |
 | `"epoch"` | The cursor belongs to another run, or the server stopped sending an epoch. |
 
-With `onResync`, fetch a snapshot, replace your state, and return the cursor that the snapshot covers. The reader connects again at once. Deliveries that are still open become invalid. If the server refuses the new cursor too, before one new event, the error is thrown. If the hook itself fails with a transport error, that error follows the retry policy, and the hook runs again after the next refusal.
+With `onResync`, fetch a snapshot, replace your state, and return the cursor that the snapshot covers. The reader connects again at once. Deliveries that are still open become invalid. If the server refuses the new cursor too, before one new event, the error is thrown. Dropped connections and heartbeats in between do not count as an event, so two refusals never become an endless loop of snapshots. If the hook itself fails with a transport error, that error follows the retry policy, and the hook runs again after the next refusal.
 
 A cursor without an epoch accepts any run. It takes the epoch of the first new event. A cursor with an epoch refuses events without one. To go back to a server without epochs, delete `epoch` from the stored cursor.
 
@@ -113,9 +113,9 @@ const { state, end } = await consumeDurable({
 })
 ```
 
-- It loads the checkpoint, or starts with `initial()` at sequence 0. If the stored checkpoint has `end`, it returns without a connection.
+- It loads the checkpoint, or starts with `initial()` at sequence 0. A checkpoint of another stream, or one with an invalid cursor or `end`, raises `INVALID_CURSOR`. If the stored checkpoint has a valid `end`, it returns without a connection.
 - `apply` is synchronous and returns the next state. It must not change the old one, because that one can still be on its way to the store.
-- It saves after 64 events (`saveEveryFrames`), 1 second after the first event that is not saved (`saveEveryMs`), or at the end. A save runs beside the stream, one at a time. At most two batches wait in memory; then the reader stops pulling.
+- It saves after 64 events (`saveEveryFrames`), 1 second after the first event that is not saved (`saveEveryMs`), or at the end. A save runs beside the stream, one at a time. At most two batches wait in memory; then the reader stops pulling. When the queue is full, by events or by `maxQueuedBytes`, it saves at once.
 - `onState(checkpoint, "applied")` runs after `apply`. `onState(checkpoint, "committed")` runs after `save` resolved.
 - A snapshot is saved before the first event after it.
 - An error of `apply` or `save` stops the consumer. Nothing retries them. Call `consumeDurable` again to continue from the last checkpoint.
@@ -147,11 +147,11 @@ for await (const { frame, cursor, ack } of stream) {
 }
 ```
 
-`cursor` is a getter, so `{ ...delivery }` does not copy it.
+`cursor` is a getter, so `{ ...delivery }` does not copy it. In TypeScript, `readFrames` and `readResumableFrames` return a `FrameReader<T>`, where `cursor` and `ended()` are always present. The older types `FrameDelivery` and `FrameStream` do not require them, so code that builds these types itself still compiles.
 
 ### Stores
 
-A `CheckpointStore` has two functions. `load` returns the checkpoint or `undefined`. `save` replaces it in one atomic step and resolves when the new one survives a crash. A damaged checkpoint must reject, not return `undefined`: `undefined` means "start at the beginning".
+A `CheckpointStore` has two functions. `load` returns the checkpoint or `undefined`. `save` replaces it in one atomic step and resolves when the new one survives a crash. A damaged checkpoint must reject, not return `undefined`: `undefined` means "start at the beginning". Leave `end` out while the stream runs; `null` is not valid.
 
 [examples/node-async-consumer.mjs](../examples/node-async-consumer.mjs) has a file store: write a temporary file, fsync it, rename it, fsync the folder. The tests kill a real process 100 times at the four points of the table above.
 
