@@ -18,6 +18,7 @@ export type Lane = {
   heldParts: number
   heldAfter: number
   heldCursor: number | undefined
+  heldEpoch: string | undefined
 }
 
 export const HELD: unique symbol = Symbol("held")
@@ -26,14 +27,14 @@ export function createLane(initial: Cursor): Lane {
   const { stream, afterSequence, cursor, epoch } = checkpointCursor(initial)
   return {
     stream, sequence: afterSequence, cursor, epoch, end: undefined,
-    held: undefined, heldBytes: 0, heldParts: 0, heldAfter: afterSequence, heldCursor: cursor,
+    held: undefined, heldBytes: 0, heldParts: 0, heldAfter: afterSequence, heldCursor: cursor, heldEpoch: epoch,
   }
 }
 
 /**
  * Returns -1 for a duplicate, or the log cursor after this frame. Throws before any change. The only
  * change it makes: a repeated last frame that carries `end` ends the lane, so a reader that resumes
- * exactly at the end learns that nothing follows.
+ * exactly at the end learns that nothing follows. The first `end` stays.
  */
 export function checkFrame(lane: Lane, frame: RawFrame): number {
   const { sequence } = frame
@@ -48,12 +49,13 @@ export function checkFrame(lane: Lane, frame: RawFrame): number {
       ...(frame.epoch !== undefined && { epoch: frame.epoch }),
     })
   }
-  if (lane.end !== undefined && sequence > lane.sequence) {
+  // An invalid number falls through to checkNextSequence, which names it.
+  if (lane.end !== undefined && sequence > lane.sequence && Number.isSafeInteger(sequence)) {
     throw new ChatProtocolError("The stream sent an event after its end.", "STREAM_ENDED")
   }
   const next = checkNextSequence(sequence, frame.cursor, lane.sequence, lane.cursor)
   if (next === -1) {
-    if (frame.end !== undefined && sequence === lane.sequence && lane.held === undefined) lane.end = frame.end
+    if (sequence === lane.sequence && lane.held === undefined) lane.end ??= frame.end
     return -1
   }
   const { held } = lane
@@ -95,6 +97,7 @@ export function advance(lane: Lane, frame: RawFrame & { bytes?: number }, next: 
         lane.heldParts = frame.parts!
         lane.heldAfter = lane.sequence
         lane.heldCursor = lane.cursor
+        lane.heldEpoch = lane.epoch
       }
       lane.held.push(frame.data as string)
       lane.heldBytes += frame.bytes ?? (frame.data as string).length
@@ -116,6 +119,7 @@ export function dropHeld(lane: Lane): void {
   if (lane.held === undefined) return
   lane.sequence = lane.heldAfter
   lane.cursor = lane.heldCursor
+  lane.epoch = lane.heldEpoch
   clearHeld(lane)
 }
 
@@ -145,5 +149,5 @@ export function laneCursor(lane: Lane): Cursor {
 /** The position to store: never inside a value that arrives in parts. */
 export function laneCheckpoint(lane: Lane): Cursor {
   if (lane.held === undefined) return laneCursor(lane)
-  return laneCursor({ ...lane, sequence: lane.heldAfter, cursor: lane.heldCursor })
+  return laneCursor({ ...lane, sequence: lane.heldAfter, cursor: lane.heldCursor, epoch: lane.heldEpoch })
 }

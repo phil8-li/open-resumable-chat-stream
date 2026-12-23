@@ -159,6 +159,10 @@ test("lane: nothing follows an end, and a repeated last frame teaches the end", 
   refuses(lane, { sequence: 9, data: 3 }, code("STREAM_ENDED"))
   assert.equal(take(lane, { sequence: 1, data: 1 }), "duplicate")
 
+  for (const sequence of [2 ** 53, Infinity, 2.5, NaN, 0]) refuses(lane, { sequence, data: 3 }, code("INVALID_SEQUENCE"))
+  // The first end stays, also when a repeated frame carries another one or none.
+  for (const end of ["completed", undefined]) assert.equal(take(lane, { sequence: 2, end, data: 2 }), "duplicate")
+  assert.equal(lane.end, "failed")
   const resumed = createLane(at(2))
   assert.equal(take(resumed, { sequence: 1, end: "completed", data: 1 }), "duplicate")
   assert.equal(resumed.end, undefined)
@@ -193,6 +197,46 @@ test("lane: parts keep their order, one total and one checkpoint", () => {
 })
 
 test("lane: the parts of one value share one byte limit", () => {
+test("lane: a value that did not arrive in full leaves no trace of its epoch", () => {
+  const first = { sequence: 4, part: 1, parts: 2, epoch: "a", data: "[1," }
+  const lane = createLane(at(3))
+  take(lane, first)
+  // The sender continues inside this run, but nothing of the run is applied yet.
+  assert.deepEqual([laneCursor(lane), laneCheckpoint(lane)], [at(4, { epoch: "a" }), at(3)])
+  dropHeld(lane)
+  assert.deepEqual([laneCursor(lane), laneCheckpoint(lane)], [at(3), at(3)])
+  assert.equal(take(lane, { sequence: 4, epoch: "b", data: 1 }), 1)
+  assert.deepEqual(laneCheckpoint(lane), at(4, { epoch: "b" }))
+
+  // Any mix of whole values, abandoned values and duplicates: the checkpoint is the last whole value.
+  const random = seeded(42)
+  for (let round = 0; round < 500; round++) {
+    const mixed = createLane(at(0))
+    let position = at(0)
+    for (let step = 0; step < 8; step++) {
+      const epoch = position.epoch ?? (random() < 0.5 ? "a" : undefined), sequence = position.afterSequence + 1
+      if (random() < 0.5) {
+        const parts = 2 + Math.floor(random() * 3), arrived = 1 + Math.floor(random() * (parts - 1))
+        for (let part = 1; part <= arrived; part++) take(mixed, { sequence: position.afterSequence + part, epoch, part, parts, data: "1" })
+        assert.deepEqual(laneCheckpoint(mixed), position)
+        dropHeld(mixed)
+      } else {
+        take(mixed, { sequence, epoch, data: 1 })
+        position = at(sequence, epoch && { epoch })
+      }
+      assert.deepEqual(laneCheckpoint(mixed), position)
+      if (sequence > 1) assert.equal(take(mixed, { sequence: 1, epoch: position.epoch, data: 1 }), "duplicate")
+    }
+  }
+
+  const sync = reader(at(0), () => { throw new Error("parse") })
+  const [one, two] = partsOf("abc", 2, 1, { end: "completed" }).map(bytes => text.encode(new TextDecoder().decode(bytes).replace('"part"', '"epoch":"a","part"')))
+  sync.push(one, () => {})
+  assert.deepEqual(sync.cursor(), at(0))
+  assert.throws(() => sync.push(two, () => {}), /parse/)
+  assert.deepEqual(sync.cursor(), at(0))
+})
+
   const lane = createLane(at(0))
   const part = (n, bytes) => ({ sequence: n, part: n, parts: 3, data: "1", bytes })
   take(lane, part(1, 40), 100)

@@ -16,13 +16,14 @@ export type Lane = {
     heldParts: number;
     heldAfter: number;
     heldCursor: number | undefined;
+    heldEpoch: string | undefined;
 };
 export declare const HELD: unique symbol;
 export declare function createLane(initial: Cursor): Lane;
 /**
  * Returns -1 for a duplicate, or the log cursor after this frame. Throws before any change. The only
  * change it makes: a repeated last frame that carries `end` ends the lane, so a reader that resumes
- * exactly at the end learns that nothing follows.
+ * exactly at the end learns that nothing follows. The first `end` stays.
  */
 export declare function checkFrame(lane: Lane, frame: RawFrame): number;
 /**
