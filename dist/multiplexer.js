@@ -88,13 +88,6 @@ export function createStreamMultiplexer(options) {
         for (const slot of slots.values())
             releaseSlot(slot);
     }
-    if (signal) {
-        signal.addEventListener("abort", onMuxAbort, { once: true });
-        detachMuxSignal = () => {
-            signal.removeEventListener("abort", onMuxAbort);
-            detachMuxSignal = undefined;
-        };
-    }
     function checkSignal() {
         if (signal?.aborted) {
             onMuxAbort();
@@ -152,8 +145,22 @@ export function createStreamMultiplexer(options) {
         }
     }
     if (initialCursors !== undefined) {
-        for (const c of initialCursors)
-            register(c);
+        try {
+            for (const c of initialCursors)
+                register(c);
+        }
+        catch (err) {
+            close();
+            throw err;
+        }
+    }
+    if (signal) {
+        checkSignal();
+        signal.addEventListener("abort", onMuxAbort, { once: true });
+        detachMuxSignal = () => {
+            signal.removeEventListener("abort", onMuxAbort);
+            detachMuxSignal = undefined;
+        };
     }
     function releaseSlot(slot) {
         slot.detach?.();

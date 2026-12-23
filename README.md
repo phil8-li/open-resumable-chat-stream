@@ -157,7 +157,7 @@ All exports are available at `@phil8-li/open-resumable-chat-stream`. The `/decod
   - **`readFrames` 10k random splits + 18 reconnects (same API)**: 62.5 ms → **49.6 ms** (**+26.1% / 1.26×**, P95 81.1 → 51.2 ms), peak heap +0.5%.
   - **`reader()` 200k (16 KiB chunks / random splits)**: **+24.4%** (1.59M f/s, heap -0.7%) / **+17.4%** (995k f/s, heap -2.6%).
   - **`readResumableFrames` 50k protocol (49 reconnects)**: 131.6 ms → **112.6 ms** (**+16.9%**, P95 162.2 → 141.6 ms).
-  - **Published artifact**: 17 files, 34.7 kB packed `.tgz` (150.4 kB unpacked, zero runtime dependencies).
+  - **Published artifact**: 17 files, 34.7 kB packed `.tgz` (150.5 kB unpacked, zero runtime dependencies).
 
 These are in-memory Linux/Node 24 fixture results, not network guarantees. See the [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md), [architecture](docs/ARCHITECTURE.md), and [test guide](docs/TESTING.md).
 

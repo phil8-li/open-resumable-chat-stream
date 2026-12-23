@@ -867,13 +867,43 @@ test('multiplexer recovers deterministically from multi-frame backpressure, spli
   assert.equal(muxUnacked.stats().queuedBytes, 0)
   assert.throws(() => staleDelivery.ack(), e => e === unackedReason)
 
-  // 5. close() and finish() detach mux-level AbortSignal listener cleanly (0 leaks)
+  // 5. close(), finish(), and throwing constructors detach/never leak mux-level AbortSignal listeners (0 leaks)
   for (const op of ['close', 'finish']) {
     const acClean = new AbortController()
     const muxClean = createStreamMultiplexer({ parse: String, signal: acClean.signal })
     assert.equal(getEventListeners(acClean.signal, 'abort').length, 1)
     muxClean[op]()
     assert.equal(getEventListeners(acClean.signal, 'abort').length, 0)
+  }
+  {
+    const acCtor = new AbortController()
+    for (let i = 0; i < 3; i++) {
+      assert.throws(
+        () => createStreamMultiplexer({ parse: String, signal: acCtor.signal, cursors: [cursor, cursor] }),
+        { code: 'INVALID_OPTIONS' },
+      )
+    }
+    assert.throws(
+      () => createStreamMultiplexer({
+        parse: String,
+        signal: acCtor.signal,
+        cursors: (function* () { yield cursor; throw new Error('iterable failed') })(),
+      }),
+      /iterable failed/,
+    )
+    assert.equal(getEventListeners(acCtor.signal, 'abort').length, 0)
+
+    const acMid = new AbortController()
+    const midReason = new Error('aborted during initialCursors')
+    assert.throws(
+      () => createStreamMultiplexer({
+        parse: String,
+        signal: acMid.signal,
+        cursors: (function* () { yield cursor; acMid.abort(midReason) })(),
+      }),
+      e => e === midReason,
+    )
+    assert.equal(getEventListeners(acMid.signal, 'abort').length, 0)
   }
 
   // 6. Mux-level abort inside parse() is NEVER swallowed by onStreamError and releases buffered bytes
