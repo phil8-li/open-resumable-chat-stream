@@ -11,12 +11,15 @@ export declare class ChatNdjsonDecoder {
     private readonly maxPendingBytes;
     private headChunk;
     private headOffset;
+    private headDetached;
     private nextChunk;
+    private nextDetached;
     private pendingBytes;
     private batchText;
     private batchCharPos;
     private batchIsAscii;
     private batchByteEnd;
+    private badBatchEnd;
     private failed;
     private _decodedBytes;
     private _lastLineBytes;
@@ -29,6 +32,8 @@ export declare class ChatNdjsonDecoder {
     get lastLineBytes(): number;
     /** Enqueue one chunk while enforcing chunk-count and opt-in pending byte budgets. */
     enqueue(chunk: Uint8Array): void;
+    /** Copy unread input of queued chunks into standalone memory so callers may reuse read buffers. */
+    detach(): void;
     push(chunk: Uint8Array): Generator<string>;
     finish(): Generator<string>;
     /**
@@ -46,9 +51,9 @@ export declare class ChatNdjsonDecoder {
     private drain;
     private drainEach;
     /**
-     * When >= 2 complete lines reside inside `chunk` within a window of `maxFrameBytes`,
-     * decode the entire slice in a single TextDecoder call. On invalid UTF-8 anywhere in
-     * the slice, return false to fall back to exact line-by-line decoding.
+     * When >= 2 complete lines reside inside `chunk` within a window of `min(8 KiB, maxFrameBytes)`,
+     * decode the slice in a single TextDecoder call. On invalid UTF-8 anywhere in the window,
+     * remember `windowEnd + 1` and fall back to linear line-by-line decoding up to that boundary.
      */
     private tryStartBatch;
     private consumeBatchLine;
