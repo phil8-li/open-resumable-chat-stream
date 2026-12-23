@@ -1,133 +1,58 @@
-// Platform-decoupled Node.js async consumer example:
-// - Slow disk-like atomic checkpoint persistence (write temp -> rename -> ack())
-// - Clean reconnect after transport drops with zero lost or double-applied messages
-// - Explicit error handling: recoverable interruption vs replay-window resync vs fatal protocol error
-// - Mid-stream user cancellation via AbortController without cursor corruption
-// - Payload-free backlog & recovery diagnostics
+// Node.js consumer that survives a crash at any point:
+// - One file per stream holds the state and its cursor: write a temporary file, fsync, rename
+// - Reconnect after transport drops with no lost and no repeated message in the saved state
+// - A snapshot when the replay window expired, and a clear stop on a protocol error
+// - User cancellation through AbortController, then a resume from the file
+// - Payload-free diagnostics
 import assert from "node:assert/strict"
-import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, open, readFile, rename, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 import {
   classifyStreamError,
+  consumeDurable,
   createReplayBuffer,
   encode,
   readResumableFrames,
 } from "../dist/index.js"
 
-function delay(ms, signal) {
-  if (ms <= 0) {
-    signal?.throwIfAborted()
-    return Promise.resolve()
-  }
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason)
-      return
-    }
-    let onAbort
-    const timer = setTimeout(() => {
-      if (onAbort && signal) signal.removeEventListener("abort", onAbort)
-      resolve()
-    }, ms)
-    if (signal) {
-      onAbort = () => {
-        clearTimeout(timer)
-        reject(signal.reason)
-      }
-      signal.addEventListener("abort", onAbort, { once: true })
-    }
-  })
-}
-
 /**
- * Disk-backed durable checkpoint & message store using atomic temp-file + rename writes.
- * Simulates slow storage latency (`writeLatencyMs`) and enforces idempotent commits keyed
- * by `(stream, sequence)` while calling `ack()` ONLY AFTER the atomic rename finishes.
+ * A CheckpointStore on plain files. `rename` replaces the old checkpoint in one step, so a crash leaves
+ * either the old or the new one. The fsync of the file makes the new content durable before the rename,
+ * and the fsync of the folder makes the rename durable. `beforeRename` exists for crash tests.
  */
-async function createAtomicDiskStore(dir, stream, writeLatencyMs = 12) {
-  const checkpointPath = join(dir, `${stream}.checkpoint.json`)
-  const state = {
-    cursor: { stream, afterSequence: 0 },
-    messages: [],
-    seenSequences: new Set(),
-    writeCount: 0,
-  }
+export function createFileStore(dir, { beforeRename } = {}) {
+  const path = stream => join(dir, `${encodeURIComponent(stream)}.checkpoint.json`)
 
-  async function flushAtomic(nextCursor, signal) {
-    const tmpPath = `${checkpointPath}.${process.pid}.${++state.writeCount}.tmp`
-    const payload = JSON.stringify(
-      {
-        cursor: nextCursor,
-        messages: state.messages,
-      },
-      null,
-      2,
-    )
-    await delay(writeLatencyMs, signal)
-    signal?.throwIfAborted()
-    await writeFile(tmpPath, payload, "utf8")
-    signal?.throwIfAborted()
-    await rename(tmpPath, checkpointPath)
-  }
-
-  async function loadFromDisk() {
+  async function sync(target, flags, text) {
+    const file = await open(target, flags)
     try {
-      const raw = await readFile(checkpointPath, "utf8")
-      return JSON.parse(raw)
-    } catch {
-      return { cursor: { stream, afterSequence: 0 }, messages: [] }
+      if (text !== undefined) await file.writeFile(text, "utf8")
+      await file.sync()
+    } finally {
+      await file.close()
     }
   }
 
   return {
-    checkpointPath,
-    cursor: () => ({ ...state.cursor }),
-    messages: () => [...state.messages],
-    loadFromDisk,
-    /**
-     * Persist message + prospective cursor atomically to disk FIRST,
-     * then call `ack()` ONLY AFTER durable commit succeeds.
-     */
-    async persistAndAck(frame, ack, signal) {
-      signal?.throwIfAborted()
-      const alreadyCommitted = state.seenSequences.has(frame.sequence)
-      const effectiveCursor =
-        frame.cursor !== undefined
-          ? frame.cursor
-          : state.cursor.cursor !== undefined
-            ? Math.max(state.cursor.cursor, frame.sequence)
-            : undefined
-      const prospectiveCursor =
-        effectiveCursor !== undefined
-          ? { stream: frame.stream, afterSequence: frame.sequence, cursor: effectiveCursor }
-          : { stream: frame.stream, afterSequence: frame.sequence }
-
-      if (!alreadyCommitted) {
-        state.messages.push({ sequence: frame.sequence, data: frame.data })
-      }
+    async load(stream) {
       try {
-        await flushAtomic(prospectiveCursor, signal)
-      } catch (err) {
-        if (!alreadyCommitted) state.messages.pop()
-        throw err
+        return JSON.parse(await readFile(path(stream), "utf8"))
+      } catch (error) {
+        // Only a missing file means "start at the beginning". A damaged file must not lose data in silence.
+        if (error.code === "ENOENT") return undefined
+        throw error
       }
-      state.seenSequences.add(frame.sequence)
-      // Durable commit succeeded: now acknowledge in-memory stream position.
-      state.cursor = ack()
-      return state.cursor
     },
-    /** Reset local checkpoint after a full snapshot resync when replay history expired. */
-    async applyFullSnapshot(snapshotCursor, snapshotMessages) {
-      state.messages.length = 0
-      state.seenSequences.clear()
-      for (const item of snapshotMessages) {
-        state.messages.push(item)
-        state.seenSequences.add(item.sequence)
-      }
-      await flushAtomic(snapshotCursor)
-      state.cursor = { ...snapshotCursor }
+    async save(stream, checkpoint) {
+      const target = path(stream)
+      const temporary = `${target}.${process.pid}.tmp`
+      await sync(temporary, "w", JSON.stringify(checkpoint))
+      await beforeRename?.(checkpoint)
+      await rename(temporary, target)
+      // Windows cannot open a folder. NTFS keeps the rename in its own journal.
+      if (process.platform !== "win32") await sync(dir, "r")
     },
   }
 }
@@ -186,12 +111,18 @@ function connectFromReplayBuffer({
   }
 }
 
+/** The state of this example: every message with its sequence. `apply` returns a new array. */
+const initial = () => []
+const apply = (messages, { sequence, data }) => [...messages, { sequence, data }]
+
 export async function runNodeConsumerExample() {
   const workDir = await mkdtemp(join(tmpdir(), "orcs-node-consumer-"))
 
   try {
+    const store = createFileStore(workDir)
+
     // -------------------------------------------------------------------------
-    // 1. Slow durable atomic checkpointing + recoverable transport drops
+    // 1. Durable checkpoints + recoverable transport drops
     // -------------------------------------------------------------------------
     const streamName = "node-assistant"
     const replayBuffer = createReplayBuffer({ stream: streamName, maxFrames: 64 })
@@ -207,12 +138,12 @@ export async function runNodeConsumerExample() {
       replayBuffer.append(syntheticMessages[i], (i + 1) * 100)
     }
 
-    const diskStore = await createAtomicDiskStore(workDir, streamName, 12)
     const diagnostics = []
     const reconnectLog = []
-
-    const stream = readResumableFrames(
-      connectFromReplayBuffer({
+    const committed = []
+    const completed = await consumeDurable({
+      stream: streamName,
+      connect: connectFromReplayBuffer({
         buffer: replayBuffer,
         // Drop mid-frame after 2 frames on attempt 1, and after 2 more frames on attempt 2.
         dropOnAttempt: new Map([
@@ -222,89 +153,76 @@ export async function runNodeConsumerExample() {
         chunkSize: 17,
         overlapFrames: 1,
       }),
-      {
-        cursor: diskStore.cursor(),
-        parse: String,
-        maxReconnects: 5,
-        maxQueuedFrames: 1,
-        maxQueuedBytes: 8192,
-        backoffMs: (attempt) => attempt * 5,
-        onReconnect: (info) => {
-          reconnectLog.push({
-            attempt: info.attempt,
-            afterSequence: info.cursor.afterSequence,
-            delayMs: info.delayMs,
-            classification: classifyStreamError(info.error).kind,
-          })
-        },
-        backpressure: "wait",
-        highWaterMarkFrames: 1,
-        onDiagnostic: (event) => diagnostics.push(event),
+      parse: String,
+      store,
+      initial,
+      apply,
+      saveEveryFrames: 1,
+      maxReconnects: 5,
+      backoffMs: (attempt) => attempt * 5,
+      onReconnect: (info) => {
+        reconnectLog.push({
+          attempt: info.attempt,
+          afterSequence: info.cursor.afterSequence,
+          delayMs: info.delayMs,
+          classification: classifyStreamError(info.error).kind,
+        })
       },
-    )
+      onDiagnostic: (event) => diagnostics.push(event),
+      onState: ({ cursor }, stage) => {
+        if (stage === "committed") committed.push(cursor.afterSequence)
+      },
+    })
 
-    for await (const { frame, ack } of stream) {
-      await diskStore.persistAndAck(frame, ack)
-    }
-
-    const persisted = await diskStore.loadFromDisk()
-    const streamStats = stream.stats()
-    assert.equal(persisted.messages.length, syntheticMessages.length)
+    const persisted = await store.load(streamName)
+    assert.deepEqual(persisted, completed)
     assert.deepEqual(
-      persisted.messages.map((m) => m.data),
-      syntheticMessages,
+      persisted.state,
+      syntheticMessages.map((data, i) => ({ sequence: i + 1, data })),
     )
     assert.equal(persisted.cursor.afterSequence, syntheticMessages.length)
     assert.equal(persisted.cursor.cursor, syntheticMessages.length * 100)
-    assert.equal(streamStats.reconnects, 2)
-    assert.ok(streamStats.duplicatesSuppressed >= 1, "overlap replays suppressed")
-    assert.equal(streamStats.bufferedBytes, 0)
+    assert.deepEqual(reconnectLog.map((entry) => entry.afterSequence), [2, 4])
+    assert.equal(committed.at(-1), syntheticMessages.length)
 
-    // Diagnostics & stats must stay strictly payload-free.
-    const serializedTelemetry = JSON.stringify({ diagnostics, streamStats, reconnectLog })
+    // Diagnostics must stay strictly payload-free.
+    const serializedTelemetry = JSON.stringify({ diagnostics, reconnectLog })
     for (const msg of syntheticMessages) {
       assert.ok(!serializedTelemetry.includes(msg), "payload leaked into diagnostics")
     }
 
     // -------------------------------------------------------------------------
-    // 2. Explicit handling of replay window expiry (resync_required)
+    // 2. The replay window expired: replace the state with a snapshot, then read the tail
     // -------------------------------------------------------------------------
     const expiringStreamName = "node-expiring"
     const smallBuffer = createReplayBuffer({ stream: expiringStreamName, maxFrames: 4 })
     for (let i = 1; i <= 10; i++) {
       smallBuffer.append(`Event #${i}`, i * 10)
     }
-    const staleCursor = { stream: expiringStreamName, afterSequence: 2 }
-    const resyncStore = await createAtomicDiskStore(workDir, expiringStreamName, 4)
-    const expiringStream = readResumableFrames(
-      connectFromReplayBuffer({ buffer: smallBuffer, chunkSize: 32 }),
-      {
-        cursor: staleCursor,
-        parse: String,
-        maxReconnects: 3,
-      },
-    )
-
-    let resyncActionTaken = false
+    await store.save(expiringStreamName, {
+      state: [{ sequence: 1, data: "Event #1" }, { sequence: 2, data: "Event #2" }],
+      cursor: { stream: expiringStreamName, afterSequence: 2 },
+    })
     let resyncClassification = null
-    try {
-      for await (const { ack } of expiringStream) {
-        ack()
-      }
-      assert.fail("Expected replay window expiry error")
-    } catch (error) {
-      resyncClassification = classifyStreamError(error)
-      assert.equal(resyncClassification.kind, "resync_required")
-      assert.equal(resyncClassification.recoverable, false)
-      assert.equal(resyncClassification.resyncRequired, true)
-      assert.equal(expiringStream.stats().reconnects, 0, "resync_required must not retry blindly")
-      // Host recovers by fetching a fresh authoritative snapshot and replacing local checkpoint.
-      await resyncStore.applyFullSnapshot(smallBuffer.latestCursor(), [
-        { sequence: 10, data: "Snapshot state at seq 10" },
-      ])
-      assert.equal((await resyncStore.loadFromDisk()).cursor.afterSequence, 10)
-      resyncActionTaken = true
-    }
+    const resynced = await consumeDurable({
+      stream: expiringStreamName,
+      connect: connectFromReplayBuffer({ buffer: smallBuffer, chunkSize: 32, overlapFrames: 0 }),
+      parse: String,
+      store,
+      initial,
+      apply,
+      snapshot: async (error) => {
+        resyncClassification = classifyStreamError(error)
+        // A real host fetches this from its server. The snapshot covers sequences 1 to 8.
+        return {
+          state: [{ sequence: 8, data: "Snapshot state at seq 8" }],
+          cursor: { stream: expiringStreamName, afterSequence: 8, cursor: 80 },
+        }
+      },
+    })
+    assert.equal(resyncClassification.kind, "resync_required")
+    assert.deepEqual(resynced.state.map((m) => m.sequence), [8, 9, 10])
+    assert.deepEqual(await store.load(expiringStreamName), resynced)
 
     // -------------------------------------------------------------------------
     // 3. Explicit handling of fatal protocol error (never retried)
@@ -338,79 +256,55 @@ export async function runNodeConsumerExample() {
     }
 
     // -------------------------------------------------------------------------
-    // 4. Mid-stream user cancellation via AbortController + clean resume from disk
+    // 4. User cancellation via AbortController + clean resume from disk
     // -------------------------------------------------------------------------
     const cancelStreamName = "node-cancel"
     const cancelBuffer = createReplayBuffer({ stream: cancelStreamName, maxFrames: 32 })
     for (let i = 1; i <= 5; i++) {
       cancelBuffer.append(`Chunk ${i} 🌧️`, i * 5)
     }
-    const cancelStore = await createAtomicDiskStore(workDir, cancelStreamName, 25)
     const abortController = new AbortController()
     const userStopReason = new Error("User pressed Ctrl+C")
-
-    const cancelReader = readResumableFrames(
-      connectFromReplayBuffer({ buffer: cancelBuffer, chunkSize: 16 }),
-      {
-        cursor: cancelStore.cursor(),
-        parse: String,
-        maxReconnects: 3,
+    const cancelOptions = {
+      stream: cancelStreamName,
+      connect: connectFromReplayBuffer({ buffer: cancelBuffer, chunkSize: 16 }),
+      parse: String,
+      store,
+      initial,
+      apply,
+      saveEveryFrames: 1,
+    }
+    await assert.rejects(
+      consumeDurable({
+        ...cancelOptions,
         signal: abortController.signal,
-      },
+        onState: ({ cursor }, stage) => {
+          if (stage === "committed" && cursor.afterSequence >= 2) abortController.abort(userStopReason)
+        },
+      }),
+      (error) => error === userStopReason,
     )
+    const diskAfterCancel = await store.load(cancelStreamName)
+    assert.ok(diskAfterCancel.cursor.afterSequence >= 2)
+    assert.equal(diskAfterCancel.state.length, diskAfterCancel.cursor.afterSequence)
 
-    let caughtCancel = null
-    try {
-      for await (const { frame, ack } of cancelReader) {
-        if (frame.sequence === 3) {
-          setTimeout(() => abortController.abort(userStopReason), 8)
-        }
-        await cancelStore.persistAndAck(frame, ack, abortController.signal)
-      }
-    } catch (error) {
-      caughtCancel = error
-    }
-
-    assert.equal(caughtCancel, userStopReason)
-    assert.equal(classifyStreamError(caughtCancel, abortController.signal).kind, "aborted")
-    assert.equal(cancelReader.stats().reconnects, 0)
-    assert.equal(cancelReader.stats().bufferedBytes, 0)
-
-    const diskAfterCancel = await cancelStore.loadFromDisk()
-    assert.equal(diskAfterCancel.cursor.afterSequence, 2, "unacked frame 3 was not persisted")
-    assert.equal(diskAfterCancel.messages.length, 2)
-
-    // Resume from persisted disk checkpoint with a fresh AbortController.
-    const resumedReader = readResumableFrames(
-      connectFromReplayBuffer({ buffer: cancelBuffer, chunkSize: 16, overlapFrames: 1 }),
-      {
-        cursor: diskAfterCancel.cursor,
-        parse: String,
-        maxReconnects: 2,
-      },
-    )
-    for await (const { frame, ack } of resumedReader) {
-      await cancelStore.persistAndAck(frame, ack)
-    }
-    const diskAfterResume = await cancelStore.loadFromDisk()
+    // The same call resumes from the file.
+    const diskAfterResume = await consumeDurable(cancelOptions)
     assert.equal(diskAfterResume.cursor.afterSequence, 5)
-    assert.equal(diskAfterResume.messages.length, 5)
+    assert.deepEqual(diskAfterResume.state.map((m) => m.sequence), [1, 2, 3, 4, 5])
 
     return {
       example: "node-async-consumer",
-      enhancedApiDetected: true,
       durableReconnect: {
-        committedCount: persisted.messages.length,
+        committedCount: persisted.state.length,
         finalCursor: persisted.cursor,
         reconnectLog,
-        stats: streamStats,
         diagnosticEventTypes: diagnostics.map((e) => e.type),
       },
       errorHandling: {
         resyncRequired: {
           classification: resyncClassification,
-          resyncActionTaken,
-          reconnectsAttempted: expiringStream.stats().reconnects,
+          sequencesAfterSnapshot: resynced.state.map((m) => m.sequence),
         },
         fatalProtocol: {
           classification: protocolClassification,
@@ -421,7 +315,7 @@ export async function runNodeConsumerExample() {
       cancellationAndResume: {
         durableCursorAtCancel: diskAfterCancel.cursor,
         durableCursorAfterResume: diskAfterResume.cursor,
-        finalMessageCount: diskAfterResume.messages.length,
+        finalMessageCount: diskAfterResume.state.length,
       },
     }
   } finally {

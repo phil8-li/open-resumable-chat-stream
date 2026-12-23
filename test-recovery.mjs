@@ -1,11 +1,117 @@
-import test from "node:test"
 import assert from "node:assert/strict"
-import { ChatProtocolError, ReplayWindowExpiredError } from "./dist/index.js"
+import { spawn } from "node:child_process"
+import { getEventListeners } from "node:events"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import test, { mock } from "node:test"
+import { fileURLToPath } from "node:url"
+import {
+  ChatProtocolError, consumeDurable, createMemoryTransport, createRetry, isRecoverableStreamError,
+  longRunning, reader, readFrames, readResumableFrames, ReplayWindowExpiredError, StreamInterruptedError,
+} from "./dist/index.js"
 import { advance, checkFrame, createLane, dropHeld, HELD, laneCheckpoint, laneCursor, payloadOf } from "./dist/lane.js"
+import { createFileStore } from "./examples/node-async-consumer.mjs"
 
 const MB = 8 * 1024 * 1024
 const at = (afterSequence, extra) => ({ stream: "s", afterSequence, ...extra })
 const code = expected => error => error instanceof ChatProtocolError && error.code === expected
+
+const timed = { timeout: 20_000 }
+const text = new TextEncoder()
+const line = (sequence, data, extra = {}) => text.encode(JSON.stringify({ stream: "s", sequence, ...extra, data }) + "\n")
+const options = { cursor: at(0), parse: value => value }
+const turns = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise(resolve => setImmediate(resolve)) }
+const interrupted = expected => error => error instanceof StreamInterruptedError && error.code === expected && isRecoverableStreamError(error)
+/** Retries at once, and records what the reader reports. */
+function instant() {
+  const calls = []
+  return { calls, next: error => { calls.push(error.code ?? error.message); return 0 }, progress: fresh => { calls.push(fresh) } }
+}
+async function collect(stream, seen = []) {
+  for await (const { frame, ack } of stream) {
+    seen.push(frame.data)
+    ack()
+  }
+  return seen
+}
+/** A seeded generator, so a failure can be repeated. */
+function seeded(seed) {
+  return () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed / 2 ** 32
+  }
+}
+function virtualClock(t) {
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 0 })
+  t.after(() => mock.timers.reset())
+  return async (ms, step = 1000) => {
+    for (let passed = 0; passed < ms; passed += step) {
+      mock.timers.tick(step)
+      await turns(4)
+    }
+  }
+}
+/** An iterator that yields the given chunks and then runs `tail`. */
+function source(chunks, tail = () => ({ done: true }), close = async () => ({ done: true })) {
+  let i = 0
+  return { [Symbol.asyncIterator]: () => ({ next: async () => i < chunks.length ? { done: false, value: chunks[i++] } : tail(), return: close }) }
+}
+/** The lines of one value, cut into `count` parts from sequence `first`. */
+function partsOf(value, count, first, last = {}) {
+  const json = JSON.stringify(value), size = Math.ceil(json.length / count)
+  return Array.from({ length: count }, (_, i) => text.encode(JSON.stringify({
+    stream: "s", sequence: first + i, ...(i === count - 1 && last), part: i + 1, parts: count, text: json.slice(i * size, (i + 1) * size),
+  }) + "\n"))
+}
+
+/** Keeps every save, and can be slow. */
+function memoryStore(first, saveMs = 0) {
+  const saves = []
+  let busy = 0
+  return {
+    saves,
+    async load() { return saves.at(-1) ?? first },
+    async save(stream, checkpoint) {
+      assert.equal(++busy, 1, "two saves at once")
+      const copy = structuredClone(checkpoint)
+      await new Promise(resolve => setTimeout(resolve, saveMs))
+      busy--
+      saves.push(copy)
+    },
+  }
+}
+const durable = (store, extra) => ({
+  stream: "s", store, parse: value => value, initial: () => [], apply: (state, frame) => [...state, frame.data],
+  completion: "end", retry: createRetry({ firstDelayMs: 0, baseDelayMs: 1, maxDelayMs: 2 }), ...extra,
+})
+const numbers = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i)
+/** Serves 1..total with an end, and cuts each connection after `every` frames. */
+const cutting = (total, every, extra) => async function* ({ afterSequence }) {
+  if (afterSequence === total) return yield line(total, total, { ...extra, end: "completed" })
+  for (let s = afterSequence + 1; s <= total; s++) {
+    yield line(s, s, { ...extra, ...(s === total && { end: "completed" }) })
+    if (s % every === 0 && s < total) throw new Error("cut")
+  }
+}
+
+/** Runs in its own process, reads 60 events and kills itself at a point of the consumer. */
+async function crashChild({ dir, point, sequence }) {
+  const die = (at, now) => { if (at === point && now === sequence) process.kill(process.pid, "SIGKILL") }
+  const store = createFileStore(dir, { beforeRename: ({ cursor }) => { if (cursor.afterSequence >= sequence) die("during save", sequence) } })
+  await consumeDurable(durable(store, {
+    connect: cutting(60, 7, { epoch: "a" }), saveEveryFrames: 4, saveEveryMs: 5,
+    apply(state, frame) { die("before apply", frame.sequence); return [...state, frame.data] },
+    onState({ cursor }, stage) {
+      if (stage === "applied") die("after apply", cursor.afterSequence)
+      else if (cursor.afterSequence >= sequence) die("after save", sequence)
+    },
+  }))
+  process.exit(0)
+}
+
+// The crash tests start this file again as a process that kills itself.
+if (process.env.RECOVERY_CRASH) await crashChild(JSON.parse(process.env.RECOVERY_CRASH))
 
 // --- Lane rules: one state machine for every reader ---
 
@@ -96,4 +202,602 @@ test("lane: the parts of one value share one byte limit", () => {
   const early = createLane(at(0))
   assert.throws(() => take(early, part(1, 101), 100), code("FRAME_BYTE_LIMIT"))
   assert.equal(early.held, undefined)
+})
+
+// --- Run identity ---
+
+test("R01 a restart asks for a snapshot, whether the new run is longer or shorter than the cursor", async () => {
+  const runB = length => Array.from({ length }, (_, i) => line(i + 1, `new${i + 1}`, { epoch: "b" }))
+  for (const length of [2, 3, 6]) {
+    for (const overlap of [0, 3]) {
+      // A server that only compares numbers, as every 0.1.0 server does.
+      const connect = ({ afterSequence }) => source(runB(length).slice(Math.max(0, afterSequence - overlap)))
+      const stream = readResumableFrames(connect, { ...options, cursor: at(3, { epoch: "a" }) })
+      const seen = []
+      if (length - 3 + overlap > 0) {
+        await assert.rejects(collect(stream, seen), error => error instanceof ReplayWindowExpiredError && error.reason === "epoch" && error.epoch === "b")
+        assert.equal(stream.stats().resyncRequired, 1)
+      }
+      assert.deepEqual(seen, [])
+    }
+  }
+  // A server that knows its epoch refuses the cursor itself.
+  const frames = [1, 2, 3, 4].map(sequence => ({ stream: "s", sequence, data: sequence }))
+  const { connect } = createMemoryTransport({ frames, epoch: "b" })
+  await assert.rejects(readResumableFrames(connect, { ...options, cursor: at(1, { epoch: "a" }) }).next(), error => error.reason === "epoch")
+})
+
+test("R01 the first epoch goes into the checkpoint, and losing it asks for a snapshot", async () => {
+  const stream = readFrames(source([line(1, "a", { epoch: "x", cursor: 7 }), line(2, "b", { epoch: "x" }), line(3, "c")]), options)
+  const first = (await stream.next()).value
+  assert.deepEqual(first.frame, { stream: "s", sequence: 1, cursor: 7, epoch: "x", data: "a" })
+  assert.deepEqual(first.ack(), at(1, { cursor: 7, epoch: "x" }))
+  assert.deepEqual((await stream.next()).value.ack(), at(2, { cursor: 7, epoch: "x" }))
+  await assert.rejects(stream.next(), error => error.reason === "epoch" && error.epoch === undefined)
+
+  const sync = reader(at(1, { epoch: "a" }), String)
+  assert.throws(() => sync.push(line(2, "b", { epoch: "b" }), () => {}), error => error.reason === "epoch")
+  assert.deepEqual(sync.cursor(), at(1, { epoch: "a" }))
+})
+
+test("onResync replaces the state, continues without a delay and refuses a snapshot that expires at once", timed, async () => {
+  const asked = [], events = []
+  let state = ["old1", "old2", "old3"]
+  const stream = readResumableFrames(cursor => {
+    asked.push(cursor)
+    return source([line(cursor.epoch === "b" ? 5 : 4, "new", { epoch: "b" })])
+  }, {
+    ...options, cursor: at(3, { epoch: "a" }), backoffMs: () => assert.fail("no delay for a resync"), maxQueuedFrames: 4,
+    onDiagnostic: event => events.push(event.type),
+    onResync(error) {
+      assert.equal(error.reason, "epoch")
+      state = ["snapshot"]
+      return at(4, { epoch: "b" })
+    },
+  })
+  for await (const { frame, ack } of stream) { state.push(frame.data); ack() }
+  assert.deepEqual(state, ["snapshot", "new"])
+  assert.deepEqual(asked, [at(3, { epoch: "a" }), at(4, { epoch: "b" })])
+  assert.deepEqual(events, ["resync_required"])
+  assert.equal(stream.stats().resyncRequired, 1)
+
+  let snapshots = 0
+  const useless = readResumableFrames(() => source([line(9, "x", { epoch: "c" })]), {
+    ...options, cursor: at(3, { epoch: "a" }), onResync: () => { snapshots++; return at(4, { epoch: "b" }) },
+  })
+  await assert.rejects(useless.next(), error => error.reason === "epoch")
+  assert.equal(snapshots, 1)
+  await assert.rejects(readResumableFrames(() => source([line(9, "x", { epoch: "c" })]), {
+    ...options, cursor: at(3, { epoch: "a" }), onResync: () => ({ stream: "other", afterSequence: 0 }),
+  }).next(), code("INVALID_CURSOR"))
+})
+
+test("a resync voids open deliveries, and a snapshot that fails follows the retry policy", timed, async () => {
+  let connections = 0, snapshots = 0
+  const stream = readResumableFrames(({ afterSequence, epoch }) => {
+    connections++
+    if (epoch === "b") return source([line(afterSequence + 1, "tail", { epoch, end: "completed" })])
+    return source([line(1, "old", { epoch: "a" }), line(1, "new", { epoch: "b" })])
+  }, {
+    ...options, completion: "end", retry: instant(), keepDeliveries: true, maxQueuedFrames: 4,
+    async onResync(error, signal) {
+      assert.equal(signal.aborted, false)
+      if (++snapshots < 3) throw new TypeError("fetch failed")
+      return at(7, { epoch: "b" })
+    },
+  })
+  const old = (await stream.next()).value
+  const tail = (await stream.next()).value
+  assert.throws(old.ack, code("INVALID_ACK"))
+  assert.deepEqual(tail.ack(), at(8, { epoch: "b" }))
+  assert.equal((await stream.next()).done, true)
+  assert.deepEqual([snapshots, connections, stream.stats().queuedFrames], [3, 4, 0])
+})
+
+// --- Retry ---
+
+test("R02 1,000 drops with progress between them do not use up the retries", timed, async () => {
+  const retry = createRetry({ firstDelayMs: 0, baseDelayMs: 0 })
+  let connections = 0
+  const stream = readResumableFrames(async function* ({ afterSequence }) {
+    connections++
+    yield line(afterSequence + 1, afterSequence + 1, afterSequence === 1000 && { end: "completed" })
+    if (afterSequence < 1000) throw new Error("socket closed")
+  }, { ...options, completion: "end", retry })
+  assert.equal((await collect(stream)).length, 1001)
+  assert.equal(connections, 1001)
+  await collect(readResumableFrames(async function* ({ afterSequence }) {
+    yield line(afterSequence + 1, 1)
+    if (afterSequence < 20) throw new Error("socket closed")
+  }, { ...options, maxReconnects: Infinity }))
+})
+
+test("R03 1,000 clients spread their reconnects over an outage", timed, async t => {
+  const tick = virtualClock(t)
+  const arrivals = new Map(), random = seeded(3)
+  let recovered = 0
+  for (let i = 0; i < 1000; i++) {
+    let started = false
+    void collect(readResumableFrames(async function* () {
+      if (!started) { started = true; throw new Error("down") }
+      const now = Date.now()
+      arrivals.set(now, (arrivals.get(now) ?? 0) + 1)
+      if (now < 2000) throw new Error("down")
+      yield line(1, "x", { end: "completed" })
+    }, { ...options, completion: "end", retry: createRetry({ random }) })).then(() => { recovered++ })
+  }
+  await turns()
+  await tick(50, 1)
+  await tick(40_000, 10)
+  assert.equal(recovered, 1000)
+  assert.ok(Math.max(...arrivals.values()) <= 100, `${Math.max(...arrivals.values())} connects in one tick`)
+})
+
+test("createRetry: growing full jitter, Retry-After, progress and a clock that ignores sleep", () => {
+  let now = 0
+  const retry = createRetry({ random: () => 1, now: () => now })
+  const steps = n => Array.from({ length: n }, () => retry.next(new Error("down")))
+  assert.deepEqual(steps(9), [20, 500, 1000, 2000, 4000, 8000, 16_000, 30_000, 30_000])
+  retry.progress(false)
+  assert.deepEqual(steps(1), [30_000])
+  retry.progress(true)
+  assert.deepEqual(steps(2), [20, 500])
+  assert.equal(retry.next({ retryAfterMs: 90_000 }), 90_020)
+  for (const retryAfterMs of [-1, NaN, Infinity, "5"]) assert.equal(typeof retry.next({ retryAfterMs }), "number")
+
+  retry.progress(true)
+  let awake = 0
+  retry.next()
+  now += 2 * 3_600_000 // the lid was closed
+  assert.notEqual(retry.next(), undefined)
+  for (; retry.next() !== undefined; awake++) now += 30_000
+  assert.ok(awake >= 115 && awake <= 120, `${awake} steps of 30 s`)
+
+  const never = createRetry({ giveUpAfterMs: Infinity, now: () => (now += 1e9) })
+  for (let i = 0; i < 2000; i++) assert.ok(never.next() <= 30_000)
+  for (const bad of [{ firstDelayMs: -1 }, { maxDelayMs: Infinity }, { baseDelayMs: NaN }, { giveUpAfterMs: "1" }, { random: 1 }, { wait: 1 }]) {
+    assert.throws(() => createRetry(bad), code("INVALID_OPTIONS"))
+  }
+})
+
+test("retry replaces the numeric options, reports progress and may wait on its own", timed, async () => {
+  for (const [bad, message] of [
+    [{ retry: instant(), maxReconnects: 1 }, /retry.*maxReconnects.*backoffMs/],
+    [{ retry: instant(), backoffMs: 0 }, /retry.*maxReconnects.*backoffMs/],
+    [{ retry: { next() {} } }, /retry policy/], [{ retry: null }, /retry policy/],
+    [{ completion: "eol" }, /completion/], [{ idleTimeoutMs: 0 }, /idleTimeoutMs/], [{ connectTimeoutMs: Infinity }, /connectTimeoutMs/],
+    [{ closeTimeoutMs: -1 }, /closeTimeoutMs/], [{ onResync: 1 }, /onResync/], [{ maxReconnects: -Infinity }, /maxReconnects/],
+  ]) {
+    await assert.rejects(readResumableFrames(() => assert.fail("must not connect"), { ...options, ...bad }).next(),
+      error => code("INVALID_OPTIONS")(error) && message.test(error.message))
+  }
+  const calls = [], waits = []
+  let connections = 0
+  const stream = readResumableFrames(async function* ({ afterSequence }) {
+    if (++connections === 2) throw new Error("refused")
+    if (connections === 3) { yield text.encode("\n"); throw new Error("heartbeat only") }
+    yield new Uint8Array(0)
+    yield line(afterSequence + 1, connections)
+    if (connections === 1) throw new Error("cut")
+  }, {
+    ...options,
+    retry: {
+      next(error) { calls.push(error.message); return 5 }, progress(fresh) { calls.push(fresh) },
+      async wait(ms, signal) { waits.push(ms, signal.aborted) },
+    },
+  })
+  assert.deepEqual(await collect(stream), [1, 4])
+  assert.deepEqual(calls, [false, true, "cut", "refused", false, "heartbeat only", false, true])
+  assert.deepEqual(waits, [5, false, 5, false, 5, false])
+
+  const cause = new Error("last")
+  const gaveUp = readResumableFrames(() => { throw cause }, { ...options, retry: { next() {}, progress() {} } })
+  await assert.rejects(gaveUp.next(), error => error === cause)
+  assert.equal(gaveUp.stats().reconnects, 0)
+  // A mistake in the host is not an outage, so it is not retried.
+  const bug = new Error("bug in progress()")
+  await assert.rejects(readResumableFrames(() => source([line(1, 1)]), { ...options, retry: { next: () => assert.fail(), progress() { throw bug } } }).next(), error => error === bug)
+  await assert.rejects(readResumableFrames(() => [], { ...options, maxReconnects: Infinity }).next(), code("INVALID_OPTIONS"))
+})
+
+// --- Completion ---
+
+test("R04 a clean close is complete only with an end", timed, async () => {
+  const lines = [1, 2, 3].map(i => line(i, i, i === 3 && { end: "completed" }))
+  const parts = partsOf({ big: "雨".repeat(40) }, 4, 4, { end: "failed" })
+  const all = Buffer.concat(lines), whole = Buffer.concat([line(1, 1), line(2, 2), line(3, 3), ...parts])
+  for (const [log, count, end] of [[all, 3, "completed"], [whole, 4, "failed"]]) {
+    for (let cut = 0; cut <= log.length; cut++) {
+      const single = readFrames(source([log.subarray(0, cut)]), { ...options, completion: "end" })
+      const seen = []
+      if (cut < log.length) await assert.rejects(collect(single, seen), interrupted("STREAM_INCOMPLETE"))
+      else await collect(single, seen)
+      assert.deepEqual([seen.length === count, single.ended()], [cut === log.length, cut === log.length ? end : undefined])
+    }
+    // The same cuts with reconnects: nothing is missing, nothing repeats.
+    for (let cut = 1; cut < log.length; cut += 7) {
+      let connections = 0
+      const offsets = [0]
+      log.forEach((byte, i) => { if (byte === 10) offsets.push(i + 1) })
+      const stream = readResumableFrames(({ afterSequence }) => source([log.subarray(offsets[afterSequence], ++connections === 1 ? cut : undefined)]),
+        { ...options, completion: "end" })
+      assert.equal((await collect(stream)).length, count)
+      assert.deepEqual([connections, stream.stats().reconnects, stream.stats().bufferedBytes], [2, 1, 0])
+    }
+  }
+})
+
+test("R04 an end finishes the stream while the connection stays open, also for a client that resumes at the end", timed, async () => {
+  for (const completion of ["eof", "end"]) {
+    let closed = 0
+    const open = chunks => source(chunks, () => new Promise(() => {}), async () => { closed++; throw new Error("a late close error is not a stream error") })
+    const last = line(2, "b", { end: "cancelled", epoch: "a" })
+    const stream = readFrames(open([Buffer.concat([line(1, "a", { epoch: "a" }), last, line(3, "after")])]), { ...options, completion })
+    assert.deepEqual(await collect(stream), ["a", "b"])
+    const resumed = readFrames(open([last]), { ...options, completion, cursor: at(2, { epoch: "a" }) })
+    assert.deepEqual(await collect(resumed), [])
+    assert.deepEqual([closed, stream.ended(), resumed.ended(), resumed.stats().duplicatesSuppressed], [2, "cancelled", "cancelled", 1])
+  }
+  // A value that arrived in part is never "complete", also with the old rule.
+  await assert.rejects(collect(readFrames(source(partsOf("abc", 2, 1).slice(0, 1)), options)), interrupted("STREAM_INCOMPLETE"))
+  const sync = reader(at(0), String)
+  sync.push(partsOf("abc", 2, 1)[0], () => assert.fail())
+  assert.deepEqual(sync.cursor(), at(0))
+  assert.throws(() => sync.finish(() => {}), interrupted("STREAM_INCOMPLETE"))
+})
+
+// --- Silence and stuck sockets ---
+
+test("R05 a silent connection is replaced, and a slow consumer does not count as silence", timed, async t => {
+  const tick = virtualClock(t)
+  const frames = [1, 2, 3].map(sequence => ({ stream: "s", sequence, data: sequence, ...(sequence === 3 && { end: "completed" }) }))
+  const transport = createMemoryTransport({ frames, epoch: "a", faults: [{ type: "silence", stream: "s", sequence: 2 }] })
+  const signals = []
+  const stream = readResumableFrames((cursor, signal) => { signals.push(signal); return transport.connect(cursor, signal) },
+    { ...options, ...longRunning({ random: () => 1 }) })
+  const seen = []
+  const run = (async () => {
+    for await (const { frame, ack } of stream) {
+      seen.push([Date.now(), frame.data])
+      if (frame.sequence === 1) await new Promise(resolve => setTimeout(resolve, 600_000))
+      ack()
+    }
+  })()
+  await turns()
+  await tick(1_800_000)
+  await run
+  // The consumer held the reader for 600 s. The 45 s start after that.
+  assert.deepEqual(seen.map(([, data]) => data), [1, 2, 3])
+  assert.ok(seen[1][0] >= 645_000 && seen[1][0] <= 650_000, `recovered at ${seen[1][0]} ms`)
+  assert.deepEqual([signals.length, signals.every(signal => signal.aborted), stream.stats().recoverableErrors], [2, true, 1])
+})
+
+test("R05 heartbeats keep a quiet connection, and empty chunks do not", timed, async t => {
+  const tick = virtualClock(t)
+  let connections = 0
+  const beat = (bytes, count) => {
+    let sent = 0
+    return source([], () => new Promise(resolve => {
+      if (sent++ < count) setTimeout(resolve, 30_000, { done: false, value: bytes })
+    }))
+  }
+  const quiet = readResumableFrames(() => { connections++; return beat(text.encode("\n"), 40) }, { ...options, idleTimeoutMs: 45_000, maxReconnects: 0 })
+  const failed = assert.rejects(quiet.next(), interrupted("IDLE_TIMEOUT"))
+  await tick(40 * 30_000 + 44_000)
+  assert.equal(quiet.stats().recoverableErrors, 0)
+  await tick(3000)
+  await failed
+  const empty = readFrames(beat(new Uint8Array(0), 40), { ...options, idleTimeoutMs: 45_000 })
+  const started = Date.now()
+  const rejected = assert.rejects(empty.next(), interrupted("IDLE_TIMEOUT"))
+  await tick(46_000)
+  await rejected
+  assert.equal(Date.now() - started, 46_000)
+  assert.equal(connections, 1)
+})
+
+test("a connect that hangs is replaced, and its late connection is closed", timed, async t => {
+  const tick = virtualClock(t)
+  let connections = 0, late, closed = 0
+  const stream = readResumableFrames(async () => {
+    if (++connections === 1) return new Promise(resolve => { late = resolve })
+    return source([line(1, "x", { end: "completed" })])
+  }, { ...options, ...longRunning() })
+  const run = collect(stream)
+  await turns()
+  await tick(16_000)
+  assert.deepEqual(await run, ["x"])
+  late(source([], undefined, async () => { closed++ }))
+  await turns()
+  assert.deepEqual([connections, closed], [2, 1])
+})
+
+test("R06 a close that never settles delays neither recovery nor break for long", timed, async () => {
+  for (const closeTimeoutMs of [undefined, 40]) {
+    let connections = 0
+    const never = () => new Promise(() => {})
+    const stream = readResumableFrames(() => ++connections === 1
+      ? source([line(1, 1)], () => { throw new Error("reset") }, never)
+      : source([line(2, 2), line(3, 3)], never, never), { ...options, closeTimeoutMs })
+    const start = performance.now(), times = []
+    for await (const { frame, ack } of stream) {
+      times.push(performance.now() - start)
+      ack()
+      if (frame.sequence === 2) break
+    }
+    const total = performance.now() - start, limit = closeTimeoutMs ?? 500
+    assert.ok(times[1] >= limit - 5, `${times[1]} ms`)
+    assert.ok(total >= 2 * limit - 10 && total < 2 * limit + 2000, `${total} ms`)
+    assert.equal(connections, 2)
+  }
+})
+
+test("without the new options connect gets the host's own signal; with them one signal per connection", timed, async () => {
+  const { signal } = new AbortController()
+  const seen = []
+  const connect = (_, given) => { seen.push(given); return source([line(1, 1, { end: "completed" })]) }
+  await collect(readResumableFrames(connect, { ...options, signal }))
+  await collect(readResumableFrames(connect, options))
+  await collect(readResumableFrames(connect, { ...options, signal, idleTimeoutMs: 1000 }))
+  assert.equal(seen[0], signal)
+  assert.equal(seen[1], undefined)
+  assert.ok(seen[2] instanceof AbortSignal && seen[2] !== signal && seen[2].aborted)
+
+  // A healthy source closes before our own abort, so leaving the loop is not an error.
+  const controller = new AbortController()
+  let own
+  const body = (_, given) => { own = given; return new ReadableStream({ start(c) { given.addEventListener("abort", () => c.error(given.reason)); c.enqueue(line(1, 1)) } }) }
+  for await (const { ack } of readResumableFrames(body, { ...options, signal: controller.signal, idleTimeoutMs: 1000 })) { ack(); break }
+  assert.equal(own.aborted, true)
+  const reason = new Error("stop")
+  const stopped = readResumableFrames(body, { ...options, signal: controller.signal, idleTimeoutMs: 1000 })
+  ;(await stopped.next()).value.ack()
+  const pull = stopped.next()
+  await turns(1)
+  controller.abort(reason)
+  await assert.rejects(pull, error => error === reason)
+  assert.equal(own.reason, reason)
+})
+
+// --- Open deliveries ---
+
+test("R07 eight open deliveries survive a reconnect and nothing repeats", timed, async () => {
+  const asked = []
+  const stream = readResumableFrames(async function* ({ afterSequence }) {
+    asked.push(afterSequence)
+    for (let s = afterSequence + 1; s <= 20; s++) {
+      yield line(s, s, { epoch: "a" })
+      if (s % 5 === 0 && s < 20) throw new Error("socket closed")
+    }
+  }, { ...options, maxQueuedFrames: 8, backpressure: "wait", keepDeliveries: true, retry: instant() })
+  const seen = [], open = []
+  for await (const delivery of stream) {
+    seen.push(delivery.frame.data)
+    open.push(delivery)
+    if (open.length === 8) for (const { ack } of open.splice(0)) ack()
+  }
+  assert.deepEqual(seen, Array.from({ length: 20 }, (_, i) => i + 1))
+  assert.deepEqual(asked, [0, 5, 10, 15])
+  // The last batch is still open after the normal end, and it can still be acknowledged.
+  assert.deepEqual([open.length, stream.stats().queuedFrames], [4, 4])
+  assert.throws(open[1].ack, code("INVALID_ACK"))
+  assert.deepEqual(open.map(({ ack }) => ack().afterSequence), [17, 18, 19, 20])
+  assert.deepEqual([stream.stats().queuedFrames, stream.stats().queuedBytes], [0, 0])
+})
+
+test("R15 a delivery shows its checkpoint before ack", async () => {
+  const wire = [line(1, 1, { cursor: 10 }), line(2, 2), line(3, 3, { cursor: 30, epoch: "a" })]
+  for await (const delivery of readFrames(source(wire), options)) {
+    const { ack } = delivery
+    const { cursor } = delivery
+    assert.deepEqual(Object.keys(delivery), ["frame", "ack"])
+    delivery.frame.sequence = 99
+    delivery.cursor.afterSequence = 99
+    assert.deepEqual(delivery.cursor, cursor)
+    assert.deepEqual(ack(), cursor)
+    assert.deepEqual(ack(), delivery.cursor)
+  }
+  const twice = readFrames(source(wire), { ...options, maxQueuedFrames: 2 })
+  await twice.next()
+  const second = (await twice.next()).value
+  assert.deepEqual(second.cursor, at(2, { cursor: 10 }))
+  assert.throws(second.ack, code("INVALID_ACK"))
+  await twice.return()
+  assert.deepEqual(second.cursor, at(2, { cursor: 10 }))
+})
+
+test("R17 one outage with several attempts is one recovery time", timed, async () => {
+  let connections = 0
+  const events = []
+  const stream = readResumableFrames(async function* () {
+    if (++connections <= 4) throw new Error("down")
+    yield line(1, 1)
+  }, { ...options, maxReconnects: 5, backoffMs: 25, onDiagnostic: event => events.push(event) })
+  await collect(stream)
+  const { lastRecoveryMs, maxRecoveryMs, totalRecoveryMs } = stream.stats()
+  assert.ok(lastRecoveryMs >= 95, `${lastRecoveryMs} ms`)
+  assert.deepEqual([maxRecoveryMs, totalRecoveryMs], [lastRecoveryMs, lastRecoveryMs])
+  assert.equal(events.filter(event => event.type === "reconnect_succeeded").length, 1)
+})
+
+// --- Values in parts ---
+
+test("R18 a value in 360 parts with a cut after every part is one delivery and one checkpoint", timed, async () => {
+  const value = { rows: Array.from({ length: 500 }, (_, i) => [i, "雨 🌍", `"q${i}"`]) }
+  const lines = [line(1, "before"), ...partsOf(value, 360, 2, { cursor: 900 }), line(362, "after", { end: "completed" })]
+  let sent = 0, connections = 0
+  const stream = readResumableFrames(async function* ({ afterSequence }) {
+    connections++
+    sent += lines[afterSequence].length
+    yield lines[afterSequence]
+    if (afterSequence < 361) { yield lines[afterSequence + 1].subarray(0, 9); throw new Error("cut") }
+  }, { ...options, completion: "end", keepDeliveries: true, retry: instant() })
+  const cursors = []
+  for await (const { frame, cursor, ack } of stream) {
+    if (frame.sequence === 361) assert.deepEqual(frame.data, value)
+    cursors.push(cursor)
+    ack()
+  }
+  assert.deepEqual(cursors, [at(1), at(361, { cursor: 900 }), at(362, { cursor: 900 })])
+  assert.deepEqual([connections, sent], [362, Buffer.concat(lines).length])
+  assert.equal(stream.stats().framesDelivered, 3)
+})
+
+test("R18 without keepDeliveries, or after a crash, the value starts again", timed, async () => {
+  const value = "0123456789".repeat(20), lines = partsOf(value, 10, 1, { end: "completed" })
+  const asked = []
+  let connections = 0
+  const connect = async function* ({ afterSequence }) {
+    asked.push(afterSequence)
+    yield Buffer.concat(lines.slice(afterSequence, ++connections === 1 ? 6 : undefined))
+    if (connections === 1) throw new Error("cut")
+  }
+  const stream = readResumableFrames(connect, options)
+  assert.deepEqual(await collect(stream), [value])
+  assert.deepEqual(asked, [0, 0])
+
+  const half = readFrames(source([Buffer.concat(lines.slice(0, 6))], () => new Promise(() => {})), options)
+  void half.next()
+  await turns(2)
+  assert.ok(half.stats().bufferedBytes > 100)
+  await half.return()
+  assert.equal(half.stats().bufferedBytes, 0)
+  await assert.rejects(readFrames(source(lines), { ...options, maxQueuedBytes: 300 }).next(), code("QUEUE_BYTE_LIMIT"))
+  await assert.rejects(readFrames(source(lines), { ...options, maxBytes: 300 }).next(), code("FRAME_BYTE_LIMIT"))
+  const bad = lines.map(bytes => bytes.slice())
+  bad[9][bad[9].lastIndexOf(34) - 1] = 48
+  await assert.rejects(readFrames(source(bad), options).next(), code("INVALID_JSON"))
+})
+
+test("a notice on the wire is an expiry or a refusal, only for this stream", async () => {
+  const notice = extra => text.encode(JSON.stringify({ stream: "s", notice: "expired", reason: "ahead", requested: 9, earliest: 1, latest: 6, epoch: "b", ...extra }) + "\n")
+  const next = chunk => readFrames(source([chunk]), options).next()
+  await assert.rejects(next(notice()), error => {
+    assert.ok(error instanceof ReplayWindowExpiredError)
+    assert.deepEqual([error.reason, error.requestedAfterSequence, error.earliestSequence, error.latestSequence, error.epoch], ["ahead", 9, 1, 6, "b"])
+    return true
+  })
+  await assert.rejects(next(notice({ notice: "refused" })), code("REQUEST_REJECTED"))
+  await assert.rejects(next(notice({ stream: "t" })), code("WRONG_STREAM"))
+})
+
+test("10,000 reconnects leave no listener on the host's signal and no timer", { timeout: 60_000 }, async () => {
+  const { signal } = new AbortController()
+  const timers = () => process.getActiveResourcesInfo().filter(name => name === "Timeout").length
+  const before = timers()
+  let most = 0
+  const stream = readResumableFrames(async function* ({ afterSequence }) {
+    if (afterSequence % 1000 === 0) most = Math.max(most, getEventListeners(signal, "abort").length)
+    yield line(afterSequence + 1, 1, afterSequence === 10_000 && { end: "completed" })
+    if (afterSequence < 10_000) throw new Error("cut")
+  }, { ...options, ...longRunning({ firstDelayMs: 0 }), signal })
+  assert.equal((await collect(stream)).length, 10_001)
+  assert.deepEqual([stream.stats().reconnects, most, getEventListeners(signal, "abort").length], [10_000, 1, 0])
+  assert.ok(timers() <= before, `${timers()} timers, ${before} before`)
+})
+
+// --- Durable consumer ---
+
+test("consumeDurable saves state, cursor and end together, in batches, and returns at once when it is done", timed, async () => {
+  const store = memoryStore(undefined, 3), stages = { applied: 0, committed: 0 }
+  const result = await consumeDurable(durable(store, {
+    connect: cutting(500, 7, { epoch: "a" }), saveEveryFrames: 16, saveEveryMs: 60_000, onState: (_, stage) => { stages[stage]++ },
+  }))
+  assert.deepEqual(result, { state: numbers(1, 500), cursor: at(500, { epoch: "a" }), end: "completed" })
+  for (const { state, cursor, end } of store.saves) {
+    assert.deepEqual([state.length, state.at(-1), end], [cursor.afterSequence, cursor.afterSequence, cursor.afterSequence === 500 ? "completed" : undefined])
+  }
+  assert.ok(store.saves.length >= 500 / 32 && store.saves.length <= 500 / 16 + 1, `${store.saves.length} saves`)
+  assert.deepEqual(stages, { applied: 500, committed: store.saves.length })
+  assert.deepEqual(await consumeDurable(durable(store, { connect: () => assert.fail("no connection") })), result)
+})
+
+test("consumeDurable saves on time while the next pull is open, and when the byte queue is full", timed, async () => {
+  for (const extra of [{ saveEveryMs: 20 }, { saveEveryMs: 60_000, maxQueuedBytes: 100 }]) {
+    const store = memoryStore(), controller = new AbortController(), reason = new Error("done")
+    const run = consumeDurable(durable(store, {
+      ...extra, signal: controller.signal, connect: () => source([line(1, 1), line(2, 2), line(3, 3)], () => new Promise(() => {})),
+    }))
+    const deadline = Date.now() + 5000
+    while ((store.saves.at(-1)?.state.length ?? 0) < 2 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5))
+    controller.abort(reason)
+    await assert.rejects(run, error => error === reason)
+    assert.ok(store.saves.at(-1).state.length >= 2)
+  }
+})
+
+test("consumeDurable stops with the first error, never repeats a save and waits for the write in progress", timed, async () => {
+  const broken = new Error("disk full")
+  let saves = 0
+  const failing = { load: async () => undefined, save: async () => { saves++; throw broken } }
+  const applied = []
+  await assert.rejects(consumeDurable(durable(failing, {
+    connect: () => source([line(1, 1), line(2, 2)], () => new Promise(() => {})), saveEveryFrames: 2, onState: (_, stage) => applied.push(stage),
+  })), error => error === broken)
+  assert.deepEqual([saves, applied], [1, ["applied", "applied"]])
+  await assert.rejects(consumeDurable(durable({ load: async () => undefined, save() { throw broken } }, { connect: cutting(3, 9) })), error => error === broken)
+
+  const bug = new Error("bug in apply"), store = memoryStore(undefined, 30)
+  let calls = 0
+  await assert.rejects(consumeDurable(durable(store, {
+    connect: cutting(9, 100), saveEveryFrames: 2, apply(state, frame) { if (frame.sequence === 5) { calls++; throw bug } return [...state, frame.data] },
+  })), error => error === bug)
+  // Frame 5 arrives while the second save runs. The call settles after that write, and nothing is saved later.
+  assert.deepEqual([calls, store.saves.map(({ state }) => state)], [1, [[1, 2], [1, 2, 3, 4]]])
+  await assert.rejects(consumeDurable(durable(memoryStore(), { connect: cutting(9, 100), apply: async () => [] })), code("INVALID_CALLBACK"))
+  await assert.rejects(consumeDurable(durable(memoryStore({ state: [], cursor: { stream: "t", afterSequence: 0 } }), { connect: cutting(9, 100) })), code("INVALID_CURSOR"))
+  for (const bad of [{ saveEveryFrames: 0 }, { saveEveryMs: Infinity }, { store: {} }, { apply: 1 }]) {
+    await assert.rejects(consumeDurable(durable(memoryStore(), { connect: cutting(9, 100), ...bad })), code("INVALID_OPTIONS"))
+  }
+})
+
+test("consumeDurable stores a snapshot before the first tail frame, and learns an end that it missed", timed, async () => {
+  const store = memoryStore({ state: ["old"], cursor: at(1, { epoch: "a" }) })
+  let sent = 0
+  const extra = {
+    connect: cursor => {
+      if (cursor.epoch === "b") sent = Math.max(sent, store.saves.length)
+      return cutting(12, 3, { epoch: "b" })(cursor)
+    },
+    snapshot: async error => { assert.equal(error.reason, "epoch"); return { state: ["snapshot"], cursor: at(10, { epoch: "b" }) } },
+  }
+  const result = await consumeDurable(durable(store, extra))
+  assert.deepEqual(result, { state: ["snapshot", 11, 12], cursor: at(12, { epoch: "b" }), end: "completed" })
+  assert.deepEqual(store.saves[0], { state: ["snapshot"], cursor: at(10, { epoch: "b" }) })
+  assert.ok(sent >= 1)
+  await assert.rejects(consumeDurable(durable(memoryStore({ state: [], cursor: at(1, { epoch: "a" }) }), { ...extra, snapshot: undefined })), error => error.reason === "epoch")
+
+  const missed = memoryStore({ state: ["all"], cursor: at(12, { epoch: "b" }) })
+  assert.deepEqual(await consumeDurable(durable(missed, extra)), { state: ["all"], cursor: at(12, { epoch: "b" }), end: "completed" })
+  assert.equal(missed.saves.length, 1)
+})
+
+test("consumeDurable: SIGKILL at four points, 25 times each, repeats and loses nothing in the saved state", { timeout: 300_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "orcs-crash-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const random = seeded(17), jobs = []
+  for (const point of ["before apply", "after apply", "during save", "after save"]) {
+    for (let i = 0; i < 25; i++) jobs.push({ point, sequence: 1 + Math.floor(random() * 59) })
+  }
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  const run = job => new Promise((resolve, reject) => {
+    let errors = ""
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url)], { env: { ...env, RECOVERY_CRASH: JSON.stringify(job) }, stdio: ["ignore", "ignore", "pipe"] })
+    child.stderr.on("data", chunk => { errors += chunk })
+    child.on("error", reject).on("close", (status, signal) => resolve({ status, signal, errors }))
+  })
+  let killed = 0
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let job; (job = jobs.pop());) {
+      const dir = await mkdtemp(join(root, "run-"))
+      const first = await run({ ...job, dir })
+      assert.equal(first.signal, "SIGKILL", `${job.point} at ${job.sequence}: ${first.errors}`)
+      killed++
+      const second = await run({ dir })
+      assert.equal(second.status, 0, second.errors)
+      assert.deepEqual(await createFileStore(dir).load("s"), { state: numbers(1, 60), cursor: at(60, { epoch: "a" }), end: "completed" })
+    }
+  }))
+  assert.equal(killed, 100)
 })

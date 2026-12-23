@@ -397,6 +397,10 @@ function frameStream(connect, options, resumable) {
                     const source = connect(laneCursor(here), link?.signal ?? signal);
                     const opened = Symbol.asyncIterator in source ? source : await opening(source);
                     checkOpen();
+                    if ((retry !== undefined || maxReconnects === Infinity) && typeof opened?.[Symbol.asyncIterator] !== "function") {
+                        // Without a limit on attempts, a wrong return type would look like an outage for ever.
+                        throw new ChatProtocolError("connect must return an AsyncIterable of bytes", "INVALID_OPTIONS");
+                    }
                     const iterator = opened[Symbol.asyncIterator]();
                     input = iterator;
                     let eof = false;
@@ -611,7 +615,8 @@ function frameStream(connect, options, resumable) {
                 checkOpen();
                 onReconnect?.({ attempt, cursor: laneCursor(lane), error, delayMs });
                 checkOpen();
-                if (delayMs > 0) {
+                // Attempts without a limit must leave room for other work, also without a delay.
+                if (delayMs > 0 || maxReconnects === Infinity) {
                     let timer;
                     try {
                         if (retry?.wait) {

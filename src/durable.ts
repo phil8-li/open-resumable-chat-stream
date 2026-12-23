@@ -145,14 +145,20 @@ export async function consumeDurable<T, S>(options: DurableOptions<T, S>): Promi
 
   try {
     for await (const { frame, cursor, ack } of frames) {
-      const state = apply(checkpoint.state, frame)
-      if (typeof (state as { then?: unknown } | null | undefined)?.then === "function") {
-        throw new ChatProtocolError("Expected apply to return the next state, not a promise", "INVALID_CALLBACK")
+      try {
+        const state = apply(checkpoint.state, frame)
+        if (typeof (state as { then?: unknown } | null | undefined)?.then === "function") {
+          throw new ChatProtocolError("Expected apply to return the next state, not a promise", "INVALID_CALLBACK")
+        }
+        checkpoint = { state, cursor, ...(frame.end !== undefined && { end: frame.end }) }
+        open.push(ack)
+        changed = true
+        onState?.(checkpoint, "applied")
+      } catch (error) {
+        // Set before the source closes, so that nothing else is saved.
+        failure ??= { error }
+        break
       }
-      checkpoint = { state, cursor, ...(frame.end !== undefined && { end: frame.end }) }
-      open.push(ack)
-      changed = true
-      onState?.(checkpoint, "applied")
       schedule()
     }
     const end = frames.ended()
