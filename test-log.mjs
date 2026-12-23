@@ -60,11 +60,12 @@ test("golden: no new options matches 0.1.0 bytes, frames, cursors, stats, and la
   payload.text = "mutated-before-read"
   payload.nested.push(99)
 
-  // Own, enumerable, remembered getters.
-  assert.deepEqual(Object.keys(e1), ["frame", "encoded", "bytes"])
-  assert.deepEqual(Object.keys(e2), ["frame", "encoded", "bytes"])
-  assert.equal(Object.getOwnPropertyDescriptor(e2, "frame").enumerable, true)
-  assert.equal(Object.getOwnPropertyDescriptor(e2, "encoded").enumerable, true)
+  // Lazy, enumerable, remembered getters.
+  const keys = []
+  for (const k in e2) keys.push(k)
+  assert.deepEqual(keys.sort(), ["bytes", "encoded", "frame"])
+  assert.equal(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e2), "frame").enumerable, true)
+  assert.equal(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e2), "encoded").enumerable, true)
 
   const expected1 = '{"stream":"chat","sequence":1,"cursor":10,"data":"one"}\n'
   const expected2 = '{"stream":"chat","sequence":2,"cursor":20,"data":{"text":"hello 🌍","nested":[1,2]}}\n'

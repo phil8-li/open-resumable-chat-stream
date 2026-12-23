@@ -49,9 +49,6 @@ function primitiveToJson(data) {
         return "false";
     return "null";
 }
-function normalizePrimitive(data) {
-    return (typeof data === "number" ? (Number.isFinite(data) ? (data === 0 ? 0 : data) : null) : data);
-}
 function decodeStoredLine(encoded) {
     const line = UTF8_DECODER.decode(encoded.subarray(0, encoded.byteLength - 1));
     return decodeFrameLine(line);
@@ -83,6 +80,53 @@ function concatLines(lines, totalBytes) {
     }
     return out;
 }
+class LazyReplayEntry {
+    bytes;
+    #encoded;
+    #frame;
+    #copy;
+    constructor(encoded) {
+        this.bytes = encoded.byteLength;
+        this.#encoded = encoded;
+    }
+    get frame() {
+        return this.#frame ?? (this.#frame = decodeStoredLine(this.#encoded));
+    }
+    get encoded() {
+        return this.#copy ?? (this.#copy = this.#encoded.slice());
+    }
+}
+Object.defineProperty(LazyReplayEntry.prototype, "frame", { enumerable: true });
+Object.defineProperty(LazyReplayEntry.prototype, "encoded", { enumerable: true });
+class LazyPartsEntry {
+    bytes;
+    #parts;
+    #stream;
+    #lastSeq;
+    #cursor;
+    #epoch;
+    #end;
+    #frame;
+    #copy;
+    constructor(parts, totalBytes, stream, lastSeq, cursor, epoch, end) {
+        this.bytes = totalBytes;
+        this.#parts = parts;
+        this.#stream = stream;
+        this.#lastSeq = lastSeq;
+        this.#cursor = cursor;
+        this.#epoch = epoch;
+        this.#end = end;
+    }
+    get frame() {
+        return (this.#frame ??
+            (this.#frame = decodeJoinedPartsFrame(this.#parts, this.#stream, this.#lastSeq, this.#cursor, this.#epoch, this.#end)));
+    }
+    get encoded() {
+        return this.#copy ?? (this.#copy = concatLines(this.#parts, this.bytes));
+    }
+}
+Object.defineProperty(LazyPartsEntry.prototype, "frame", { enumerable: true });
+Object.defineProperty(LazyPartsEntry.prototype, "encoded", { enumerable: true });
 /**
  * Bounded O(1) circular ring-buffer replay log for a single stream.
  * Retains only private pre-encoded NDJSON bytes and returns detached decoded
@@ -179,7 +223,18 @@ export function createReplayBuffer(options) {
             totalBytes -= oldest.byteLength;
     }
     function evictOldest() {
-        if (slotPart !== undefined && slotPart[head] === 1) {
+        if (slotPart === undefined) {
+            const oldest = slots[head];
+            slots[head] = undefined;
+            head = (head + 1) % slots.length;
+            count--;
+            totalEvicted++;
+            evictedThrough++;
+            if (oldest !== undefined)
+                totalBytes -= oldest.byteLength;
+            return;
+        }
+        if (slotPart[head] === 1) {
             const span = Math.min(slotParts[head], count);
             for (let i = 0; i < span; i++)
                 evictOneSlot();
@@ -379,37 +434,35 @@ export function createReplayBuffer(options) {
                 }
                 meta.latest = latestSeq;
                 meta.evicted = evictedThrough;
-                const lastSeq = simSeq;
-                let cachedFrame;
-                let cachedEncoded;
-                resultEntry = {
-                    get frame() {
-                        if (cachedFrame === undefined) {
-                            cachedFrame = decodeJoinedPartsFrame(partLines, stream, lastSeq, cursor, epoch, endReason);
-                        }
-                        return cachedFrame;
-                    },
-                    get encoded() {
-                        if (cachedEncoded === undefined) {
-                            cachedEncoded = concatLines(partLines, totalPartBytes);
-                        }
-                        return cachedEncoded;
-                    },
-                    bytes: totalPartBytes,
-                };
+                resultEntry = new LazyPartsEntry(partLines, totalPartBytes, stream, simSeq, cursor, epoch, endReason);
             }
             else {
                 const bytes = privateEncoded.byteLength;
                 if (maxBytes !== undefined && bytes > maxBytes) {
                     throw new ChatProtocolError("Replay frame exceeds maxBytes", "FRAME_BYTE_LIMIT");
                 }
-                if (count === maxFrames)
-                    evictOldest();
-                while (maxBytes !== undefined && count > 0 && totalBytes + bytes > maxBytes) {
-                    evictOldest();
+                if (count === maxFrames) {
+                    if (slotPart === undefined) {
+                        const oldest = slots[head];
+                        slots[head] = undefined;
+                        head = head + 1 === slots.length ? 0 : head + 1;
+                        count--;
+                        totalEvicted++;
+                        evictedThrough++;
+                        if (oldest !== undefined)
+                            totalBytes -= oldest.byteLength;
+                    }
+                    else {
+                        evictOldest();
+                    }
                 }
-                growIfNeeded();
-                const tail = (head + count) % slots.length;
+                if (maxBytes !== undefined) {
+                    while (count > 0 && totalBytes + bytes > maxBytes)
+                        evictOldest();
+                }
+                if (count >= slots.length && slots.length < maxFrames)
+                    growIfNeeded();
+                const tail = head + count >= slots.length ? head + count - slots.length : head + count;
                 slots[tail] = privateEncoded;
                 if (slotPart !== undefined) {
                     slotPart[tail] = 0;
@@ -432,60 +485,14 @@ export function createReplayBuffer(options) {
                 }
                 meta.latest = latestSeq;
                 meta.evicted = evictedThrough;
-                const stored = privateEncoded;
-                let cachedFrame;
-                let cachedEncoded;
-                if (isJsonPrimitive) {
-                    const detachedData = normalizePrimitive(data);
-                    resultEntry = {
-                        get frame() {
-                            if (cachedFrame === undefined) {
-                                cachedFrame =
-                                    cursor === undefined && epoch === undefined && endReason === undefined
-                                        ? { stream, sequence: nextSeq, data: detachedData }
-                                        : {
-                                            stream,
-                                            sequence: nextSeq,
-                                            ...(cursor !== undefined && { cursor }),
-                                            ...(epoch !== undefined && { epoch }),
-                                            ...(endReason !== undefined && { end: endReason }),
-                                            data: detachedData,
-                                        };
-                            }
-                            return cachedFrame;
-                        },
-                        get encoded() {
-                            if (cachedEncoded === undefined) {
-                                cachedEncoded = stored.slice();
-                            }
-                            return cachedEncoded;
-                        },
-                        bytes,
-                    };
-                }
-                else {
-                    resultEntry = {
-                        get frame() {
-                            if (cachedFrame === undefined) {
-                                cachedFrame = decodeStoredLine(stored);
-                            }
-                            return cachedFrame;
-                        },
-                        get encoded() {
-                            if (cachedEncoded === undefined) {
-                                cachedEncoded = stored.slice();
-                            }
-                            return cachedEncoded;
-                        },
-                        bytes,
-                    };
-                }
+                resultEntry = new LazyReplayEntry(privateEncoded);
             }
         }
         finally {
             appending = false;
         }
-        notifyListeners();
+        if (listeners !== undefined && listeners.size > 0)
+            notifyListeners();
         return resultEntry;
     }
     function append(data, cursor) {

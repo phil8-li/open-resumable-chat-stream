@@ -172,10 +172,6 @@ function primitiveToJson(data: string | number | boolean | null): string {
   return "null"
 }
 
-function normalizePrimitive<T>(data: string | number | boolean | null): T {
-  return (typeof data === "number" ? (Number.isFinite(data) ? (data === 0 ? 0 : data) : null) : data) as T
-}
-
 function decodeStoredLine<T>(encoded: Uint8Array): Frame<T> {
   const line = UTF8_DECODER.decode(encoded.subarray(0, encoded.byteLength - 1))
   return decodeFrameLine(line) as Frame<T>
@@ -216,6 +212,78 @@ function concatLines(lines: Uint8Array[], totalBytes: number): Uint8Array {
   }
   return out
 }
+
+class LazyReplayEntry<T> {
+  readonly bytes: number
+  #encoded: Uint8Array
+  #frame: Frame<T> | undefined
+  #copy: Uint8Array | undefined
+
+  constructor(encoded: Uint8Array) {
+    this.bytes = encoded.byteLength
+    this.#encoded = encoded
+  }
+
+  get frame(): Frame<T> {
+    return this.#frame ?? (this.#frame = decodeStoredLine<T>(this.#encoded))
+  }
+
+  get encoded(): Uint8Array {
+    return this.#copy ?? (this.#copy = this.#encoded.slice())
+  }
+}
+Object.defineProperty(LazyReplayEntry.prototype, "frame", { enumerable: true })
+Object.defineProperty(LazyReplayEntry.prototype, "encoded", { enumerable: true })
+
+class LazyPartsEntry<T> {
+  readonly bytes: number
+  #parts: Uint8Array[]
+  #stream: string
+  #lastSeq: number
+  #cursor: number | undefined
+  #epoch: string | undefined
+  #end: StreamEnd | undefined
+  #frame: Frame<T> | undefined
+  #copy: Uint8Array | undefined
+
+  constructor(
+    parts: Uint8Array[],
+    totalBytes: number,
+    stream: string,
+    lastSeq: number,
+    cursor: number | undefined,
+    epoch: string | undefined,
+    end: StreamEnd | undefined,
+  ) {
+    this.bytes = totalBytes
+    this.#parts = parts
+    this.#stream = stream
+    this.#lastSeq = lastSeq
+    this.#cursor = cursor
+    this.#epoch = epoch
+    this.#end = end
+  }
+
+  get frame(): Frame<T> {
+    return (
+      this.#frame ??
+      (this.#frame = decodeJoinedPartsFrame<T>(
+        this.#parts,
+        this.#stream,
+        this.#lastSeq,
+        this.#cursor,
+        this.#epoch,
+        this.#end,
+      ))
+    )
+  }
+
+  get encoded(): Uint8Array {
+    return this.#copy ?? (this.#copy = concatLines(this.#parts, this.bytes))
+  }
+}
+Object.defineProperty(LazyPartsEntry.prototype, "frame", { enumerable: true })
+Object.defineProperty(LazyPartsEntry.prototype, "encoded", { enumerable: true })
 
 /**
  * Bounded O(1) circular ring-buffer replay log for a single stream.
@@ -319,7 +387,17 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
   }
 
   function evictOldest(): void {
-    if (slotPart !== undefined && slotPart[head] === 1) {
+    if (slotPart === undefined) {
+      const oldest = slots[head]
+      slots[head] = undefined
+      head = (head + 1) % slots.length
+      count--
+      totalEvicted++
+      evictedThrough++
+      if (oldest !== undefined) totalBytes -= oldest.byteLength
+      return
+    }
+    if (slotPart[head] === 1) {
       const span = Math.min(slotParts![head], count)
       for (let i = 0; i < span; i++) evictOneSlot()
       return
@@ -523,37 +601,40 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         meta.latest = latestSeq
         meta.evicted = evictedThrough
 
-        const lastSeq = simSeq
-        let cachedFrame: Frame<T> | undefined
-        let cachedEncoded: Uint8Array | undefined
-        resultEntry = {
-          get frame(): Frame<T> {
-            if (cachedFrame === undefined) {
-              cachedFrame = decodeJoinedPartsFrame<T>(partLines, stream, lastSeq, cursor, epoch, endReason)
-            }
-            return cachedFrame
-          },
-          get encoded(): Uint8Array {
-            if (cachedEncoded === undefined) {
-              cachedEncoded = concatLines(partLines, totalPartBytes)
-            }
-            return cachedEncoded
-          },
-          bytes: totalPartBytes,
-        }
+        resultEntry = new LazyPartsEntry<T>(
+          partLines,
+          totalPartBytes,
+          stream,
+          simSeq,
+          cursor,
+          epoch,
+          endReason,
+        )
       } else {
         const bytes = privateEncoded.byteLength
         if (maxBytes !== undefined && bytes > maxBytes) {
           throw new ChatProtocolError("Replay frame exceeds maxBytes", "FRAME_BYTE_LIMIT")
         }
 
-        if (count === maxFrames) evictOldest()
-        while (maxBytes !== undefined && count > 0 && totalBytes + bytes > maxBytes) {
-          evictOldest()
+        if (count === maxFrames) {
+          if (slotPart === undefined) {
+            const oldest = slots[head]
+            slots[head] = undefined
+            head = head + 1 === slots.length ? 0 : head + 1
+            count--
+            totalEvicted++
+            evictedThrough++
+            if (oldest !== undefined) totalBytes -= oldest.byteLength
+          } else {
+            evictOldest()
+          }
         }
-        growIfNeeded()
+        if (maxBytes !== undefined) {
+          while (count > 0 && totalBytes + bytes > maxBytes) evictOldest()
+        }
+        if (count >= slots.length && slots.length < maxFrames) growIfNeeded()
 
-        const tail = (head + count) % slots.length
+        const tail = head + count >= slots.length ? head + count - slots.length : head + count
         slots[tail] = privateEncoded
         if (slotPart !== undefined) {
           slotPart[tail] = 0
@@ -575,59 +656,13 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         meta.latest = latestSeq
         meta.evicted = evictedThrough
 
-        const stored = privateEncoded
-        let cachedFrame: Frame<T> | undefined
-        let cachedEncoded: Uint8Array | undefined
-        if (isJsonPrimitive) {
-          const detachedData = normalizePrimitive<T>(data as string | number | boolean | null)
-          resultEntry = {
-            get frame(): Frame<T> {
-              if (cachedFrame === undefined) {
-                cachedFrame =
-                  cursor === undefined && epoch === undefined && endReason === undefined
-                    ? { stream, sequence: nextSeq, data: detachedData }
-                    : {
-                        stream,
-                        sequence: nextSeq,
-                        ...(cursor !== undefined && { cursor }),
-                        ...(epoch !== undefined && { epoch }),
-                        ...(endReason !== undefined && { end: endReason }),
-                        data: detachedData,
-                      }
-              }
-              return cachedFrame
-            },
-            get encoded(): Uint8Array {
-              if (cachedEncoded === undefined) {
-                cachedEncoded = stored.slice()
-              }
-              return cachedEncoded
-            },
-            bytes,
-          }
-        } else {
-          resultEntry = {
-            get frame(): Frame<T> {
-              if (cachedFrame === undefined) {
-                cachedFrame = decodeStoredLine<T>(stored)
-              }
-              return cachedFrame
-            },
-            get encoded(): Uint8Array {
-              if (cachedEncoded === undefined) {
-                cachedEncoded = stored.slice()
-              }
-              return cachedEncoded
-            },
-            bytes,
-          }
-        }
+        resultEntry = new LazyReplayEntry<T>(privateEncoded)
       }
     } finally {
       appending = false
     }
 
-    notifyListeners()
+    if (listeners !== undefined && listeners.size > 0) notifyListeners()
     return resultEntry
   }
 
