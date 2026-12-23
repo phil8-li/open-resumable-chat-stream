@@ -22,7 +22,7 @@ const session = createStreamSession({
     return {
       source: res.body,
       send: async request => {
-        const sent = await fetch(`/requests?link=${id}`, { method: "POST", body: JSON.stringify(request) })
+        const sent = await fetch(`/requests?link=${id}`, { method: "POST", body: JSON.stringify(request), signal })
         if (!sent.ok) throw new Error(`HTTP ${sent.status}`)
       },
     }
@@ -41,9 +41,10 @@ for await (const { frame, cursor, ack } of session.open({ stream: "task-1", afte
   It never holds two connections at once.
 - **Acknowledge every event, in order.** The sender waits after 64 open events of one stream. A reader that stops costs only its own stream.
 - **The end.** A stream is done after the event with `end`. A connection that closes earlier is an interruption, so the server must mark the last event.
-- **Errors.** An error of one stream rejects its `next()` once. The other streams go on. Events that arrived before the error come first.
+- **Errors.** An error of one stream rejects its `next()` once. The other streams go on. Events that arrived before the error come first,
+  also when they share a chunk with the line that failed.
 - **Leave.** `break` or `return()` sends `detach`: the producer keeps running. `cancel()` sends `cancel`: the producer stops. If the connection breaks before the
-  cancel is sent, the session connects again to send it. `close()` ends everything on this side only.
+  cancel is sent, the session connects again to send it, unless you open the name again first. `close()` ends everything on this side only.
 - **Retry.** An interruption asks `retry` for a delay. Protocol errors do not retry. When `retry` gives up, every open stream rejects with the last error.
   A stream that you open later starts with a fresh budget.
   To stop at once, for example after a 403, throw `new ChatProtocolError("...", "REQUEST_REJECTED")` from `connect`.
@@ -142,6 +143,17 @@ An event whose `onFrame` throws is not lost. `ready()` lists the stream, and `dr
 - Without `onRequest`, a parked stream waits for the next `reconnect()`, and the sender has no window.
 - `onRequest` never runs inside `parse`. Do not call `push` from it: a sender in the same process must answer later.
 
+### Start again on the same connection
+
+After `resync()`, or after `register()` for a name that was used before, lines of the earlier position can still be on the wire. The multiplexer drops them.
+Give the `epoch` of the new position whenever you know it. Then a line of another run is never taken for the new one.
+
+- A line of the run that the stream left can stand exactly where the next event is due. The multiplexer drops it and sends `open` once more. If the sender
+  repeats the line, it is the answer. So a position without an `epoch` on a run that has one costs one more round trip, and the repeated events count as duplicates.
+- If a repeated line belongs to another run than the `epoch` that you gave, the stream fails with `ReplayWindowExpiredError`.
+- Runs without an epoch look the same. If the log can restart, give it an epoch.
+- Without `onRequest`, the sender learns the new position only from `reconnect()`. Call it after `resync()`.
+
 ### Reconnect
 
 `reconnect()` forgets the partial line of the old connection. It keeps queues, open acknowledgements, received parts, cancels and counters. So this process receives no event twice.
@@ -166,6 +178,7 @@ You may reuse the buffer as soon as `push` returns or throws.
 | A line with a stream name but a broken envelope | That stream fails, with `isolate`. Without it, the connection stops. |
 | Broken JSON, UTF-8, or a line without a name | The connection stops with an error. `reconnect()` starts a new one. |
 | A gap, another epoch, an event after the end, a notice from the sender, or a `parse` error | That stream fails |
+| A value in parts that fails without `isolate` | Its parts are dropped, and the position goes back to the event before it. Send the value again from there. |
 | A sender that skips an event right after a parked stream opens again | The stream waits in `rejoining` until the next reconnect, because old lines look the same |
 | The name of a cancelled stream left the memory of `maxCancelledStreams` | A late line can start it again, unless `allowDynamicStreams` is `false` |
 
