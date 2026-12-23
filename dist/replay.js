@@ -2,7 +2,7 @@ import { ChatProtocolError } from "./decoder.js";
 import { checkNextSequence, ReplayWindowExpiredError } from "./sequence.js";
 import { checkpointCursor, decodeFrameLine, encodeLineUtf8, encodeValidatedPrimitiveFrame, serializeFrameLine, serializeValidatedObjectFrame, } from "./wire.js";
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
-const REPLAY_DECODE_SCRATCH_BYTES = 8192;
+const REPLAY_DECODE_SCRATCH_BYTES = 65536;
 let replayDecodeScratch;
 export const DEFAULT_REPLAY_MAX_FRAMES = 1024;
 /**
@@ -122,20 +122,19 @@ export function createReplayBuffer(options) {
             appending = false;
         }
     }
-    function replayAfter(after) {
-        let afterSequence;
+    function parseAfterSequence(after) {
         if (typeof after === "object" && after !== null) {
             const checked = checkpointCursor(after);
             if (checked.stream !== stream)
                 throw new ChatProtocolError("Wrong stream", "WRONG_STREAM");
-            afterSequence = checked.afterSequence;
+            return checked.afterSequence;
         }
-        else if (typeof after === "number" && Number.isSafeInteger(after) && after >= 0) {
-            afterSequence = after;
+        if (typeof after === "number" && Number.isSafeInteger(after) && after >= 0) {
+            return after;
         }
-        else {
-            throw new ChatProtocolError("Invalid cursor", "INVALID_CURSOR");
-        }
+        throw new ChatProtocolError("Invalid cursor", "INVALID_CURSOR");
+    }
+    function replayAfterSequence(afterSequence) {
         const earliestSequence = count === 0 ? 0 : totalEvicted + 1;
         if (latestSeq === 0) {
             return {
@@ -236,10 +235,13 @@ export function createReplayBuffer(options) {
             latestSequence: latestSeq,
         };
     }
+    function replayAfter(after) {
+        return replayAfterSequence(parseAfterSequence(after));
+    }
     function replayOrThrow(after) {
-        const result = replayAfter(after);
+        const requestedAfterSequence = parseAfterSequence(after);
+        const result = replayAfterSequence(requestedAfterSequence);
         if (result.gap) {
-            const requestedAfterSequence = typeof after === "number" ? after : after.afterSequence;
             throw new ReplayWindowExpiredError({
                 stream,
                 requestedAfterSequence,

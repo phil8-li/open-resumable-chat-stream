@@ -466,3 +466,387 @@ test('multiplexer ack() refuses to commit an undelivered buffered frame', () => 
   assert.equal(mux.ack('a', 1).afterSequence, 1)
   assert.equal(mux.ack('a', 2).afterSequence, 2)
 })
+
+test('multiplexer recovers cleanly after recoverable queue/pending/stream limit errors without bricking', () => {
+  // 1. QUEUE_FRAME_LIMIT recovery after drain + ack
+  const mux1 = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
+  assert.equal(mux1.push(encode(line(1))), 1)
+  assert.throws(() => mux1.push(encode(line(2))), { code: 'QUEUE_FRAME_LIMIT' })
+  const d1 = mux1.drain('a')
+  assert.equal(d1.length, 1)
+  assert.equal(d1[0].ack().afterSequence, 1)
+  assert.equal(mux1.push(encode(line(2))), 1)
+  assert.equal(mux1.drain('a')[0].ack().afterSequence, 2)
+  assert.equal(mux1.finish(), 0)
+  assert.throws(() => mux1.push(encode(line(3))), { code: 'READER_CLOSED' })
+
+  // 2. QUEUE_BYTE_LIMIT recovery (both queue full -> drain/ack and oversized frame rejection)
+  const mux2 = createStreamMultiplexer({
+    parse: String,
+    maxQueuedFramesPerStream: 4,
+    maxQueuedBytesPerStream: lineBytes + 10,
+  })
+  assert.equal(mux2.push(encode(line(1))), 1)
+  assert.throws(() => mux2.push(encode(line(2))), { code: 'QUEUE_BYTE_LIMIT' })
+  mux2.drain('a')[0].ack()
+  // Oversized single frame rejected without bricking subsequent valid frame
+  assert.throws(
+    () => mux2.push(encode({ stream: 'a', sequence: 2, cursor: 20, data: 'x'.repeat(300) })),
+    { code: 'QUEUE_BYTE_LIMIT' },
+  )
+  assert.equal(mux2.push(encode(line(2))), 1)
+  assert.equal(mux2.drain('a')[0].ack().afterSequence, 2)
+
+  // 3. PENDING_BYTE_LIMIT recovery on oversized chunk without corrupting decoder
+  const mux3 = createStreamMultiplexer({ parse: String, maxPendingBytes: lineBytes + 16 })
+  assert.throws(
+    () => mux3.push(encodeBatch([line(1), line(2), line(3)])),
+    { code: 'PENDING_BYTE_LIMIT' },
+  )
+  assert.equal(mux3.stats().bufferedBytes, 0)
+  assert.equal(mux3.push(encode(line(1))), 1)
+  assert.equal(mux3.drain('a')[0].ack().afterSequence, 1)
+
+  // 4. STREAM_LIMIT and UNKNOWN_STREAM recovery after unregister/register
+  const mux4 = createStreamMultiplexer({ parse: String, maxStreams: 1, allowDynamicStreams: false })
+  assert.throws(() => mux4.push(encode(line(1))), { code: 'UNKNOWN_STREAM' })
+  mux4.register(cursor)
+  assert.equal(mux4.push(encode(line(1))), 1)
+  assert.equal(mux4.drain('a')[0].ack().afterSequence, 1)
+  assert.throws(() => mux4.push(encode(line(1, 'b'))), { code: 'UNKNOWN_STREAM' })
+  assert.equal(mux4.unregister('a'), true)
+  mux4.register(other)
+  assert.equal(mux4.push(encode(line(1, 'b'))), 1)
+  assert.equal(mux4.drain('b')[0].ack().afterSequence, 1)
+
+  const mux5 = createStreamMultiplexer({ parse: String, maxStreams: 1 })
+  assert.equal(mux5.push(encode(line(1))), 1)
+  assert.throws(() => mux5.push(encode(line(1, 'b'))), { code: 'STREAM_LIMIT' })
+  assert.equal(mux5.unregister('a'), true)
+  assert.equal(mux5.push(encode(line(1, 'b'))), 1)
+  assert.equal(mux5.drain('b')[0].ack().afterSequence, 1)
+})
+
+test('multiplexer terminal wire errors and abort fail closed and release buffered decoder bytes', () => {
+  // Terminal INVALID_JSON releases unread trailing bytes and closes mux
+  const muxJson = createStreamMultiplexer({ parse: String })
+  const trailing = encode({ stream: 'a', sequence: 2, data: 'y'.repeat(1024) })
+  assert.throws(
+    () => muxJson.push(Buffer.concat([Buffer.from('{"stream":"a","sequence":1,"data":BROKEN}\n'), trailing])),
+    { code: 'INVALID_JSON' },
+  )
+  assert.equal(muxJson.stats().bufferedBytes, 0)
+  assert.throws(() => muxJson.push(encode(line(1))), { code: 'READER_CLOSED' })
+
+  // Terminal INVALID_UTF8 releases unread trailing bytes and closes mux
+  const muxUtf8 = createStreamMultiplexer({ parse: String })
+  assert.throws(
+    () => muxUtf8.push(Buffer.concat([Uint8Array.of(0xff, 0xfe, 0x0a), trailing])),
+    { code: 'INVALID_UTF8' },
+  )
+  assert.equal(muxUtf8.stats().bufferedBytes, 0)
+  assert.throws(() => muxUtf8.push(encode(line(1))), { code: 'READER_CLOSED' })
+
+  // Terminal FRAME_BYTE_LIMIT releases unread trailing bytes and closes mux
+  const muxLimit = createStreamMultiplexer({ parse: String, maxBytes: 64 })
+  assert.throws(
+    () => muxLimit.push(Buffer.concat([encode({ stream: 'a', sequence: 1, data: 'z'.repeat(128) }), trailing])),
+    { code: 'FRAME_BYTE_LIMIT' },
+  )
+  assert.equal(muxLimit.stats().bufferedBytes, 0)
+  assert.throws(() => muxLimit.push(encode(line(1))), { code: 'READER_CLOSED' })
+
+  // Mux-level AbortSignal releases buffered partial bytes
+  const ac = new AbortController()
+  const muxAbort = createStreamMultiplexer({ parse: String, signal: ac.signal })
+  const partial = encode(line(1)).subarray(0, 12)
+  assert.equal(muxAbort.push(partial), 0)
+  assert.equal(muxAbort.stats().bufferedBytes, 12)
+  const reason = new Error('mux aborted')
+  ac.abort(reason)
+  assert.throws(() => muxAbort.push(encode(line(1))), e => e === reason)
+  assert.equal(muxAbort.stats().bufferedBytes, 0)
+})
+
+test('wait mode fails immediately on oversized frame > maxQueuedBytes even when queuedFrames > 0', timed, async () => {
+  const oversized = { stream: 'a', sequence: 2, cursor: 20, data: 'x'.repeat(256) }
+  const wire = encodeBatch([line(1), oversized])
+  const events = []
+  const stream = readFrames(chunks(wire), {
+    ...options,
+    backpressure: 'wait',
+    maxQueuedFrames: 4,
+    maxQueuedBytes: lineBytes + 16,
+    onDiagnostic: e => events.push(e),
+  })
+  const first = (await stream.next()).value
+  assert.equal(first.frame.sequence, 1)
+  // Do NOT ack first: frame 2 exceeds maxQueuedBytes and can never fit even after ack.
+  await assert.rejects(stream.next(), { code: 'QUEUE_BYTE_LIMIT' })
+  const st = stream.stats()
+  assert.equal(st.backpressureWaits, 0)
+  assert.equal(st.backpressureWaitMs, 0)
+  assert.equal(st.bufferedBytes, 0)
+  assert.equal(st.queuedFrames, 0)
+  assert.equal(st.queuedBytes, 0)
+  assert.equal(events.some(e => e.type === 'backpressure_enter' || e.type === 'backpressure_exit'), false)
+  assert.deepEqual(events.filter(e => e.type === 'protocol_error'), [{ type: 'protocol_error', code: 'QUEUE_BYTE_LIMIT' }])
+  assert.throws(first.ack, { code: 'INVALID_ACK' })
+
+  // Same check for readResumableFrames (must never reconnect or stall)
+  let connects = 0
+  const rEvents = []
+  const resumable = readResumableFrames(() => { connects++; return chunks(wire) }, {
+    ...options,
+    backpressure: 'wait',
+    maxReconnects: 3,
+    maxQueuedFrames: 4,
+    maxQueuedBytes: lineBytes + 16,
+    onDiagnostic: e => rEvents.push(e),
+  })
+  await resumable.next()
+  await assert.rejects(resumable.next(), { code: 'QUEUE_BYTE_LIMIT' })
+  assert.equal(connects, 1)
+  assert.equal(resumable.stats().reconnects, 0)
+  assert.equal(resumable.stats().backpressureWaits, 0)
+  assert.equal(rEvents.some(e => e.type === 'backpressure_enter'), false)
+})
+
+test('createReplayBuffer default 1024 cap, dual frame/byte caps, caught-up vs gap, and snapshot-recovery dedup', async () => {
+  // 1. Default maxFrames = 1024
+  const defBuf = createReplayBuffer({ stream: 'def' })
+  for (let i = 1; i <= 1200; i++) defBuf.append(`d-${i}`, i * 2)
+  assert.equal(defBuf.size, 1024)
+  assert.equal(defBuf.evictedBefore(), 177)
+  assert.equal(defBuf.replayAfter(175).gap, true)
+  assert.throws(() => defBuf.replayOrThrow(175), ReplayWindowExpiredError)
+  assert.equal(defBuf.replayAfter(176).gap, false)
+  assert.equal(defBuf.replayAfter(176).frames.length, 1024)
+  // Caught-up vs gap distinction
+  assert.deepEqual(defBuf.replayAfter(1200), {
+    frames: [], encoded: [], gap: false, earliestSequence: 177, latestSequence: 1200,
+  })
+  assert.equal(defBuf.replayOrThrow(1200).gap, false)
+  assert.equal(defBuf.replayAfter(1201).gap, true)
+  assert.throws(() => defBuf.replayOrThrow(1201), ReplayWindowExpiredError)
+
+  // 2. Dual frame-count & byte-size limits + atomic oversized rejection preserving valid buffered frames
+  const dualBuf = createReplayBuffer({ stream: 'dual', maxFrames: 8, maxBytes: 240 })
+  for (let i = 1; i <= 12; i++) dualBuf.append(`p-${i}-雨`, i * 3)
+  const beforeOversize = { size: dualBuf.size, bytes: dualBuf.stats().bytes, latest: dualBuf.latestCursor(), ev: dualBuf.evictedBefore() }
+  assert.ok(beforeOversize.size <= 8)
+  assert.ok(beforeOversize.bytes <= 240)
+  assert.throws(() => dualBuf.append('O'.repeat(300)), { code: 'FRAME_BYTE_LIMIT' })
+  assert.equal(dualBuf.size, beforeOversize.size)
+  assert.equal(dualBuf.stats().bytes, beforeOversize.bytes)
+  assert.deepEqual(dualBuf.latestCursor(), beforeOversize.latest)
+  assert.equal(dualBuf.evictedBefore(), beforeOversize.ev)
+
+  // 3. End-to-end snapshot recovery deduplication (zero duplicate frames across overlap + concurrent live appends + eviction race)
+  const srvBuf = createReplayBuffer({ stream: 'ans', maxFrames: 6 })
+  const log = []
+  const pushServer = text => {
+    const entry = srvBuf.append(text, (log.length + 1) * 10)
+    log.push(entry.frame)
+  }
+  for (let i = 1; i <= 12; i++) pushServer(`token-${i} 雨`) // retains 7..12
+
+  // Client stuck at expired cursor 2 -> MUST fail with ReplayWindowExpiredError, NEVER silent gap
+  let expiredErr = null
+  const expiredReader = readResumableFrames(
+    async function* (c) {
+      const r = srvBuf.replayOrThrow(c)
+      for (const b of r.encoded) yield b
+    },
+    { cursor: { stream: 'ans', afterSequence: 2 }, parse: String, maxReconnects: 3 },
+  )
+  try {
+    for await (const { ack } of expiredReader) ack()
+  } catch (e) {
+    expiredErr = e
+  }
+  assert.ok(expiredErr instanceof ReplayWindowExpiredError)
+  assert.equal(expiredErr.resyncRequired, true)
+  assert.equal(isResyncRequiredError(expiredErr), true)
+  assert.equal(expiredReader.stats().reconnects, 0)
+
+  // Host fetches authoritative snapshot at seq 10 while server advances to 14 (overlap 9..10 + new 11..14)
+  const snapshotSeq = 10
+  const committed = log.slice(0, snapshotSeq).map(f => ({ seq: f.sequence, data: f.data }))
+  let durableCursor = { stream: 'ans', afterSequence: snapshotSeq, cursor: snapshotSeq * 10 }
+  pushServer('token-13 🌍')
+  pushServer('token-14 ✅') // srvBuf now retains 9..14
+
+  const resumed = readResumableFrames(
+    async function* (c) {
+      // Server intentionally replays 2 overlap frames (9, 10) plus new frames (11..14) split mid-UTF-8
+      const overlapStart = Math.max(srvBuf.evictedBefore() - 1, c.afterSequence - 2)
+      const r = srvBuf.replayOrThrow(overlapStart)
+      const wire = Buffer.concat(r.encoded.map(b => Buffer.from(b)))
+      for (let off = 0; off < wire.byteLength; off += 5) {
+        yield wire.subarray(off, Math.min(wire.byteLength, off + 5))
+      }
+    },
+    { cursor: durableCursor, parse: String, maxReconnects: 2 },
+  )
+  const deliveredAfterSnapshot = []
+  for await (const { frame, ack } of resumed) {
+    deliveredAfterSnapshot.push(frame.sequence)
+    committed.push({ seq: frame.sequence, data: frame.data })
+    durableCursor = ack()
+  }
+  assert.deepEqual(deliveredAfterSnapshot, [11, 12, 13, 14])
+  assert.equal(resumed.stats().duplicatesSuppressed, 2) // 9 and 10 suppressed
+  assert.equal(committed.length, 14)
+  assert.deepEqual(committed.map(x => x.seq), Array.from({ length: 14 }, (_, i) => i + 1))
+  assert.deepEqual(durableCursor, { stream: 'ans', afterSequence: 14, cursor: 140 })
+
+  // Concurrent eviction race during snapshot recovery: snapshot at 10, server evicts to 13..18 -> MUST throw ReplayWindowExpiredError again
+  for (let i = 15; i <= 18; i++) pushServer(`token-${i}`) // retains 13..18
+  assert.throws(
+    () => srvBuf.replayOrThrow({ stream: 'ans', afterSequence: 10, cursor: 100 }),
+    ReplayWindowExpiredError,
+  )
+  // Second snapshot at tip (18) + caught-up overlap reconnect -> 0 duplicates delivered
+  const tipCursor = srvBuf.latestCursor()
+  const tipResumed = readResumableFrames(
+    async function* () {
+      const r = srvBuf.replayOrThrow(16) // replays 17, 18 (both already in snapshot!)
+      for (const b of r.encoded) yield b
+    },
+    { cursor: tipCursor, parse: String },
+  )
+  const tipDelivered = []
+  for await (const { frame, ack } of tipResumed) { tipDelivered.push(frame.sequence); ack() }
+  assert.deepEqual(tipDelivered, [])
+  assert.equal(tipResumed.stats().duplicatesSuppressed, 2)
+})
+
+test('multiplexer recovers after PENDING_CHUNK_LIMIT and mux-level abort is not swallowed by onStreamError', () => {
+  // 1. PENDING_CHUNK_LIMIT recovery via empty push flush after draining/acking full stream
+  const mux = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
+  // Chunk 1 has 3 lines: a1 delivered (fills a), a2 throws QUEUE_FRAME_LIMIT, leaving b1 unread in headChunk
+  assert.throws(
+    () => mux.push(encodeBatch([line(1, 'a'), line(2, 'a'), line(1, 'b')])),
+    { code: 'QUEUE_FRAME_LIMIT' },
+  )
+  assert.ok(mux.stats().bufferedBytes > 0)
+  // Chunk 2 occupies nextChunk while headChunk still has unread lines if we push another full-a line first
+  const mux2 = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
+  assert.throws(
+    () => mux2.push(encodeBatch([line(1, 'a'), line(2, 'a'), line(2, 'a'), line(1, 'b')])),
+    { code: 'QUEUE_FRAME_LIMIT' },
+  )
+  // Push chunk 2 -> fills nextChunk, then nextLine reads second line(2,'a') from headChunk -> throws QUEUE_FRAME_LIMIT while both slots are occupied!
+  assert.throws(
+    () => mux2.push(encode(line(1, 'c'))),
+    { code: 'QUEUE_FRAME_LIMIT' },
+  )
+  // Now both headChunk and nextChunk are occupied -> pushing chunk 3 hits PENDING_CHUNK_LIMIT without bricking mux2!
+  assert.throws(
+    () => mux2.push(encode(line(1, 'd'))),
+    { code: 'PENDING_CHUNK_LIMIT' },
+  )
+  // Drain/ack 'a', flush pending decoder chunks with empty Uint8Array, then push chunk 3!
+  mux2.drain('a')[0].ack()
+  assert.equal(mux2.push(new Uint8Array(0)), 2) // delivers b#1 and c#1!
+  assert.equal(mux2.drain('b')[0].ack().afterSequence, 1)
+  assert.equal(mux2.drain('c')[0].ack().afterSequence, 1)
+  assert.equal(mux2.push(encode(line(1, 'd'))), 1)
+  assert.equal(mux2.drain('d')[0].ack().afterSequence, 1)
+  assert.equal(mux2.stats().bufferedBytes, 0)
+
+  // 2. Mux-level abort inside parse() is NEVER swallowed by onStreamError and releases buffered bytes
+  const ac = new AbortController()
+  const abortReason = new Error('mux abort during parse')
+  const streamErrors = []
+  const muxAbort = createStreamMultiplexer({
+    signal: ac.signal,
+    onStreamError: (s, err) => streamErrors.push([s, err]),
+    parse(v) {
+      ac.abort(abortReason)
+      throw abortReason
+    },
+  })
+  assert.throws(
+    () => muxAbort.push(encodeBatch([line(1, 'a'), line(2, 'a')])),
+    e => e === abortReason,
+  )
+  assert.equal(streamErrors.length, 0)
+  assert.equal(muxAbort.stats().bufferedBytes, 0)
+})
+
+test('wait mode exact maxQueuedBytes boundary waits and delivers while maxQueuedBytes + 1 fails immediately', timed, async () => {
+  const exact = { stream: 'a', sequence: 2, cursor: 20, data: 'e'.repeat(40) }
+  const exactBytes = encode(exact).byteLength - 1
+  const over = { stream: 'a', sequence: 2, cursor: 20, data: 'e'.repeat(41) }
+
+  // Exact match (lineBytes === maxQueuedBytes) waits for frame 1 ack and succeeds!
+  const streamOk = readFrames(chunks(encodeBatch([line(1), exact])), {
+    ...options,
+    backpressure: 'wait',
+    maxQueuedFrames: 4,
+    maxQueuedBytes: exactBytes,
+  })
+  const f1 = (await streamOk.next()).value
+  const f2Promise = streamOk.next()
+  await delay(5)
+  f1.ack()
+  const f2 = (await f2Promise).value
+  assert.equal(f2.frame.sequence, 2)
+  assert.equal(f2.frame.data, exact.data)
+  f2.ack()
+  assert.equal((await streamOk.next()).done, true)
+  assert.equal(streamOk.stats().backpressureWaits, 1)
+
+  // +1 byte (lineBytes === maxQueuedBytes + 1) fails IMMEDIATELY without waiting!
+  const streamOver = readFrames(chunks(encodeBatch([line(1), over])), {
+    ...options,
+    backpressure: 'wait',
+    maxQueuedFrames: 4,
+    maxQueuedBytes: exactBytes,
+  })
+  await streamOver.next()
+  await assert.rejects(streamOver.next(), { code: 'QUEUE_BYTE_LIMIT' })
+  assert.equal(streamOver.stats().backpressureWaits, 0)
+})
+
+test('answers integration contract: NDJSON stream delivers ordered UTF-8 markdown deltas and GenUI surface events with 0 duplicates across reconnect', async () => {
+  const events = [
+    { stream: 'ans-1', sequence: 1, cursor: 10, data: { kind: 'md.delta', delta: '# 回答\n\nこんにちは ' } },
+    { stream: 'ans-1', sequence: 2, cursor: 20, data: { kind: 'md.delta', delta: '**世界** 🌍\n' } },
+    { stream: 'ans-1', sequence: 3, cursor: 30, data: { kind: 'surface.create', surfaceId: 'card-1', revision: 1 } },
+    { stream: 'ans-1', sequence: 4, cursor: 40, data: { kind: 'surface.patch', surfaceId: 'card-1', revision: 2, ops: [{ op: 'set', path: '/title', value: 'Done ✅' }] } },
+  ]
+  const transport = createMemoryTransport({
+    frames: events,
+    split: 'mid-utf8',
+    chunkBytes: 13,
+    replayOverlap: 1,
+    faults: [{ stream: 'ans-1', sequence: 3, type: 'disconnect', bytes: 19 }],
+  })
+  const mdDeltas = []
+  const surfaceEvents = []
+  const stream = readResumableFrames(transport.connect, {
+    cursor: { stream: 'ans-1', afterSequence: 0 },
+    parse: value => {
+      if (!value || typeof value !== 'object') throw new Error('Expected object event')
+      return value
+    },
+    maxBytes: 64 * 1024,
+    maxQueuedFrames: 2,
+    maxQueuedBytes: 16 * 1024,
+    backpressure: 'wait',
+    maxReconnects: 3,
+  })
+  for await (const { frame, ack } of stream) {
+    if (frame.data.kind === 'md.delta') mdDeltas.push(frame.data.delta)
+    else surfaceEvents.push(frame.data)
+    ack()
+  }
+  assert.equal(mdDeltas.join(''), '# 回答\n\nこんにちは **世界** 🌍\n')
+  assert.deepEqual(surfaceEvents.map(e => e.revision), [1, 2])
+  assert.equal(stream.stats().reconnects, 1)
+  assert.equal(stream.stats().duplicatesSuppressed, 1)
+  assert.equal(stream.stats().bufferedBytes, 0)
+})

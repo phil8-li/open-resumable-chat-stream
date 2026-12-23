@@ -3,6 +3,21 @@ import { checkNextSequence } from "./sequence.js";
 import { checkpointCursor, decodeFrameLine, isBlankLine, } from "./wire.js";
 export const DEFAULT_MAX_STREAMS = 1024;
 export const DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM = 64;
+function isTerminalMultiplexerError(err) {
+    if (!(err instanceof ChatProtocolError))
+        return false;
+    switch (err.code) {
+        case "DECODER_FAILED":
+        case "FRAME_BYTE_LIMIT":
+        case "INVALID_UTF8":
+        case "INVALID_JSON":
+        case "INVALID_FRAME":
+        case "READER_CLOSED":
+            return true;
+        default:
+            return false;
+    }
+}
 /**
  * Demultiplex N concurrent independent resumable streams over a single NDJSON
  * byte transport with isolated cursors, bounded per-stream queues, and O(1)
@@ -42,6 +57,7 @@ export function createStreamMultiplexer(options) {
     let peakQueuedBytes = 0;
     let cancelledStreams = 0;
     let cancelledFramesDropped = 0;
+    let slotMutationEpoch = 0;
     const cancelled = new Set();
     function emit(type, stream) {
         try {
@@ -57,6 +73,13 @@ export function createStreamMultiplexer(options) {
         if (decoder !== undefined) {
             closedBytesDecoded = decoder.decodedBytes;
             decoder = undefined;
+        }
+    }
+    function checkSignal() {
+        if (signal?.aborted) {
+            finished = true;
+            releaseDecoder();
+            signal.throwIfAborted();
         }
     }
     function makeSlot(cursor) {
@@ -81,7 +104,7 @@ export function createStreamMultiplexer(options) {
         };
     }
     function register(cursor, options) {
-        signal?.throwIfAborted();
+        checkSignal();
         if (closed)
             throw new ChatProtocolError("Multiplexer closed", "READER_CLOSED");
         const checked = checkpointCursor(cursor);
@@ -95,6 +118,7 @@ export function createStreamMultiplexer(options) {
         const local = options?.signal;
         cancelled.delete(slot.stream);
         slots.set(slot.stream, slot);
+        slotMutationEpoch++;
         totalStreamsCreated++;
         if (slots.size > peakActiveStreams)
             peakActiveStreams = slots.size;
@@ -128,6 +152,7 @@ export function createStreamMultiplexer(options) {
         if (!slot)
             return false;
         releaseSlot(slot);
+        slotMutationEpoch++;
         return slots.delete(stream);
     }
     function cancel(stream, reason) {
@@ -216,14 +241,13 @@ export function createStreamMultiplexer(options) {
         }
     }
     function processLines(final, bytes, onFrame) {
-        signal?.throwIfAborted();
+        checkSignal();
         if (processing)
             throw new ChatProtocolError("Reentrant multiplexer push is not allowed");
         if (closed || finished || decoder === undefined)
             throw new ChatProtocolError("Multiplexer closed", "READER_CLOSED");
         const activeDecoder = decoder;
         processing = true;
-        finished = true;
         let accepted = 0;
         try {
             if (!final)
@@ -232,7 +256,8 @@ export function createStreamMultiplexer(options) {
             while (!closed && (line = activeDecoder.nextLine(final)) !== undefined) {
                 if (isBlankLine(line))
                     continue;
-                signal?.throwIfAborted();
+                if (signal !== undefined)
+                    checkSignal();
                 if (closed)
                     break;
                 const lineBytes = activeDecoder.lastLineBytes;
@@ -265,6 +290,7 @@ export function createStreamMultiplexer(options) {
                 }
                 const prevSeq = slot ? slot.deliveredSeq : 0;
                 const prevCursor = slot ? slot.deliveredCursor : undefined;
+                const epochBeforeParse = slotMutationEpoch;
                 let effectiveCursor;
                 let parsed;
                 try {
@@ -290,6 +316,8 @@ export function createStreamMultiplexer(options) {
                     parsed = parse(data, stream);
                 }
                 catch (err) {
+                    if (signal?.aborted)
+                        throw err;
                     if (slot?.cancellation) {
                         dropCancelledFrame(stream);
                         continue;
@@ -301,62 +329,66 @@ export function createStreamMultiplexer(options) {
                     throw err;
                 }
                 // Re-verify open state, signal, slot identity, and capacity after user `parse` callback.
-                signal?.throwIfAborted();
-                if (closed)
-                    throw new ChatProtocolError("Multiplexer closed", "READER_CLOSED");
-                if (slot?.cancellation || (isNewSlot && cancelled.has(stream))) {
-                    dropCancelledFrame(stream);
-                    continue;
-                }
-                const currentSlot = slots.get(stream);
-                if (isNewSlot) {
-                    if (currentSlot !== undefined) {
-                        const err = new ChatProtocolError("Stream state changed during parse");
-                        if (onStreamError) {
-                            onStreamError(stream, err);
-                            continue;
-                        }
-                        throw err;
+                if (signal !== undefined)
+                    checkSignal();
+                if (slotMutationEpoch !== epochBeforeParse || isNewSlot) {
+                    if (closed)
+                        throw new ChatProtocolError("Multiplexer closed", "READER_CLOSED");
+                    if (slot?.cancellation || (isNewSlot && cancelled.has(stream))) {
+                        dropCancelledFrame(stream);
+                        continue;
                     }
-                    if (slots.size >= maxStreams) {
-                        const err = new ChatProtocolError("Too many streams", "STREAM_LIMIT");
-                        if (onStreamError) {
-                            onStreamError(stream, err);
-                            continue;
+                    const currentSlot = slots.get(stream);
+                    if (isNewSlot) {
+                        if (currentSlot !== undefined) {
+                            const err = new ChatProtocolError("Stream state changed during parse");
+                            if (onStreamError) {
+                                onStreamError(stream, err);
+                                continue;
+                            }
+                            throw err;
                         }
-                        throw err;
+                        if (slots.size >= maxStreams) {
+                            const err = new ChatProtocolError("Too many streams", "STREAM_LIMIT");
+                            if (onStreamError) {
+                                onStreamError(stream, err);
+                                continue;
+                            }
+                            throw err;
+                        }
+                        slot = makeSlot({ stream, afterSequence: 0 });
+                        slots.set(stream, slot);
+                        slotMutationEpoch++;
+                        totalStreamsCreated++;
+                        if (slots.size > peakActiveStreams)
+                            peakActiveStreams = slots.size;
                     }
-                    slot = makeSlot({ stream, afterSequence: 0 });
-                    slots.set(stream, slot);
-                    totalStreamsCreated++;
-                    if (slots.size > peakActiveStreams)
-                        peakActiveStreams = slots.size;
-                }
-                else {
-                    if (currentSlot !== slot || !slot.active) {
-                        const err = new ChatProtocolError("Stream state changed during parse");
-                        if (onStreamError) {
-                            onStreamError(stream, err);
-                            continue;
+                    else {
+                        if (currentSlot !== slot || !slot.active) {
+                            const err = new ChatProtocolError("Stream state changed during parse");
+                            if (onStreamError) {
+                                onStreamError(stream, err);
+                                continue;
+                            }
+                            throw err;
                         }
-                        throw err;
-                    }
-                    if (slot.qCount >= maxQueuedFramesPerStream) {
-                        const err = new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT");
-                        if (onStreamError) {
-                            onStreamError(stream, err);
-                            continue;
+                        if (slot.qCount >= maxQueuedFramesPerStream) {
+                            const err = new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT");
+                            if (onStreamError) {
+                                onStreamError(stream, err);
+                                continue;
+                            }
+                            throw err;
                         }
-                        throw err;
-                    }
-                    if (maxQueuedBytesPerStream !== undefined &&
-                        slot.queuedBytes + lineBytes > maxQueuedBytesPerStream) {
-                        const err = new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT");
-                        if (onStreamError) {
-                            onStreamError(stream, err);
-                            continue;
+                        if (maxQueuedBytesPerStream !== undefined &&
+                            slot.queuedBytes + lineBytes > maxQueuedBytesPerStream) {
+                            const err = new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT");
+                            if (onStreamError) {
+                                onStreamError(stream, err);
+                                continue;
+                            }
+                            throw err;
                         }
-                        throw err;
                     }
                 }
                 const target = slot;
@@ -387,20 +419,30 @@ export function createStreamMultiplexer(options) {
                 if (onFrame !== undefined) {
                     if (target.unreadOffset === target.qCount - 1)
                         target.unreadOffset = target.qCount;
-                    signal?.throwIfAborted();
+                    if (signal !== undefined)
+                        checkSignal();
                     onFrame(delivery);
                 }
             }
-            if (!final && !closed)
-                finished = false;
-            if (final)
+            if (final) {
+                finished = true;
                 releaseDecoder();
+            }
             return accepted;
+        }
+        catch (err) {
+            if (closed || signal?.aborted || isTerminalMultiplexerError(err)) {
+                finished = true;
+                releaseDecoder();
+            }
+            throw err;
         }
         finally {
             processing = false;
-            if (closed)
+            if (closed) {
+                finished = true;
                 releaseDecoder();
+            }
         }
     }
     function push(bytes, onFrame) {
@@ -410,7 +452,7 @@ export function createStreamMultiplexer(options) {
         return processLines(true, undefined, onFrame);
     }
     function drain(stream) {
-        signal?.throwIfAborted();
+        checkSignal();
         if (closed)
             return [];
         const slot = slots.get(stream);
@@ -429,7 +471,7 @@ export function createStreamMultiplexer(options) {
         return out;
     }
     function ack(stream, sequence) {
-        signal?.throwIfAborted();
+        checkSignal();
         const slot = slots.get(stream);
         if (!slot && cancelled.has(stream))
             throw new ChatProtocolError("Stream cancelled", "STREAM_CANCELLED");
@@ -461,6 +503,7 @@ export function createStreamMultiplexer(options) {
     function close() {
         closed = true;
         finished = true;
+        slotMutationEpoch++;
         releaseDecoder();
         for (const slot of slots.values())
             releaseSlot(slot);

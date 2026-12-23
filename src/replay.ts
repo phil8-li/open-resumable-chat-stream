@@ -12,7 +12,7 @@ import {
 } from "./wire.js"
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
-const REPLAY_DECODE_SCRATCH_BYTES = 8192
+const REPLAY_DECODE_SCRATCH_BYTES = 65536
 let replayDecodeScratch: Uint8Array | undefined
 
 export const DEFAULT_REPLAY_MAX_FRAMES = 1024
@@ -203,17 +203,19 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     }
   }
 
-  function replayAfter(after: number | Cursor): ReplayResult<T> {
-    let afterSequence: number
+  function parseAfterSequence(after: number | Cursor): number {
     if (typeof after === "object" && after !== null) {
       const checked = checkpointCursor(after)
       if (checked.stream !== stream) throw new ChatProtocolError("Wrong stream", "WRONG_STREAM")
-      afterSequence = checked.afterSequence
-    } else if (typeof after === "number" && Number.isSafeInteger(after) && after >= 0) {
-      afterSequence = after
-    } else {
-      throw new ChatProtocolError("Invalid cursor", "INVALID_CURSOR")
+      return checked.afterSequence
     }
+    if (typeof after === "number" && Number.isSafeInteger(after) && after >= 0) {
+      return after
+    }
+    throw new ChatProtocolError("Invalid cursor", "INVALID_CURSOR")
+  }
+
+  function replayAfterSequence(afterSequence: number): ReplayResult<T> {
 
     const earliestSequence = count === 0 ? 0 : totalEvicted + 1
     if (latestSeq === 0) {
@@ -316,10 +318,14 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     }
   }
 
+  function replayAfter(after: number | Cursor): ReplayResult<T> {
+    return replayAfterSequence(parseAfterSequence(after))
+  }
+
   function replayOrThrow(after: number | Cursor): ReplayResult<T> {
-    const result = replayAfter(after)
+    const requestedAfterSequence = parseAfterSequence(after)
+    const result = replayAfterSequence(requestedAfterSequence)
     if (result.gap) {
-      const requestedAfterSequence = typeof after === "number" ? after : after.afterSequence
       throw new ReplayWindowExpiredError({
         stream,
         requestedAfterSequence,

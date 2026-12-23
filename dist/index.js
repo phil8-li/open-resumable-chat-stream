@@ -300,13 +300,11 @@ function frameStream(connect, options, resumable) {
                                 if (backpressure === "error" && stats.queuedFrames >= maxQueuedFrames) {
                                     throw new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT");
                                 }
-                                if (backpressure === "wait" && stats.queuedFrames > 0) {
-                                    await waitForCapacity(lineBytes);
-                                    checkOpen();
-                                }
-                                if (backpressure === "error" || lineBytes > maxQueuedBytes) {
+                                if (lineBytes > maxQueuedBytes || backpressure === "error") {
                                     throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT");
                                 }
+                                await waitForCapacity(lineBytes);
+                                checkOpen();
                             }
                             parser = true;
                             const data = parse(raw.data);
@@ -318,13 +316,17 @@ function frameStream(connect, options, resumable) {
                                 : { stream, sequence, cursor: raw.cursor, data };
                             deliveredSeq = sequence;
                             deliveredCursor = cursor;
-                            recovered();
-                            checkOpen();
+                            if (recoveryStart !== undefined) {
+                                recovered();
+                                checkOpen();
+                            }
                             stats.framesDelivered++;
                             stats.queuedFrames++;
                             stats.queuedBytes += lineBytes;
-                            stats.peakQueuedFrames = Math.max(stats.peakQueuedFrames, stats.queuedFrames);
-                            stats.peakQueuedBytes = Math.max(stats.peakQueuedBytes, stats.queuedBytes);
+                            if (stats.queuedFrames > stats.peakQueuedFrames)
+                                stats.peakQueuedFrames = stats.queuedFrames;
+                            if (stats.queuedBytes > stats.peakQueuedBytes)
+                                stats.peakQueuedBytes = stats.queuedBytes;
                             if (!high && (stats.queuedFrames >= highWaterMarkFrames || stats.queuedBytes >= highWaterMarkBytes)) {
                                 high = true;
                                 emit({ type: "high_water_mark", queuedFrames: stats.queuedFrames, queuedBytes: stats.queuedBytes });

@@ -18,7 +18,7 @@ Install directly from GitHub:
 npm install github:phil8-li/open-resumable-chat-stream
 ```
 
-Or clone and run all 70 tests locally:
+Or clone and run all 77 tests locally:
 
 ```sh
 git clone https://github.com/phil8-li/open-resumable-chat-stream.git
@@ -147,7 +147,7 @@ All exports are available at `@phil8-li/open-resumable-chat-stream`. The `/decod
 - **Browser Web Streams example**: `node examples/browser-readable-stream.mjs` — pure Web Standards (`ReadableStream`, `TextEncoder`, `AbortController`, zero `node:*` imports or `Buffer`), demonstrating split UTF-8, reconnect, `backpressure: "wait"`, mid-write cancellation, and payload-free diagnostics.
 - **Node async durable consumer example**: `node examples/node-async-consumer.mjs` — atomic temp-file + rename disk checkpoints (`ack()` only after durable rename), recoverable drops, `replayOrThrow` resync handling, fatal protocol rejection, and cancellation + resume.
 - **Local HTTP replay server**: `node examples/replay-server.mjs` — request `http://127.0.0.1:8080/?after=0&drop=3` for three messages and a truncated fourth, then resume with `?after=3`. No authentication or persistence is provided.
-- **Standalone 100k-frame stress & minimal reproducer**: `npm run stress` (`node stress.mjs`) — runs 100,000 fixed-seed frames across 100 logical streams with 1,000 interruptions (0 missing, 0 duplicates, active backpressure waits, strict cap assertions, isolated `protocolCpuMs` vs `fixtureGenMs`), a real 100 ms slow consumer + multi-stream independent cancellation scenario, exact retention boundary checks, and raw-byte multi-attempt minimal failure reproducer capture (`--emit-repro`).
+- **Standalone stress, 1M-frame & 100ms RTT suites**: `npm run stress` (`node stress.mjs`) — runs 100,000 fixed-seed frames across 100 concurrent logical streams with 1,000 interruptions (0 missing, 0 duplicates, active backpressure waits, strict cap assertions, isolated `protocolCpuMs` vs `fixtureGenMs`), a real 100 ms slow consumer + multi-stream independent cancellation scenario, exact retention boundary checks, and raw-byte multi-attempt minimal failure reproducer capture (`--emit-repro`). Pass `--challenge` (`node --expose-gc stress.mjs --challenge`) to additionally run the 1,000,000-frame full stress load (dual frame/byte caps, slow consumers, oversized frame rejections, expired cursor resync), 100 concurrent resumable streams × 10,000 frames (1,000,000 frames / 10,000 concurrent reconnects), and the loopback 100 ms RTT 100-frame backlog catch-up benchmark (p95 ~103 ms single-window / ~303 ms 3-RTT vs 1,000 ms target).
 - **Alternating same-machine benchmarks & parity (`bench-compare.mjs`)**: runs ABBA counterbalanced per-group isolated child processes (`--expose-gc`, warmup=2, `n=11`, seed `0x51eed`) on Linux x86_64 Node v24.23.0 against baseline `c199ba8e` (100% identical event-log parity across all 10 checks):
   - **`encodeBatch()` (200k frames, 16.16 MiB wire)**: 238.4 ms → **82.4 ms** (**+189.2% / 2.89×**, 2.43M f/s), peak heap **-34.0%** (65.2 → 43.0 MiB), RSS **-38.9%**.
   - **`encode()` (200k frames, standalone `Uint8Array`)**: 359.0 ms → **206.5 ms** (**+73.9% / 1.74×**, 969k f/s), peak heap **-26.0%** (113.7 → 84.2 MiB), RSS **-16.0%**.
@@ -157,7 +157,7 @@ All exports are available at `@phil8-li/open-resumable-chat-stream`. The `/decod
   - **`readFrames` 10k random splits + 18 reconnects (same API)**: 62.5 ms → **49.6 ms** (**+26.1% / 1.26×**, P95 81.1 → 51.2 ms), peak heap +0.5%.
   - **`reader()` 200k (16 KiB chunks / random splits)**: **+24.4%** (1.59M f/s, heap -0.7%) / **+17.4%** (995k f/s, heap -2.6%).
   - **`readResumableFrames` 50k protocol (49 reconnects)**: 131.6 ms → **112.6 ms** (**+16.9%**, P95 162.2 → 141.6 ms).
-  - **Published artifact**: 17 files, 33.4 kB packed `.tgz` (143.9 kB unpacked, zero runtime dependencies).
+  - **Published artifact**: 17 files, 34.0 kB packed `.tgz` (146.9 kB unpacked, zero runtime dependencies).
 
 These are in-memory Linux/Node 24 fixture results, not network guarantees. See the [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md), [architecture](docs/ARCHITECTURE.md), and [test guide](docs/TESTING.md).
 

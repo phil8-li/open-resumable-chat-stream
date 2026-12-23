@@ -1,4 +1,6 @@
 import assert from "node:assert/strict"
+import { once } from "node:events"
+import { createServer } from "node:http"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
@@ -358,7 +360,7 @@ function makeScenarioAPayload(streamIdx, seq) {
 }
 
 /**
- * Scenario A: 100,000 frames across 100 logical streams (1,000 frames/stream)
+ * Scenario A: 100,000 frames across 100 CONCURRENT logical streams (1,000 frames/stream)
  * with 1,000 deterministic interruptions (10 per stream: mid-frame cuts,
  * multi-byte UTF-8 splits, overlap replays, blank lines, disconnects).
  * Pre-generates wire segments per stream outside protocol timing (`fixtureGenMs`),
@@ -366,7 +368,6 @@ function makeScenarioAPayload(streamIdx, seq) {
  * real `backpressure: "wait"` under delayed acks on a subset of post-reconnect frames.
  */
 export async function runScenarioA(seed, emitReproPath) {
-  const rng = createRng(seed)
   const hasEnhancedApi = typeof chatStream.classifyStreamError === "function"
   const streamCount = 100
   const framesPerStream = 1_000
@@ -381,37 +382,25 @@ export async function runScenarioA(seed, emitReproPath) {
   const maxQueuedFrames = 2
   const maxQueuedBytes = 2048
 
-  let totalDelivered = 0
-  let missingFrames = 0
-  let duplicateDeliveries = 0
-  let totalDuplicatesSuppressed = 0
-  let totalReconnects = 0
   let totalInterruptionsInjected = 0
   let totalBlankLinesInserted = 0
-  let totalBackpressureWaits = 0
-  let peakBufferedBytes = 0
-  let peakQueuedFrames = 0
-  let peakQueuedBytes = 0
-  let fixtureGenMs = 0
-  let transportWaitMs = 0
-  let delayedAckWaitMs = 0
-  let protocolCpuMs = 0
   const diagnosticCounts = Object.create(null)
 
   const disconnectError = new Error("Synthetic transport interruption")
   const wallStart = performance.now()
 
+  // Pre-generate all 100 streams' deterministic wire segments OUTSIDE protocol timing
+  // so every stream can run truly concurrently via Promise.all without fixture bias.
+  const genStart = performance.now()
+  const preparedStreams = new Array(streamCount)
   for (let s = 0; s < streamCount; s++) {
+    const rng = createRng((seed ^ Math.imul(s + 1, 2654435761)) >>> 0)
     const streamName = `stress-${String(s).padStart(3, "0")}`
-    const genStart = performance.now()
-
-    // Deterministic schedule: 10 unique cut points across the 1,000-frame stream.
     const cuts = new Array(interruptionsPerStream)
     for (let b = 0; b < interruptionsPerStream; b++) {
       cuts[b] = b * 100 + 1 + rng.int(98)
     }
 
-    // Pre-build all 11 connection segments (10 interrupted + 1 final) for this stream outside protocol timing.
     const segments = []
     const streamFaultLog = []
     let prevCut = 0
@@ -470,167 +459,205 @@ export async function runScenarioA(seed, emitReproPath) {
       segments.push({ chunks, willInterrupt })
       prevCut = endSeq
     }
-    fixtureGenMs += performance.now() - genStart
+    preparedStreams[s] = { s, streamName, cuts, segments, streamFaultLog }
+  }
+  const fixtureGenMs = performance.now() - genStart
 
-    const recorder = createWireRecorder(3)
-    const streamOpts = {
-      maxBytes,
-      maxPendingBytes,
-      maxQueuedFrames,
-      maxQueuedBytes,
-      maxReconnects: interruptionsPerStream + 2,
-      ...(hasEnhancedApi ? { backpressure: "wait" } : {}),
-    }
+  const protoStart = performance.now()
+  const streamResults = await Promise.all(
+    preparedStreams.map(async ({ s, streamName, cuts, segments, streamFaultLog }) => {
+      const recorder = createWireRecorder(3)
+      const streamOpts = {
+        maxBytes,
+        maxPendingBytes,
+        maxQueuedFrames,
+        maxQueuedBytes,
+        maxReconnects: interruptionsPerStream + 2,
+        ...(hasEnhancedApi ? { backpressure: "wait" } : {}),
+      }
 
-    let attempt = 0
-    let expectedSeq = 1
-    let durableCursor = { stream: streamName, afterSequence: 0 }
-    const lastCutSeq = cuts[cuts.length - 1]
-    // On the first 5 streams, pipeline delayed acks across the tail frames (post-last-cut)
-    // to exercise live `backpressure: "wait"` under maxQueuedFrames=2 without disconnect races.
-    const exerciseBackpressureTail = hasEnhancedApi && s < 5
+      let attempt = 0
+      let expectedSeq = 1
+      let durableCursor = { stream: streamName, afterSequence: 0 }
+      let streamTransportWaitMs = 0
+      let streamDelayedAckMs = 0
+      let streamPeakBufferedBytes = 0
+      let delivered = 0
+      let missing = 0
+      let duplicate = 0
+      const lastCutSeq = cuts[cuts.length - 1]
+      const exerciseBackpressureTail = hasEnhancedApi && s < 5
 
-    const stream = readResumableFrames(
-      async function* connect(cursor) {
-        const tConn = performance.now()
-        const seg = segments[attempt]
-        attempt++
-        const rec = recorder.beginAttempt(attempt, cursor)
-        transportWaitMs += performance.now() - tConn
+      const stream = readResumableFrames(
+        async function* connect(cursor) {
+          const tConn = performance.now()
+          const seg = segments[attempt]
+          attempt++
+          const rec = recorder.beginAttempt(attempt, cursor)
+          streamTransportWaitMs += performance.now() - tConn
 
-        const chunks = seg.chunks
-        for (let i = 0; i < chunks.length; i++) {
-          recorder.recordChunk(rec, chunks[i])
-          yield chunks[i]
-        }
-        if (seg.willInterrupt) {
-          recorder.markDisconnect(rec, disconnectError.message)
-          throw disconnectError
-        }
-      },
-      {
-        cursor: durableCursor,
-        parse: String,
-        ...streamOpts,
-        backoffMs: 0,
-        ...(hasEnhancedApi
-          ? {
-              onDiagnostic: (event) => {
-                diagnosticCounts[event.type] = (diagnosticCounts[event.type] ?? 0) + 1
-              },
+          const chunks = seg.chunks
+          for (let i = 0; i < chunks.length; i++) {
+            recorder.recordChunk(rec, chunks[i])
+            yield chunks[i]
+          }
+          if (seg.willInterrupt) {
+            recorder.markDisconnect(rec, disconnectError.message)
+            throw disconnectError
+          }
+        },
+        {
+          cursor: durableCursor,
+          parse: String,
+          ...streamOpts,
+          backoffMs: 0,
+          ...(hasEnhancedApi
+            ? {
+                onDiagnostic: (event) => {
+                  diagnosticCounts[event.type] = (diagnosticCounts[event.type] ?? 0) + 1
+                },
+              }
+            : {}),
+        },
+      )
+
+      let pendingAckChain = Promise.resolve()
+      let hasPendingDelayedAcks = false
+
+      try {
+        for await (const { frame, ack } of stream) {
+          if (frame.sequence < expectedSeq) {
+            duplicate++
+            throw new Error(`Duplicate delivery on ${streamName}: got ${frame.sequence}, expected ${expectedSeq}`)
+          }
+          if (frame.sequence > expectedSeq) {
+            missing += frame.sequence - expectedSeq
+            throw new Error(`Missing frame(s) on ${streamName}: got ${frame.sequence}, expected ${expectedSeq}`)
+          }
+          const expectedData = makeScenarioAPayload(s, expectedSeq)
+          if (frame.data !== expectedData) {
+            throw new Error(`Payload mismatch on ${streamName}#${expectedSeq}`)
+          }
+
+          const seq = expectedSeq
+          const inDelayedTail =
+            exerciseBackpressureTail && seq > lastCutSeq && seq >= framesPerStream - 6 && seq < framesPerStream
+
+          if (inDelayedTail) {
+            hasPendingDelayedAcks = true
+            pendingAckChain = pendingAckChain.then(async () => {
+              const tWait = performance.now()
+              await sleep(2)
+              streamDelayedAckMs += performance.now() - tWait
+              const nextCur = ack()
+              if (nextCur.afterSequence !== seq || nextCur.cursor !== seq * 3) {
+                throw new Error(`Delayed ack cursor mismatch on ${streamName}#${seq}`)
+              }
+              durableCursor = nextCur
+            })
+          } else {
+            if (hasPendingDelayedAcks) {
+              await pendingAckChain
+              hasPendingDelayedAcks = false
             }
-          : {}),
-      },
-    )
-
-    const streamStart = performance.now()
-    let streamDelayedAckMs = 0
-    let pendingAckChain = Promise.resolve()
-    let hasPendingDelayedAcks = false
-
-    try {
-      for await (const { frame, ack } of stream) {
-        if (frame.sequence < expectedSeq) {
-          duplicateDeliveries++
-          throw new Error(`Duplicate delivery on ${streamName}: got ${frame.sequence}, expected ${expectedSeq}`)
-        }
-        if (frame.sequence > expectedSeq) {
-          missingFrames += frame.sequence - expectedSeq
-          throw new Error(`Missing frame(s) on ${streamName}: got ${frame.sequence}, expected ${expectedSeq}`)
-        }
-        const expectedData = makeScenarioAPayload(s, expectedSeq)
-        if (frame.data !== expectedData) {
-          throw new Error(`Payload mismatch on ${streamName}#${expectedSeq}`)
-        }
-
-        const seq = expectedSeq
-        const inDelayedTail =
-          exerciseBackpressureTail && seq > lastCutSeq && seq >= framesPerStream - 6 && seq < framesPerStream
-
-        if (inDelayedTail) {
-          hasPendingDelayedAcks = true
-          pendingAckChain = pendingAckChain.then(async () => {
-            const tWait = performance.now()
-            await sleep(2)
-            streamDelayedAckMs += performance.now() - tWait
-            const nextCur = ack()
-            if (nextCur.afterSequence !== seq || nextCur.cursor !== seq * 3) {
-              throw new Error(`Delayed ack cursor mismatch on ${streamName}#${seq}`)
+            durableCursor = ack()
+            if (durableCursor.afterSequence !== seq || durableCursor.cursor !== seq * 3) {
+              throw new Error(`Ack cursor mismatch on ${streamName}#${seq}`)
             }
-            durableCursor = nextCur
-          })
-        } else {
-          if (hasPendingDelayedAcks) {
-            await pendingAckChain
-            hasPendingDelayedAcks = false
           }
-          durableCursor = ack()
-          if (durableCursor.afterSequence !== seq || durableCursor.cursor !== seq * 3) {
-            throw new Error(`Ack cursor mismatch on ${streamName}#${seq}`)
+
+          if ((seq & 31) === 0 || seq === framesPerStream) {
+            const st = stream.stats()
+            if (st.bufferedBytes > streamPeakBufferedBytes) streamPeakBufferedBytes = st.bufferedBytes
+            if (st.bufferedBytes > maxBufferedBound) {
+              throw new Error(`bufferedBytes exceeded bound: ${st.bufferedBytes} > ${maxBufferedBound}`)
+            }
           }
+
+          expectedSeq++
+          delivered++
         }
 
-        // Periodic bufferedBytes sample (peakQueuedFrames/Bytes are tracked per frame inside stream.stats()).
-        if ((seq & 31) === 0 || seq === framesPerStream) {
-          const st = stream.stats()
-          if (st.bufferedBytes > peakBufferedBytes) peakBufferedBytes = st.bufferedBytes
-          if (st.bufferedBytes > maxBufferedBound) {
-            throw new Error(`bufferedBytes exceeded bound: ${st.bufferedBytes} > ${maxBufferedBound}`)
-          }
+        if (hasPendingDelayedAcks) {
+          await pendingAckChain
         }
 
-        expectedSeq++
-        totalDelivered++
+        if (expectedSeq - 1 !== framesPerStream) {
+          missing += framesPerStream - (expectedSeq - 1)
+          throw new Error(`Stream ${streamName} ended early at ${expectedSeq - 1} of ${framesPerStream}`)
+        }
+        const st = stream.stats()
+        if (st.bufferedBytes !== 0 || st.queuedFrames !== 0 || st.queuedBytes !== 0) {
+          throw new Error(`Non-zero teardown state on ${streamName}: ${JSON.stringify(st)}`)
+        }
+        if (st.peakQueuedFrames > maxQueuedFrames) {
+          throw new Error(`peakQueuedFrames exceeded bound: ${st.peakQueuedFrames} > ${maxQueuedFrames}`)
+        }
+        if (st.peakQueuedBytes > maxQueuedBytes) {
+          throw new Error(`peakQueuedBytes exceeded bound: ${st.peakQueuedBytes} > ${maxQueuedBytes}`)
+        }
+        return {
+          delivered,
+          missing,
+          duplicate,
+          duplicatesSuppressed: st.duplicatesSuppressed,
+          reconnects: st.reconnects,
+          backpressureWaits: st.backpressureWaits ?? 0,
+          peakBufferedBytes: streamPeakBufferedBytes,
+          peakQueuedFrames: st.peakQueuedFrames,
+          peakQueuedBytes: st.peakQueuedBytes,
+          transportWaitMs: streamTransportWaitMs,
+          delayedAckMs: streamDelayedAckMs,
+        }
+      } catch (error) {
+        const snap = recorder.snapshot()
+        const reproOut = emitReproPath ?? join(tmpdir(), `orcs-failure-repro-${seed}-${streamName}.json`)
+        await writeMinimalRepro(reproOut, {
+          scenario: "scenarioA_100k_100streams_1000interruptions",
+          seed,
+          stream: streamName,
+          initialCursor: snap.initialCursor ?? durableCursor,
+          streamOptions: streamOpts,
+          failingSequenceRange: { start: Math.max(1, expectedSeq - 2), end: Math.min(framesPerStream, expectedSeq + 2) },
+          faultSchedule: streamFaultLog.slice(-3),
+          attempts: snap.attempts,
+          expected: { sequence: expectedSeq, totalFrames: framesPerStream },
+          actual: { error: error instanceof Error ? error.message : String(error), lastCursor: durableCursor },
+        })
+        throw error
       }
+    }),
+  )
+  const protoElapsedMs = performance.now() - protoStart
 
-      if (hasPendingDelayedAcks) {
-        await pendingAckChain
-      }
+  let totalDelivered = 0
+  let missingFrames = 0
+  let duplicateDeliveries = 0
+  let totalDuplicatesSuppressed = 0
+  let totalReconnects = 0
+  let totalBackpressureWaits = 0
+  let peakBufferedBytes = 0
+  let peakQueuedFrames = 0
+  let peakQueuedBytes = 0
+  let transportWaitMs = 0
+  let maxStreamDelayedAckMs = 0
 
-      const streamElapsed = performance.now() - streamStart
-      delayedAckWaitMs += streamDelayedAckMs
-      protocolCpuMs += Math.max(0, streamElapsed - streamDelayedAckMs)
-
-      if (expectedSeq - 1 !== framesPerStream) {
-        missingFrames += framesPerStream - (expectedSeq - 1)
-        throw new Error(`Stream ${streamName} ended early at ${expectedSeq - 1} of ${framesPerStream}`)
-      }
-      const st = stream.stats()
-      if (st.bufferedBytes !== 0 || st.queuedFrames !== 0 || st.queuedBytes !== 0) {
-        throw new Error(`Non-zero teardown state on ${streamName}: ${JSON.stringify(st)}`)
-      }
-      if (st.peakQueuedFrames > peakQueuedFrames) peakQueuedFrames = st.peakQueuedFrames
-      if (st.peakQueuedBytes > peakQueuedBytes) peakQueuedBytes = st.peakQueuedBytes
-      if (st.peakQueuedFrames > maxQueuedFrames) {
-        throw new Error(`peakQueuedFrames exceeded bound: ${st.peakQueuedFrames} > ${maxQueuedFrames}`)
-      }
-      if (st.peakQueuedBytes > maxQueuedBytes) {
-        throw new Error(`peakQueuedBytes exceeded bound: ${st.peakQueuedBytes} > ${maxQueuedBytes}`)
-      }
-      totalDuplicatesSuppressed += st.duplicatesSuppressed
-      totalReconnects += st.reconnects
-      totalBackpressureWaits += st.backpressureWaits ?? 0
-    } catch (error) {
-      const snap = recorder.snapshot()
-      const reproOut = emitReproPath ?? join(tmpdir(), `orcs-failure-repro-${seed}-${streamName}.json`)
-      await writeMinimalRepro(reproOut, {
-        scenario: "scenarioA_100k_100streams_1000interruptions",
-        seed,
-        stream: streamName,
-        initialCursor: snap.initialCursor ?? durableCursor,
-        streamOptions: streamOpts,
-        failingSequenceRange: { start: Math.max(1, expectedSeq - 2), end: Math.min(framesPerStream, expectedSeq + 2) },
-        faultSchedule: streamFaultLog.slice(-3),
-        attempts: snap.attempts,
-        expected: { sequence: expectedSeq, totalFrames: framesPerStream },
-        actual: { error: error instanceof Error ? error.message : String(error), lastCursor: durableCursor },
-      })
-      throw error
-    }
+  for (const r of streamResults) {
+    totalDelivered += r.delivered
+    missingFrames += r.missing
+    duplicateDeliveries += r.duplicate
+    totalDuplicatesSuppressed += r.duplicatesSuppressed
+    totalReconnects += r.reconnects
+    totalBackpressureWaits += r.backpressureWaits
+    if (r.peakBufferedBytes > peakBufferedBytes) peakBufferedBytes = r.peakBufferedBytes
+    if (r.peakQueuedFrames > peakQueuedFrames) peakQueuedFrames = r.peakQueuedFrames
+    if (r.peakQueuedBytes > peakQueuedBytes) peakQueuedBytes = r.peakQueuedBytes
+    transportWaitMs += r.transportWaitMs
+    if (r.delayedAckMs > maxStreamDelayedAckMs) maxStreamDelayedAckMs = r.delayedAckMs
   }
 
   const totalWallMs = performance.now() - wallStart
-  const isolatedProtocolCpuMs = Math.max(0.01, protocolCpuMs - transportWaitMs)
+  const isolatedProtocolCpuMs = Math.max(0.01, protoElapsedMs - maxStreamDelayedAckMs)
 
   assert.equal(totalDelivered, expectedTotalFrames)
   assert.equal(missingFrames, 0)
@@ -647,6 +674,7 @@ export async function runScenarioA(seed, emitReproPath) {
 
   return {
     passed: true,
+    concurrent: true,
     streams: streamCount,
     framesPerStream,
     totalFramesDelivered: totalDelivered,
@@ -670,7 +698,7 @@ export async function runScenarioA(seed, emitReproPath) {
       totalWallMs: +totalWallMs.toFixed(2),
       fixtureGenMs: +fixtureGenMs.toFixed(2),
       transportWaitMs: +transportWaitMs.toFixed(2),
-      delayedAckWaitMs: +delayedAckWaitMs.toFixed(2),
+      delayedAckWaitMs: +maxStreamDelayedAckMs.toFixed(2),
       protocolCpuMs: +isolatedProtocolCpuMs.toFixed(2),
       protocolFramesPerSec: Math.round(totalDelivered / (isolatedProtocolCpuMs / 1000)),
     },
@@ -1795,14 +1823,491 @@ export async function runReproSelfTest(seed, emitReproPath) {
   }
 }
 
+const MIB = 1024 * 1024
+
+function percentile(sorted, p) {
+  if (sorted.length === 0) return 0
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+  return sorted[idx]
+}
+
+function summarizeLatency(samples) {
+  const sorted = [...samples].sort((a, b) => a - b)
+  const n = sorted.length
+  const mean = sorted.reduce((a, b) => a + b, 0) / n
+  const out = {
+    n,
+    minMs: +sorted[0].toFixed(3),
+    meanMs: +mean.toFixed(3),
+    p50Ms: +percentile(sorted, 50).toFixed(3),
+  }
+  if (n >= 20) out.p95Ms = +percentile(sorted, 95).toFixed(3)
+  if (n >= 100) out.p99Ms = +percentile(sorted, 99).toFixed(3)
+  out.maxMs = +sorted[n - 1].toFixed(3)
+  return out
+}
+
+function getMaxRssMiB() {
+  const raw = process.resourceUsage().maxRSS
+  return +(process.platform === "darwin" ? raw / MIB : raw / 1024).toFixed(2)
+}
+
+function maybeGc() {
+  if (typeof globalThis.gc === "function") {
+    globalThis.gc()
+    globalThis.gc()
+  }
+}
+
+/**
+ * Scenario D (`--challenge`): 1,000,000-frame full stress load with slow consumers,
+ * oversized frame rejections, dual frame-count (1024) + byte-size replay caps,
+ * expired cursor resync checks, and bounded heap/RSS.
+ */
+export async function runScenario1M(seed = DEFAULT_SEED, mod = chatStream) {
+  maybeGc()
+  const heapStartMiB = +(process.memoryUsage().heapUsed / MIB).toFixed(2)
+  const rssStartMiB = +(process.memoryUsage().rss / MIB).toFixed(2)
+  let peakHeapMiB = heapStartMiB
+
+  const totalFrames = 1_000_000
+  const batchSize = 4000
+  const replayMaxFrames = 1024
+  const replayMaxBytes = 128 * 1024
+  const byteCapBytes = 4096
+  const maxFrameBytes = 4096
+  const maxPendingBytes = 64 * 1024
+  const streamName = "stress-1m"
+  const rng = createRng(seed)
+
+  const replayBuf = mod.createReplayBuffer({ stream: streamName, maxFrames: replayMaxFrames, maxBytes: replayMaxBytes })
+  const byteCapReplay = mod.createReplayBuffer({ stream: "byte-cap-1m", maxFrames: 1024, maxBytes: byteCapBytes })
+
+  let cursor = { stream: streamName, afterSequence: 0 }
+  let delivered = 0
+  let reconnects = 0
+  let duplicatesSuppressed = 0
+  let oversizedRejectedReplay = 0
+  let oversizedRejectedDecoder = 0
+  let expiredCursorChecks = 0
+
+  const t0 = performance.now()
+
+  for (let startSeq = 1; startSeq <= totalFrames; startSeq += batchSize) {
+    const endSeq = Math.min(totalFrames, startSeq + batchSize - 1)
+    const isReconnectBoundary = startSeq > 1 && (startSeq - 1) % 20_000 === 0
+    const wireStart = isReconnectBoundary ? Math.max(1, startSeq - 2) : startSeq
+
+    const batch = new Array(endSeq - wireStart + 1)
+    for (let seq = wireStart; seq <= endSeq; seq++) {
+      batch[seq - wireStart] = { stream: streamName, sequence: seq, cursor: seq * 2, data: `f${seq}-雨🌍` }
+    }
+    let wire = mod.encodeBatch(batch)
+    const willReconnectAfter = endSeq < totalFrames && endSeq % 20_000 === 0
+    if (willReconnectAfter) {
+      const partial = mod.encode({
+        stream: streamName,
+        sequence: endSeq + 1,
+        cursor: (endSeq + 1) * 2,
+        data: `f${endSeq + 1}-雨🌍`,
+      })
+      wire = Buffer.concat([wire, partial.subarray(0, 1 + rng.int(partial.byteLength - 2))])
+    }
+
+    const r = mod.reader(cursor, String, maxFrameBytes)
+    const accept = (f) => {
+      assert.equal(f.sequence, ++delivered)
+    }
+    for (let off = 0; off < wire.byteLength; ) {
+      const step = 1024 + rng.int(8192)
+      const next = Math.min(wire.byteLength, off + step)
+      r.push(wire.subarray(off, next), accept)
+      off = next
+    }
+    if (endSeq === totalFrames) r.finish(accept)
+    else if (willReconnectAfter) reconnects++
+    duplicatesSuppressed += r.stats().duplicatesSuppressed
+    cursor = r.cursor()
+
+    if (startSeq === 1 || endSeq % 100_000 === 0) {
+      for (let k = 0; k < 150; k++) {
+        const nextIdx = replayBuf.latestCursor().afterSequence + 1
+        replayBuf.append(`rb-${nextIdx}-雨`, nextIdx * 2)
+        if (k === 75) {
+          const sizeBefore = replayBuf.size
+          const bytesBefore = replayBuf.stats().bytes
+          const seqBefore = replayBuf.latestCursor().afterSequence
+          assert.throws(
+            () => replayBuf.append("X".repeat(replayMaxBytes + 128)),
+            (e) => e instanceof mod.ChatProtocolError && e.code === "FRAME_BYTE_LIMIT",
+          )
+          assert.equal(replayBuf.size, sizeBefore)
+          assert.equal(replayBuf.stats().bytes, bytesBefore)
+          assert.equal(replayBuf.latestCursor().afterSequence, seqBefore)
+          oversizedRejectedReplay++
+        }
+        assert.ok(replayBuf.size <= replayMaxFrames)
+        assert.ok(replayBuf.stats().bytes <= replayMaxBytes)
+      }
+      for (let k = 0; k < 40; k++) {
+        byteCapReplay.append(`bc-${byteCapReplay.latestCursor().afterSequence + 1}-${"z".repeat(180)}`)
+        assert.ok(byteCapReplay.stats().bytes <= byteCapBytes)
+        assert.ok(byteCapReplay.size < 1024)
+      }
+      const badDec = new mod.ChatNdjsonDecoder(maxFrameBytes, maxPendingBytes)
+      assert.throws(
+        () => badDec.pushEach(mod.encode({ stream: streamName, sequence: 1, data: "O".repeat(maxFrameBytes + 64) }), () => {}),
+        (e) => e instanceof mod.ChatProtocolError && e.code === "FRAME_BYTE_LIMIT",
+      )
+      assert.equal(badDec.bufferedBytes, 0)
+      oversizedRejectedDecoder++
+
+      if (replayBuf.evictedBefore() > 1) {
+        assert.throws(
+          () => replayBuf.replayOrThrow(replayBuf.evictedBefore() - 2),
+          (e) => e instanceof mod.ReplayWindowExpiredError && e.resyncRequired === true && e.code === "REPLAY_WINDOW_EXPIRED",
+        )
+        expiredCursorChecks++
+      }
+      const curHeap = +(process.memoryUsage().heapUsed / MIB).toFixed(2)
+      if (curHeap > peakHeapMiB) peakHeapMiB = curHeap
+    }
+  }
+
+  // Slow consumer with backpressure:"wait" + dual frame/byte queue caps + immediate oversized failure check
+  const slowStreamName = "slow-1m"
+  const slowFrames = Array.from({ length: 20 }, (_, i) => ({
+    stream: slowStreamName,
+    sequence: i + 1,
+    cursor: (i + 1) * 5,
+    data: `slow-${i + 1}-雨🌍`,
+  }))
+  const slowWire = mod.encodeBatch(slowFrames)
+  const sampleLineBytes = mod.encode(slowFrames[0]).byteLength - 1
+  let slowDelivered = 0
+  const slowStream = mod.readFrames(
+    (async function* () {
+      for (let off = 0; off < slowWire.byteLength; off += 64) {
+        yield slowWire.subarray(off, Math.min(slowWire.byteLength, off + 64))
+      }
+    })(),
+    {
+      cursor: { stream: slowStreamName, afterSequence: 0 },
+      parse: String,
+      maxQueuedFrames: 2,
+      maxQueuedBytes: sampleLineBytes * 2 + 16,
+      maxPendingBytes: 4096,
+      backpressure: "wait",
+    },
+  )
+  let pendingAck = Promise.resolve()
+  for await (const { frame, ack } of slowStream) {
+    assert.equal(frame.sequence, ++slowDelivered)
+    if (frame.sequence < 20) {
+      pendingAck = pendingAck.then(async () => {
+        await sleep(2)
+        ack()
+      })
+    } else {
+      await pendingAck
+      ack()
+    }
+  }
+  const slowStats = slowStream.stats()
+  assert.equal(slowDelivered, 20)
+  assert.ok(slowStats.peakQueuedFrames <= 2)
+  assert.ok(slowStats.peakQueuedBytes <= sampleLineBytes * 2 + 16)
+  assert.equal(slowStats.bufferedBytes, 0)
+
+  const elapsedMs = performance.now() - t0
+  maybeGc()
+  const heapEndMiB = +(process.memoryUsage().heapUsed / MIB).toFixed(2)
+  const rssEndMiB = +(process.memoryUsage().rss / MIB).toFixed(2)
+
+  assert.equal(delivered, totalFrames)
+  assert.equal(cursor.afterSequence, totalFrames)
+  assert.equal(cursor.cursor, totalFrames * 2)
+
+  return {
+    passed: true,
+    totalFrames,
+    elapsedMs: +elapsedMs.toFixed(2),
+    framesPerSec: Math.round(totalFrames / (elapsedMs / 1000)),
+    reconnects,
+    duplicatesSuppressed,
+    missingFrames: 0,
+    duplicateDeliveries: 0,
+    replayFrameCap: { maxFrames: replayMaxFrames, peakFrames: replayBuf.stats().peakFrames, size: replayBuf.size },
+    replayByteCap: { maxBytes: byteCapBytes, peakBytes: byteCapReplay.stats().peakBytes, size: byteCapReplay.size },
+    oversizedRejectedReplay,
+    oversizedRejectedDecoder,
+    expiredCursorChecks,
+    slowConsumer: {
+      delivered: slowDelivered,
+      backpressureWaits: slowStats.backpressureWaits,
+      peakQueuedFrames: slowStats.peakQueuedFrames,
+      peakQueuedBytes: slowStats.peakQueuedBytes,
+    },
+    memory: {
+      heapStartMiB,
+      peakHeapMiB,
+      heapEndMiB,
+      heapGrowthAfterGcMiB: +(heapEndMiB - heapStartMiB).toFixed(2),
+      rssStartMiB,
+      rssEndMiB,
+      maxRssMiB: getMaxRssMiB(),
+    },
+  }
+}
+
+/**
+ * Scenario E (`--challenge`): 100 concurrent resumable streams x 10,000 frames = 1,000,000 frames
+ * with 10,000 concurrent reconnects (100 reconnects/stream, mid-frame UTF-8 cuts, overlap replays).
+ */
+export async function runScenarioConcurrent1M(seed = DEFAULT_SEED, mod = chatStream) {
+  maybeGc()
+  const heapStartMiB = +(process.memoryUsage().heapUsed / MIB).toFixed(2)
+  const streamCount = 100
+  const framesPerStream = 10_000
+  const reconnectsPerStream = 100
+  const segmentLen = framesPerStream / reconnectsPerStream // 100 frames per connection segment
+  const disconnectErr = new Error("concurrent 10k reconnect synthetic drop")
+
+  const wallStart = performance.now()
+  let peakHeapMiB = heapStartMiB
+
+  const results = await Promise.all(
+    Array.from({ length: streamCount }, async (_, s) => {
+      const name = `c1m-${String(s).padStart(3, "0")}`
+      const rng = createRng((seed ^ Math.imul(s + 17, 2654435761)) >>> 0)
+      let expected = 1
+      let cursor = { stream: name, afterSequence: 0 }
+      let attempt = 0
+
+      const stream = mod.readResumableFrames(
+        async function* (cur) {
+          attempt++
+          const startSeq = cur.afterSequence > 0 ? cur.afterSequence : 1 // 1 overlap frame per reconnect
+          const willDrop = attempt <= reconnectsPerStream
+          const endSeq = willDrop ? Math.min(framesPerStream - 1, attempt * segmentLen) : framesPerStream
+          const batch = new Array(endSeq - startSeq + 1)
+          for (let seq = startSeq; seq <= endSeq; seq++) {
+            batch[seq - startSeq] = { stream: name, sequence: seq, cursor: seq * 2, data: `m${s}#${seq}雨` }
+          }
+          let wire = mod.encodeBatch(batch)
+          if (willDrop) {
+            const partial = mod.encode({
+              stream: name,
+              sequence: endSeq + 1,
+              cursor: (endSeq + 1) * 2,
+              data: `m${s}#${endSeq + 1}雨`,
+            })
+            wire = Buffer.concat([wire, partial.subarray(0, 1 + rng.int(partial.byteLength - 2))])
+          }
+          for (let off = 0; off < wire.byteLength; ) {
+            const step = 512 + rng.int(3584)
+            const next = Math.min(wire.byteLength, off + step)
+            yield wire.subarray(off, next)
+            off = next
+          }
+          if (willDrop) throw disconnectErr
+        },
+        {
+          cursor,
+          parse: String,
+          maxReconnects: reconnectsPerStream + 2,
+          maxQueuedFrames: 4,
+          maxQueuedBytes: 8192,
+          maxPendingBytes: 16384,
+          backpressure: "wait",
+          backoffMs: 0,
+        },
+      )
+
+      for await (const { frame, ack } of stream) {
+        assert.equal(frame.sequence, expected++)
+        cursor = ack()
+      }
+      assert.equal(expected - 1, framesPerStream)
+      const st = stream.stats()
+      assert.equal(st.bufferedBytes, 0)
+      assert.equal(st.queuedFrames, 0)
+      assert.equal(st.queuedBytes, 0)
+      if ((s & 7) === 0) {
+        const h = +(process.memoryUsage().heapUsed / MIB).toFixed(2)
+        if (h > peakHeapMiB) peakHeapMiB = h
+      }
+      return { delivered: st.framesDelivered, reconnects: st.reconnects, dupSup: st.duplicatesSuppressed }
+    }),
+  )
+
+  const wallMs = performance.now() - wallStart
+  maybeGc()
+  const heapEndMiB = +(process.memoryUsage().heapUsed / MIB).toFixed(2)
+  const totalFrames = results.reduce((a, r) => a + r.delivered, 0)
+  const totalReconnects = results.reduce((a, r) => a + r.reconnects, 0)
+  const duplicatesSuppressed = results.reduce((a, r) => a + r.dupSup, 0)
+  assert.equal(totalFrames, streamCount * framesPerStream)
+  assert.equal(totalReconnects, streamCount * reconnectsPerStream)
+
+  return {
+    passed: true,
+    concurrentStreams: streamCount,
+    framesPerStream,
+    totalFrames,
+    totalReconnects,
+    duplicatesSuppressed,
+    missingFrames: 0,
+    duplicateDeliveries: 0,
+    totalWallMs: +wallMs.toFixed(2),
+    framesPerSec: Math.round(totalFrames / (wallMs / 1000)),
+    memory: {
+      heapStartMiB,
+      peakHeapMiB,
+      heapEndMiB,
+      heapGrowthAfterGcMiB: +(heapEndMiB - heapStartMiB).toFixed(2),
+      maxRssMiB: getMaxRssMiB(),
+    },
+  }
+}
+
+/**
+ * Scenario F (`--challenge`): Local 100ms RTT catch-up benchmark (100-frame backlog
+ * over loopback HTTP at fixed 100ms RTT, target p95 <= 1000ms).
+ */
+export async function runScenarioRtt100ms(
+  { singleRounds = 100, multiRounds = 20, warmup = 2 } = {},
+  mod = chatStream,
+) {
+  const backlogFrames = 100
+  const rttMs = 100
+  const streamName = "rtt-catchup"
+  const rb = mod.createReplayBuffer({ stream: streamName, maxFrames: 256 })
+  for (let i = 1; i <= 150; i++) {
+    rb.append(`Backlog token #${i}: 雨 🌍 payload for catch-up`, i * 10)
+  }
+
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1")
+    const after = Number(url.searchParams.get("after") ?? "0")
+    const mode = url.searchParams.get("mode") ?? "single-window"
+    setTimeout(() => {
+      const overlapStart = Math.max(0, after - 1)
+      const replay = rb.replayOrThrow(overlapStart)
+      const wire = Buffer.concat(replay.encoded.map((b) => Buffer.from(b)))
+      res.writeHead(200, { "Content-Type": "application/x-ndjson" })
+      if (mode === "multi-window") {
+        const partSize = Math.ceil(wire.byteLength / 3)
+        res.write(wire.subarray(0, partSize))
+        setTimeout(() => {
+          res.write(wire.subarray(partSize, partSize * 2))
+          setTimeout(() => {
+            res.end(wire.subarray(partSize * 2))
+          }, rttMs)
+        }, rttMs)
+      } else {
+        res.end(wire)
+      }
+    }, rttMs)
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const baseUrl = `http://127.0.0.1:${server.address().port}/stream`
+
+  async function measureOnce(mode) {
+    const startCursor = { stream: streamName, afterSequence: 50, cursor: 500 }
+    let firstConnect = true
+    let catchupStart = 0
+    let delivered = 0
+    const stream = mod.readResumableFrames(
+      async (cursor, signal) => {
+        if (firstConnect) {
+          firstConnect = false
+          catchupStart = performance.now()
+          throw new Error("Simulated link drop before catch-up")
+        }
+        const res = await fetch(`${baseUrl}?after=${cursor.afterSequence}&mode=${mode}`, { signal })
+        assert.equal(res.status, 200)
+        return res.body
+      },
+      {
+        cursor: startCursor,
+        parse: String,
+        maxReconnects: 2,
+        backoffMs: 0,
+        backpressure: "wait",
+        maxQueuedFrames: 8,
+      },
+    )
+    for await (const { frame, ack } of stream) {
+      delivered++
+      assert.equal(frame.sequence, 50 + delivered)
+      ack()
+    }
+    const catchupMs = performance.now() - catchupStart
+    assert.equal(delivered, backlogFrames)
+    const st = stream.stats()
+    assert.equal(st.reconnects, 1)
+    assert.equal(st.duplicatesSuppressed, 1)
+    assert.equal(st.bufferedBytes, 0)
+    return { catchupMs, firstFrameRecoveryMs: st.lastRecoveryMs }
+  }
+
+  try {
+    for (let i = 0; i < warmup; i++) await measureOnce("single-window")
+    const singleCatchup = []
+    const singleFirst = []
+    for (let i = 0; i < singleRounds; i++) {
+      const r = await measureOnce("single-window")
+      singleCatchup.push(r.catchupMs)
+      singleFirst.push(r.firstFrameRecoveryMs)
+    }
+    for (let i = 0; i < warmup; i++) await measureOnce("multi-window")
+    const multiCatchup = []
+    for (let i = 0; i < multiRounds; i++) {
+      const r = await measureOnce("multi-window")
+      multiCatchup.push(r.catchupMs)
+    }
+
+    const singleSummary = summarizeLatency(singleCatchup)
+    const multiSummary = summarizeLatency(multiCatchup)
+    assert.ok(singleSummary.p95Ms <= 1000, `single-window p95 exceeded 1000ms: ${singleSummary.p95Ms}`)
+    assert.ok(multiSummary.p95Ms <= 1000, `multi-window p95 exceeded 1000ms: ${multiSummary.p95Ms}`)
+
+    return {
+      passed: true,
+      rttMs,
+      backlogFrames,
+      targetP95Ms: 1000,
+      warmup,
+      singleWindowHttp: {
+        catchupMs: singleSummary,
+        firstFrameRecoveryMs: summarizeLatency(singleFirst),
+        meetsTarget: singleSummary.p95Ms <= 1000,
+      },
+      multiWindow3RttHttp: {
+        catchupMs: multiSummary,
+        meetsTarget: multiSummary.p95Ms <= 1000,
+      },
+    }
+  } finally {
+    server.close()
+    server.closeAllConnections()
+  }
+}
+
 export async function runStressSuite(options = {}) {
   const seed = options.seed !== undefined ? Number(options.seed) >>> 0 : DEFAULT_SEED
   const emitReproPath = options.emitReproPath ?? null
+  const challenge = Boolean(options.challenge)
 
   const scenarioA = await runScenarioA(seed, emitReproPath)
   const scenarioB = await runScenarioB(seed, emitReproPath)
   const scenarioC = await runScenarioC(seed, emitReproPath)
   const reproSelfTest = await runReproSelfTest(seed, emitReproPath)
+  const scenarioD = challenge ? await runScenario1M(seed) : undefined
+  const scenarioE = challenge ? await runScenarioConcurrent1M(seed) : undefined
+  const scenarioF = challenge ? await runScenarioRtt100ms() : undefined
 
   return {
     suite: "open-resumable-chat-stream-stress",
@@ -1814,6 +2319,13 @@ export async function runStressSuite(options = {}) {
     scenarioB_100ms_slow_consumer_cancel_backpressure: scenarioB,
     scenarioC_out_of_replay_window_resync: scenarioC,
     minimalReproSelfTest: reproSelfTest,
+    ...(challenge
+      ? {
+          scenarioD_1m_frames_slow_oversized_caps: scenarioD,
+          scenarioE_100_concurrent_streams_1m_frames_10k_reconnects: scenarioE,
+          scenarioF_100ms_rtt_100frame_catchup: scenarioF,
+        }
+      : {}),
   }
 }
 
@@ -1821,6 +2333,7 @@ function parseCliArgs(argv) {
   let seed = DEFAULT_SEED
   let emitReproPath = null
   let jsonOnly = false
+  let challenge = false
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--seed") {
@@ -1831,19 +2344,21 @@ function parseCliArgs(argv) {
       emitReproPath = next
     } else if (arg === "--json") {
       jsonOnly = true
+    } else if (arg === "--challenge" || arg === "--full") {
+      challenge = true
     } else if (arg === "--help" || arg === "-h") {
-      console.log("Usage: node stress.mjs [--seed <hex|int>] [--emit-repro <path>] [--json]")
+      console.log("Usage: node stress.mjs [--seed <hex|int>] [--emit-repro <path>] [--challenge] [--json]")
       process.exit(0)
     } else {
       throw new Error(`Unknown argument: ${arg}`)
     }
   }
-  return { seed, emitReproPath, jsonOnly }
+  return { seed, emitReproPath, jsonOnly, challenge }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { seed, emitReproPath, jsonOnly } = parseCliArgs(process.argv.slice(2))
-  const report = await runStressSuite({ seed, emitReproPath })
+  const { seed, emitReproPath, jsonOnly, challenge } = parseCliArgs(process.argv.slice(2))
+  const report = await runStressSuite({ seed, emitReproPath, challenge })
   if (jsonOnly) {
     console.log(JSON.stringify(report, null, 2))
   } else {
@@ -1853,7 +2368,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const r = report.minimalReproSelfTest
     console.log(`Stress Suite PASSED (seed=${report.seedHex}, node=${report.nodeVersion})`)
     console.log(
-      `  Scenario A: ${a.totalFramesDelivered.toLocaleString()} frames / ${a.streams} streams / ${a.reconnectsObserved} reconnects | missing=${a.missingFrames} dup=${a.duplicateDeliveries} bpWaits=${a.backpressureWaits} | peakBuf=${a.bounds.peakBufferedBytes}B peakQ=${a.bounds.peakQueuedFrames} (${a.bounds.peakQueuedBytes}B) | protocolCpu=${a.timing.protocolCpuMs}ms fixtureGen=${a.timing.fixtureGenMs}ms (${a.timing.protocolFramesPerSec.toLocaleString()} f/s)`,
+      `  Scenario A (concurrent): ${a.totalFramesDelivered.toLocaleString()} frames / ${a.streams} streams / ${a.reconnectsObserved} reconnects | missing=${a.missingFrames} dup=${a.duplicateDeliveries} bpWaits=${a.backpressureWaits} | peakBuf=${a.bounds.peakBufferedBytes}B peakQ=${a.bounds.peakQueuedFrames} (${a.bounds.peakQueuedBytes}B) | protocolCpu=${a.timing.protocolCpuMs}ms fixtureGen=${a.timing.fixtureGenMs}ms (${a.timing.protocolFramesPerSec.toLocaleString()} f/s)`,
     )
     console.log(
       `  Scenario B: 100ms slow consumer (${b.slowConsumer100ms.framesCommitted} frames, memoryTransport=${b.slowConsumer100ms.memoryTransportUsed}) | consumerWait=${b.slowConsumer100ms.timing.consumerWaitMs}ms networkWait=${b.slowConsumer100ms.timing.networkWaitMs}ms protocolCpu=${b.slowConsumer100ms.timing.protocolCpuMs}ms | multi-chunk bpWaits=${b.backpressureWaitMultiChunk.waits} pullGated=${b.backpressureWaitMultiChunk.upstreamPullGated} | cancel+resume ok | multi-stream cancel ok (native=${b.multiStreamIndependentCancellation.nativeMuxCancelSupported})`,
@@ -1864,5 +2379,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(
       `  Repro Self-Test: multi-attempt (${r.multiAttemptReplay.driver}: reconnects=${r.multiAttemptReplay.reconnects}, dupSup=${r.multiAttemptReplay.duplicatesSuppressed}, err=${r.multiAttemptReplay.reproducedError}/${r.multiAttemptReplay.reproducedCode}) & single-attempt (${r.singleAttemptReplay.driver}: err=${r.singleAttemptReplay.reproducedError}/${r.singleAttemptReplay.reproducedCode})${r.emittedPath ? ` -> ${r.emittedPath}` : ""}`,
     )
+    if (challenge) {
+      const d = report.scenarioD_1m_frames_slow_oversized_caps
+      const e = report.scenarioE_100_concurrent_streams_1m_frames_10k_reconnects
+      const f = report.scenarioF_100ms_rtt_100frame_catchup
+      console.log(
+        `  Scenario D (1M): ${d.totalFrames.toLocaleString()} frames in ${d.elapsedMs}ms (${d.framesPerSec.toLocaleString()} f/s) | reconnects=${d.reconnects} dupSup=${d.duplicatesSuppressed} | replayCaps=${d.replayFrameCap.peakFrames}/${d.replayFrameCap.maxFrames} frames, ${d.replayByteCap.peakBytes}/${d.replayByteCap.maxBytes}B | heapGrowth=${d.memory.heapGrowthAfterGcMiB}MiB maxRSS=${d.memory.maxRssMiB}MiB`,
+      )
+      console.log(
+        `  Scenario E (100 concurrent x 10k): ${e.totalFrames.toLocaleString()} frames / ${e.totalReconnects.toLocaleString()} reconnects in ${e.totalWallMs}ms (${e.framesPerSec.toLocaleString()} f/s) | missing=0 dup=0 | heapGrowth=${e.memory.heapGrowthAfterGcMiB}MiB`,
+      )
+      console.log(
+        `  Scenario F (100ms RTT catch-up): single-window n=${f.singleWindowHttp.catchupMs.n} p50=${f.singleWindowHttp.catchupMs.p50Ms}ms p95=${f.singleWindowHttp.catchupMs.p95Ms}ms p99=${f.singleWindowHttp.catchupMs.p99Ms}ms max=${f.singleWindowHttp.catchupMs.maxMs}ms | 3-RTT n=${f.multiWindow3RttHttp.catchupMs.n} p50=${f.multiWindow3RttHttp.catchupMs.p50Ms}ms p95=${f.multiWindow3RttHttp.catchupMs.p95Ms}ms max=${f.multiWindow3RttHttp.catchupMs.maxMs}ms`,
+      )
+    }
   }
 }

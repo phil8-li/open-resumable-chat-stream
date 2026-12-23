@@ -48,6 +48,10 @@ let cachedStreamStrKey = ""
 let cachedStreamPrefixStr = '{"stream":"","sequence":'
 let cachedStreamBytesKey = ""
 let cachedStreamPrefixBytes: Uint8Array = UTF8_ENCODER.encode('{"stream":"","sequence":')
+let cachedDecodeStream = ""
+let cachedDecodePrefix = ""
+let cachedDecodeFirstChar = -1
+let prevDecodeStream = ""
 
 // SIMD boolean check (zero RegExpExecArray allocation) for characters requiring JSON escaping.
 const HAS_JSON_ESCAPE_OR_CTRL_RE = /[\x00-\x1f"\\]/
@@ -56,13 +60,34 @@ const HAS_JSON_ESCAPE_OR_CTRL_RE = /[\x00-\x1f"\\]/
 // {"stream":"<plain>","sequence":<safeInt>[,"cursor":<safeInt>],"data":"<plain>"}
 function tryDecodeCanonicalStringFrame(line: string, len: number): Frame<unknown> | undefined {
   // Minimum valid: {"stream":"a","sequence":1,"data":""} (len 37)
-  if (!line.startsWith('{"stream":"')) return undefined
-  const streamEnd = line.indexOf('","sequence":', 11)
-  if (streamEnd <= 11) return undefined
-  const stream = line.slice(11, streamEnd)
-  if (HAS_JSON_ESCAPE_OR_CTRL_RE.test(stream)) return undefined
+  let stream: string
+  let i: number
+  const prefix = cachedDecodePrefix
+  if (
+    prefix.length > 0 &&
+    line.charCodeAt(11) === cachedDecodeFirstChar &&
+    line.startsWith(prefix)
+  ) {
+    stream = cachedDecodeStream
+    i = prefix.length
+  } else {
+    if (!line.startsWith('{"stream":"')) return undefined
+    const streamEnd = line.indexOf('","sequence":', 11)
+    if (streamEnd <= 11) return undefined
+    stream = line.slice(11, streamEnd)
+    if (HAS_JSON_ESCAPE_OR_CTRL_RE.test(stream)) return undefined
+    if (stream.length <= MAX_CACHED_STREAM_CHARS) {
+      if (stream === prevDecodeStream) {
+        cachedDecodeStream = stream
+        cachedDecodeFirstChar = stream.charCodeAt(0)
+        cachedDecodePrefix = `{"stream":"${stream}","sequence":`
+      } else {
+        prevDecodeStream = stream
+      }
+    }
+    i = streamEnd + 13
+  }
 
-  let i = streamEnd + 13
   const seqStart = i
   if (i >= len) return undefined
   const firstSeq = line.charCodeAt(i)
@@ -76,7 +101,8 @@ function tryDecodeCanonicalStringFrame(line: string, len: number): Frame<unknown
       i++
     } else break
   }
-  if (i - seqStart > 16 || !Number.isSafeInteger(sequence)) return undefined
+  const seqDigits = i - seqStart
+  if (seqDigits > 16 || (seqDigits === 16 && !Number.isSafeInteger(sequence))) return undefined
 
   let cursor: number | undefined
   if (line.charCodeAt(i + 2) === 99 && line.startsWith(',"cursor":', i)) {
@@ -94,7 +120,8 @@ function tryDecodeCanonicalStringFrame(line: string, len: number): Frame<unknown
         i++
       } else break
     }
-    if (i - curStart > 16 || !Number.isSafeInteger(curVal)) return undefined
+    const curDigits = i - curStart
+    if (curDigits > 16 || (curDigits === 16 && !Number.isSafeInteger(curVal))) return undefined
     cursor = curVal
   }
 
