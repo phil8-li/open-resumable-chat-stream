@@ -114,6 +114,18 @@ test('R08 a full stream parks and opens again; today it stops its siblings or lo
   for (let s = 65; s <= rounds; s++) mux.push(line('slow', s), d => { got.push(d.frame.sequence); d.ack() })
   assert.deepEqual(got, Array.from({ length: rounds }, (_, i) => i + 1))
   assert.equal(mux.stats('slow').state, 'live')
+
+  // A stream that leaves while it is parked or failed is not counted any more.
+  const counts = () => { const { activeStreams, parkedStreams, failedStreams } = mux.stats(); return [activeStreams, parkedStreams, failedStreams] }
+  for (const leave of ['cancel', 'unregister']) {
+    mux.push(join(Array.from({ length: 65 }, (_, i) => line(leave, i + 1)), line(`${leave} failed`, 2)))
+    assert.deepEqual(counts(), [102, 1, 1])
+    mux[leave](leave)
+    mux[leave](`${leave} failed`)
+    assert.deepEqual(counts(), [100, 0, 0])
+  }
+  mux.close()
+  assert.deepEqual(counts(), [0, 0, 0])
 })
 
 test('R09 one multiplexer crosses reconnects with its queues, open acks and cancels; today a half line stops it', () => {
@@ -549,6 +561,11 @@ function schedule(seed, totals) {
     mux.push(bytes, drainMode ? undefined : accept)
     if (drainMode && r() < 0.7) for (const s of mux.ready()) for (const d of mux.drain(s)) accept(d)
   }
+  // A parked stream is rare and hard, so choose one half of the time.
+  const victim = () => {
+    const names = [...streams.keys()], parked = names.filter(s => mux.stats(s)?.state === 'parked')
+    return pick(parked.length > 0 && r() < 0.5 ? parked : names)
+  }
   const step = {
     up() { if (up.length) { const q = up.shift(); server.request(q); if (q.type === 'window' && r() < 0.2) server.request(q) } },
     send() { const ready = server.ready(); if (ready.length) pipe.push(server.take(pick(ready))) },
@@ -567,10 +584,10 @@ function schedule(seed, totals) {
       server.lanes.clear()
       up = mux.reconnect()
     },
-    cancel() { if (r() > 0.05) return; const name = pick([...streams.keys()]), s = streams.get(name); if (mux.cancel(name)) { s.cancelled = true; s.open = []; totals.cancels++ } },
+    cancel() { if (r() > 0.05) return; const name = victim(), s = streams.get(name); if (mux.cancel(name)) { s.cancelled = true; s.open = []; totals.cancels++ } },
     resync() {
       if (r() > 0.1) return
-      const name = pick([...streams.keys()]), s = streams.get(name)
+      const name = victim(), s = streams.get(name)
       if (s.cancelled || !mux.stats(name)) return
       const at = int(s.ends.length - 1)
       mux.resync({ stream: name, afterSequence: s.ends[at], ...s.epoch })
