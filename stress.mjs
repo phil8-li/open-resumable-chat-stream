@@ -1848,8 +1848,8 @@ function summarizeLatency(samples) {
 }
 
 function getMaxRssMiB() {
-  const raw = process.resourceUsage().maxRSS
-  return +(process.platform === "darwin" ? raw / MIB : raw / 1024).toFixed(2)
+  // Node reports kilobytes on every platform, macOS included.
+  return +(process.resourceUsage().maxRSS / 1024).toFixed(2)
 }
 
 function maybeGc() {

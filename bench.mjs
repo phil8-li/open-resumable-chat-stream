@@ -68,8 +68,8 @@ async function run10kReconnects(mod, useBatch = false) {
     }
   }
   assert.equal(delivered, count)
-  const rawRss = process.resourceUsage().maxRSS
-  const peakRssMiB = process.platform === 'darwin' ? rawRss / 2 ** 20 : rawRss / 1024
+  // Node reports kilobytes on every platform, macOS included.
+  const peakRssMiB = process.resourceUsage().maxRSS / 1024
   return {
     delivered,
     reconnects: recoveries.length,
