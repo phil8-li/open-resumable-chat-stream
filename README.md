@@ -73,19 +73,18 @@ For host-driven automatic reconnects without surrendering auth, storage, or tran
 ```js
 import {
   classifyStreamError,
+  createRetry,
+  fetchFrames,
   readResumableFrames,
 } from '@phil8-li/open-resumable-chat-stream'
 
 const stream = readResumableFrames(
-  async (cursor, signal) => {
-    const res = await fetch(`/stream?after=${cursor.afterSequence}`, { signal })
-    return res.body
-  },
+  // Checks the status: a 503 is tried again, a 410 asks for a snapshot, and another 4xx stops.
+  fetchFrames({ request: cursor => ({ url: `/stream?after=${cursor.afterSequence}` }) }),
   {
     cursor: saved,
     parse: String,
-    maxReconnects: 3,
-    backoffMs: attempt => attempt * 250,
+    retry: createRetry(), // random, growing delays; gives up after an hour without a byte
     backpressure: 'wait',
     onDiagnostic: event => metrics.record(event),
     signal,

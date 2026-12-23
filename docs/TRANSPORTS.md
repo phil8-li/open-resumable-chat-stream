@@ -54,7 +54,7 @@ Error messages include the HTTP status code and never include the response body 
   - Enforces `maxBytes` (default 8 MiB) on the assembled event payload, allowing the SSE `data: ` prefix and optional BOM on the raw line so any NDJSON frame up to `maxBytes` round-trips cleanly.
   - Unlike WHATWG `EventSource`, which silently discards an unterminated event at EOF, `fromSse` throws `StreamInterruptedError(..., "STREAM_INCOMPLETE")` if the stream ends with a partial line or buffered `data:` lines without a terminating blank line.
   - Ignores `id:` for sequence tracking: the receiver always takes its position from the JSON frame's `sequence`, `cursor`, and `epoch`.
-- `toSse(source)` converts NDJSON bytes into SSE bytes.
+- `toSse(source)` converts NDJSON bytes into SSE bytes. A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`), so the reader reconnects.
   - Sets `id:` to the frame's `sequence` when present.
   - Replaces any internal `CR` whitespace inside a JSON line with a space so the SSE frame stays intact.
   - Converts blank heartbeat lines into `:\n\n`.
