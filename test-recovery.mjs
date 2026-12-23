@@ -328,6 +328,7 @@ test("R03 1,000 clients spread their reconnects over an outage", timed, async t 
   }
   await turns()
   await tick(50, 1)
+  assert.ok(Math.max(...arrivals.values()) <= 100, `${Math.max(...arrivals.values())} first connects in one millisecond`)
   await tick(40_000, 10)
   assert.equal(recovered, 1000)
   assert.ok(Math.max(...arrivals.values()) <= 100, `${Math.max(...arrivals.values())} connects in one tick`)

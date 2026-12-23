@@ -34,6 +34,8 @@ export function createRetry(options = {}) {
             if (typeof after === "number" && after >= 0 && after < Infinity) {
                 planned = Math.max(planned, after + random() * firstDelayMs);
             }
+            // Timers drop the fraction, so 0.5 and 1.5 both wait 1 ms and that millisecond gets twice the clients.
+            planned = Math.ceil(planned);
             return planned;
         },
         progress(newFrame) {
