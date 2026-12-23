@@ -877,6 +877,30 @@ test("consumeDurable: SIGKILL at four points, 25 times each, repeats and loses n
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let job; (job = jobs.pop());) {
       const dir = await mkdtemp(join(root, "run-"))
+test("consumeDurable does not wait for the timer when the queue fills up during a save", timed, async () => {
+  // Two events start a save. During it the third fits into the byte queue and the fourth does not, also not
+  // after the first two are acknowledged. Only a save of the third makes room.
+  const lines = [line(1, "a".repeat(15)), line(2, "b".repeat(15)), line(3, "c".repeat(25)), line(4, "d".repeat(95), { end: "completed" })]
+  const store = memoryStore(undefined, 20), start = performance.now()
+  const { cursor } = await consumeDurable(durable(store, { connect: () => source(lines), saveEveryFrames: 2, saveEveryMs: 15_000, maxQueuedBytes: 180 }))
+  assert.ok(performance.now() - start < 10_000)
+  assert.deepEqual([cursor, store.saves.map(({ state }) => state.length)], [at(4), [2, 3, 4]])
+})
+
+test("consumeDurable checks a stored checkpoint before it believes its end", timed, async () => {
+  const run = (stored, extra) => consumeDurable(durable(memoryStore(stored), { connect: () => assert.fail("no connection"), ...extra }))
+  for (const stored of [
+    { cursor: { stream: "t", afterSequence: 5 }, end: "completed" }, { cursor: at(-1), end: "completed" }, { end: "completed" },
+    { cursor: at(5, { epoch: "" }), end: "completed" }, { cursor: at(5), end: null }, { cursor: at(5), end: "done" }, {}, "",
+  ]) await assert.rejects(run(typeof stored === "string" ? stored : { state: [], ...stored }), code("INVALID_CURSOR"))
+  let loads = 0
+  for (const stream of ["", undefined, 7]) {
+    await assert.rejects(run(undefined, { stream, store: { load: async () => { loads++ }, save: async () => {} } }), code("INVALID_CURSOR"))
+  }
+  assert.equal(loads, 0)
+  assert.deepEqual((await run({ state: ["x"], cursor: at(5), end: "failed" })).state, ["x"])
+})
+
       const first = await run({ ...job, dir })
       assert.equal(first.signal, "SIGKILL", `${job.point} at ${job.sequence}: ${first.errors}`)
       killed++

@@ -1,6 +1,6 @@
 import { ChatProtocolError } from "./decoder.js";
 import { readResumableFrames } from "./reader.js";
-import { checkpointCursor } from "./wire.js";
+import { checkpointCursor, isStreamEnd } from "./wire.js";
 function wrongStream() {
     return new ChatProtocolError("The checkpoint belongs to another stream", "INVALID_CURSOR");
 }
@@ -20,19 +20,26 @@ export async function consumeDurable(options) {
         !(typeof saveEveryMs === "number" && saveEveryMs >= 0 && saveEveryMs < 2 ** 31)) {
         throw new ChatProtocolError("Invalid save interval", "INVALID_OPTIONS");
     }
+    const beginning = checkpointCursor({ stream, afterSequence: 0 });
     const { signal } = readerOptions;
     signal?.throwIfAborted();
     const stored = await store.load(stream);
     signal?.throwIfAborted();
-    if (stored?.end !== undefined)
-        return stored;
-    let checkpoint = stored ?? { state: initial(), cursor: { stream, afterSequence: 0 } };
-    const cursor = checkpointCursor(checkpoint.cursor);
+    // Checked before `end` counts, so that a damaged or foreign checkpoint never looks like a finished stream.
+    const cursor = stored == null ? beginning : checkpointCursor(stored.cursor);
     if (cursor.stream !== stream)
         throw wrongStream();
+    if (stored?.end !== undefined) {
+        if (!isStreamEnd(stored.end))
+            throw new ChatProtocolError("The checkpoint has an invalid end", "INVALID_CURSOR");
+        return stored;
+    }
+    let checkpoint = stored ?? { state: initial(), cursor };
     /** Acknowledgements of the frames that no finished save covers. */
     let open = [];
     let changed = false;
+    /** The reader waits for room in its queue, which only a save makes. */
+    let blocked = false;
     let saving;
     let failure;
     let timer;
@@ -43,9 +50,13 @@ export async function consumeDurable(options) {
         backpressure: "wait",
         maxQueuedFrames: saveEveryFrames * 2,
         onDiagnostic(event) {
-            // The queue is full, by frames or by bytes. Only a save empties it.
-            if (event.type === "backpressure_enter")
+            // This event comes once. If a save is running then, or frees too little, `schedule` saves the rest at once.
+            if (event.type === "backpressure_enter") {
+                blocked = true;
                 save();
+            }
+            else if (event.type === "backpressure_exit")
+                blocked = false;
             onDiagnostic?.(event);
         },
         ...(snapshot && {
@@ -102,7 +113,7 @@ export async function consumeDurable(options) {
     function schedule() {
         if (saving || !changed || failure)
             return;
-        if (open.length >= saveEveryFrames || checkpoint.end !== undefined)
+        if (blocked || open.length >= saveEveryFrames || checkpoint.end !== undefined)
             save();
         else
             timer ??= setTimeout(save, saveEveryMs);
