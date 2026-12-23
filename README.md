@@ -1,172 +1,152 @@
 # Open Resumable Chat Stream
 
-Resume NDJSON chat streams after a disconnect. A dependency-free MIT TypeScript reader by Haoyang (Phil) Li (`phil8-li`) handles split UTF-8, skips replayed frames, detects gaps and expired replay windows, applies optional pull-based backpressure, buffers replay windows in O(1), demultiplexes concurrent streams with isolated cancellation, and reconnects from the last acknowledged cursor.
+Carry the events of long AI tasks to your interface, and continue after every break. Many tasks share one connection, and none holds back another. A TypeScript library for servers and browsers, without dependencies.
 
-[![Tests](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml/badge.svg)](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml) · [Live Demo & Docs](https://phil8-li.github.io/open-resumable-chat-stream/) · [Compare](https://phil8-li.github.io/open-resumable-chat-stream/compare/) · [Agent Setup (`setup.md`)](https://phil8-li.github.io/open-resumable-chat-stream/setup.md) · [`llms.txt`](https://phil8-li.github.io/open-resumable-chat-stream/llms.txt) · [MIT License](LICENSE)
+[![Tests](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml/badge.svg)](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml) · [Demo](https://phil8-li.github.io/open-resumable-chat-stream/) · [Compare](https://phil8-li.github.io/open-resumable-chat-stream/compare/) · [Setup guide](https://phil8-li.github.io/open-resumable-chat-stream/setup.md) · [Agent index](https://phil8-li.github.io/open-resumable-chat-stream/llms.txt) · [MIT License](LICENSE)
 
 ## Who is it for?
 
-Teams streaming chat tokens, tool-call events, or incremental responses over HTTP `fetch` or custom byte transports who want zero runtime dependencies, strict UTF-8 framing across arbitrary chunk splits, crash-safe `ack()` cursor commits, opt-in pull-based backpressure and payload-free diagnostics, O(1) bounded replay buffers, and N-stream demultiplexing with independent per-stream cancellation without handing auth, storage, or transport ownership to a framework.
+You stream answers, tool calls or progress of tasks that take seconds or hours. Connections drop, servers restart, and several agents work at the same time.
 
-## Quickstart
+| It does | It does not do |
+| --- | --- |
+| Continues after a break, a silent connection or a restart, without a missing or repeated event | Store your data. You save the state and the cursor. |
+| Says when the history is gone, so that you load a snapshot | Authorize. `resolve(stream)` asks you. |
+| Shows a short stream as interrupted, never as finished | Share a log between server processes. A log is in memory. |
+| Carries many streams on one connection. A stopped reader or a 5 MB result delays nobody. | Merge edits of several people |
+| Limits every buffer, and gives every error a code | Promise that an effect outside your saved state happens only one time. Delivery is at least once. |
 
-Use Node.js 22 or newer and npm (CI runs Node 24).
+If you only need notifications from a server to a browser, `EventSource` is simpler. If several services read a durable log, use a message broker.
 
-Install directly from GitHub:
+## Install
+
+The package is not on the npm registry. Install one commit from GitHub. You need Node.js 22 or newer, or a browser with ES modules.
 
 ```sh
-npm install github:phil8-li/open-resumable-chat-stream
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/0000000000000000000000000000000000000000
 ```
 
-Or clone and run all 77 tests locally:
+## Quick start
 
-```sh
-git clone https://github.com/phil8-li/open-resumable-chat-stream.git
-cd open-resumable-chat-stream
-npm ci
-npm test
-node example.mjs
-node examples/browser-readable-stream.mjs
-node examples/node-async-consumer.mjs
-```
-
-## Read a stream
+Save this as `quickstart.mjs` and run `node quickstart.mjs`. A server writes a sentence, the connection breaks in the middle, and the client continues.
 
 ```js
-import { encode, reader } from "@phil8-li/open-resumable-chat-stream"
-
-const input = reader({ stream: "news", afterSequence: 0 }, String)
-const accept = frame => console.log(frame.data)
-input.push(encode({ stream: "news", sequence: 1, data: "Hello 🌍" }), accept)
-input.finish(accept)
-console.log(input.cursor()) // { stream: "news", afterSequence: 1 }
-```
-
-## Reconnect, backpressure, and durable acknowledgement
-
-`readFrames` accepts an `AsyncIterable<Uint8Array>` such as a successful `fetch` response body or a Web `ReadableStream`. Pass the saved checkpoint into **a new reader per connection**. Ask the server for that same authorized stream after `afterSequence`. Replaying the last acknowledged frame is safe.
-
-```js
-import { readFrames } from '@phil8-li/open-resumable-chat-stream'
-
-async function consume(body, saved, signal, deliver, save) {
-  const stream = readFrames(body, {
-    cursor: saved,
-    parse: String,
-    maxQueuedFrames: 1,
-    maxQueuedBytes: 64 * 1024,
-    backpressure: 'wait', // optional: pause pulls while slow persistence finishes (default: 'error')
-    highWaterMarkFrames: 1,
-    onDiagnostic: event => console.debug(event), // strictly payload-free
-    signal,
-  })
-  for await (const { frame, ack } of stream) {
-    await deliver(frame) // use (stream, sequence) as the idempotency key
-    await save(ack())    // commit durable state before advancing checkpoint
-  }
-  console.log(stream.stats())
-}
-```
-
-For host-driven automatic reconnects without surrendering auth, storage, or transport ownership, use `readResumableFrames`:
-
-```js
+import { createServer } from "node:http"
+import { pipeline } from "node:stream/promises"
 import {
-  classifyStreamError,
-  createRetry,
-  fetchFrames,
-  readResumableFrames,
-} from '@phil8-li/open-resumable-chat-stream'
+  createFairSender, createReplayBuffer, fetchFrames, longRunning, parseStreamRequest, readResumableFrames,
+} from "@phil8-li/open-resumable-chat-stream"
 
-const stream = readResumableFrames(
-  // Checks the status: a 503 is tried again, a 410 asks for a snapshot, and another 4xx stops.
-  fetchFrames({ request: cursor => ({ url: `/stream?after=${cursor.afterSequence}` }) }),
-  {
-    cursor: saved,
-    parse: String,
-    retry: createRetry(), // random, growing delays; gives up after an hour without a byte
-    backpressure: 'wait',
-    onDiagnostic: event => metrics.record(event),
-    signal,
-  },
-)
-try {
-  for await (const { frame, ack } of stream) {
-    await deliver(frame)
-    await save(ack())
+// Server. One log for each task: `epoch` names this run, and `end()` marks the last event.
+const log = createReplayBuffer({ stream: "task-1", epoch: "run-1", maxFrameBytes: 16_384 })
+const words = "Every event arrives, also when the connection breaks.".split(" ")
+const writing = setInterval(() => {
+  const word = words.shift()
+  if (words.length > 0) return log.append(word)
+  log.end(word)
+  clearInterval(writing)
+}, 200)
+
+let connections = 0
+const server = createServer((req, res) => {
+  const query = new URL(req.url, "http://localhost").searchParams
+  const sender = createFairSender({
+    resolve: () => log, // check here who may read the stream
+    closeWhenDone: true,
+  })
+  try {
+    sender.request(parseStreamRequest({
+      type: "open", stream: "task-1", afterSequence: Number(query.get("after")), epoch: query.get("epoch") ?? undefined,
+    }))
+  } catch {
+    return res.writeHead(400).end()
   }
-} catch (error) {
-  const { kind } = classifyStreamError(error, signal)
-  if (kind === 'resync_required') {
-    await fetchFreshSnapshot()
-  } else if (kind !== 'aborted') {
-    throw error
-  }
+  res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
+  pipeline(sender, res).catch(() => {}) // a client that leaves does not stop the task
+  if (++connections === 1) setTimeout(() => res.destroy(), 500) // the network breaks once
+})
+await new Promise(ready => server.listen(0, "127.0.0.1", ready))
+
+// Client. It reconnects by itself and continues after the last event that it received.
+const connect = fetchFrames({
+  request: ({ afterSequence, epoch }) => ({
+    url: `http://127.0.0.1:${server.address().port}/?${new URLSearchParams({ after: afterSequence, ...(epoch && { epoch }) })}`,
+  }),
+})
+const stream = readResumableFrames(connect, {
+  ...longRunning(),
+  cursor: { stream: "task-1", afterSequence: 0 }, // or the cursor that you saved
+  parse: String, // validate your events here
+})
+for await (const { frame, cursor, ack } of stream) {
+  console.log(cursor.afterSequence, frame.data) // save your state and `cursor` in one write
+  ack()
 }
+console.log(`${stream.ended()} after ${connections} connections`)
+server.close()
 ```
 
-### Deduplication window, persistence responsibility, and delivery semantics
+It prints:
 
-- **Host owns persistence & authorization**: Start at `{ stream: 'news', afterSequence: 0 }`. `ack()` commits **only in memory** and returns a fresh immutable checkpoint without mutating the input. Call `ack()` only after durable storage finishes. Stop on save failure.
-- **At-least-once across crashes (never cross-process exactly-once)**: Breaking before `ack()` or crashing before a durable write finishes causes redelivery from the last durable checkpoint. This library **does not** promise cross-process or multi-consumer exactly-once side effects; make host effects idempotent keyed by `(stream, sequence)` or commit effects and checkpoints in one atomic database transaction.
-- **Explicit deduplication & retention windows**: Sequence deduplication ignores `sequence <= lastSequence` monotonically without comparing historical payloads. Server-side replay history in `createReplayBuffer` is bounded by `maxFrames` / `maxBytes`; checkpoints older than `evictedBefore() - 1` (or ahead of `latestSequence`) explicitly signal `ReplayWindowExpiredError` (`kind: 'resync_required'`) so callers fetch a fresh snapshot instead of silently skipping frames. Multiplexer cancellation tombstones are bounded FIFO (`maxCancelledStreams`, default `max(4096, 4 * maxStreams)`).
-- **Pull-based backpressure & abort**: `readFrames` and `readResumableFrames` pull on demand over a single flat abortable generator. `maxQueuedFrames` (positive integer, default 1), optional `maxQueuedBytes`, and optional `maxPendingBytes` bound outstanding memory. Default `backpressure: 'error'` fails closed if a consumer pulls past the unacknowledged window; opt-in `backpressure: 'wait'` pauses upstream pulls and frame parsing until in-order `ack()` frees capacity (abortable via `signal` or `.return()`/`.throw()`). Pass `signal` to the transport too: abort interrupts stalled connects, pulls, waits, and backoff immediately without advancing committed cursors.
+```text
+1 Every
+2 event
+3 arrives,
+4 also
+5 when
+6 the
+7 connection
+8 breaks.
+completed after 2 connections
+```
 
-## Bounded replay buffer, stream multiplexing, and fault transport
+Next: [save the state and survive a crash](docs/RECOVERY.md#survive-a-crash-consumedurable), or [many streams over one connection](docs/MULTIPLEXING.md#session) with its [server](docs/SERVER.md#quick-start).
 
-- **O(1) bounded replay log** (`createReplayBuffer` / `@phil8-li/open-resumable-chat-stream/replay`): retains up to `maxFrames` (default 1024) and optional `maxBytes` of pre-encoded NDJSON frames in a circular ring buffer. `replayAfter(afterSequence)` returns detached snapshots and byte copies or sets `gap: true` when requested history is outside the window (`evictedBefore()`); `replayOrThrow(afterSequence)` throws `ReplayWindowExpiredError` on gaps.
-- **N-stream demultiplexer with isolated cancellation** (`createStreamMultiplexer` / `@phil8-li/open-resumable-chat-stream/multiplexer`): routes interleaved NDJSON frames across concurrent streams in O(1) with isolated cursors, bounded per-stream queues (`maxStreams`, `maxQueuedFramesPerStream`, `maxQueuedBytesPerStream`), optional strict allowlisting (`allowDynamicStreams: false`), bounded 1-line retry stash on transient queue backpressure (`QUEUE_FRAME_LIMIT` / `QUEUE_BYTE_LIMIT` when `lineBytes <= maxQueuedBytesPerStream`) so draining/acking and flushing (`push(new Uint8Array(0))`) preserves exact wire order across multi-frame batches and split trailing frames (while non-backpressure per-stream errors without `onStreamError` consume the offending line and require `onStreamError` or reconnect/replay from `cursors()`), independent per-stream cancellation (`cancel(stream, reason?)`, `isCancelled(stream)`, `register(cursor, { signal })`) that frees buffers and drops late in-flight frames without disturbing sibling streams, immediate buffer release on mux-level `AbortSignal` / terminal wire errors, undelivered-frame `ack()` protection, and payload-free `onDiagnostic` / `stats()`.
-- **Deterministic in-memory fault transport** (`createMemoryTransport` / `@phil8-li/open-resumable-chat-stream/transport`): seeded test fixture (not a production transport or authorization boundary) reproducing arbitrary UTF-8 byte splits (`1byte`, `mid-utf8`, `random`, `fixed`), blank lines, duplicates, one-shot faults (`disconnect`, `duplicate`, `out-of-order`, `drop`, `stale-cursor`, `oversized`, `invalid-utf8`, `malformed-json`), replay window expiry, and isolated simulated `networkWaitMs`.
+## Concepts
 
-## API and wire format
+| Word | Meaning |
+| --- | --- |
+| **Stream** | The events of one task, with a name |
+| **Sequence** | The number of an event: 1, 2, 3, without a gap |
+| **Epoch** | The name of one run of a task. A server that starts again uses a new one, so that nobody mixes two runs. |
+| **End** | A mark on the last event: `completed`, `failed` or `cancelled` |
+| **Cursor** | "I have everything up to here." Plain JSON that you store |
+| **Ack** | You are done with an event. Its place in the queue is free. |
+| **Log** | The last events of a stream on the server, with a limit |
+| **Sender** | Picks for one connection what goes next: fair, with priorities |
+| **Snapshot** | The state from your storage when the log does not go back far enough |
 
-All exports are available at `@phil8-li/open-resumable-chat-stream`. The `/decoder`, `/sequence`, `/replay`, `/multiplexer`, and `/transport` subpaths also work independently (package sets `"sideEffects": false` for bundler tree-shaking).
+## Limits
 
-- `encode({ stream, sequence, cursor?, data })` returns a standalone `Uint8Array` (`byteOffset === 0`, exact `ArrayBuffer`) containing one UTF-8 JSON line. `encodeBatch(frames)` encodes an iterable of frames into one contiguous standalone `Uint8Array`. Use a nonempty string stream, positive safe integer positions, and JSON-serializable data. Sequence starts at 1 and advances by one. Optional log cursors can skip forward; when omitted, the effective position is the greater of the prior cursor and the new sequence. Keep the entire returned `{ stream, afterSequence, cursor? }` when reconnecting.
-- `reader(initial, parse, maxBytes?, signal?)` exposes `push(bytes, accept)`, `finish(accept)`, `cursor()`, and `stats()`. `parse` converts or validates the payload synchronously. `accept` must synchronously return `undefined`; only then does the reader commit. Use `readFrames` for async handlers. Call `finish` only on clean EOF; it accepts a final line without LF. Blank lines are ignored.
-- `readFrames(source, options)` and `readResumableFrames(connect, options)` return an `AsyncGenerator<{ frame, ack }>` with optional `backpressure` (`'error' | 'wait'`), `highWaterMarkFrames`, `highWaterMarkBytes`, `maxPendingBytes`, payload-free `onDiagnostic`, and `stats()` (`framesDelivered`, `duplicatesSuppressed`, `bytesDecoded`, `bufferedBytes`, `queuedFrames`, `queuedBytes`, `peakQueuedFrames`, `peakQueuedBytes`, `reconnects`, `backpressureWaits`, `backpressureWaitMs`, `recoverableErrors`, `protocolErrors`, `resyncRequired`, `lastRecoveryMs`, `maxRecoveryMs`, `totalRecoveryMs`).
-- `new ChatNdjsonDecoder(maxBytes?, maxPendingBytes?)` yields strict UTF-8 strings via `push` / `finish`, non-generator `pushEach` / `finishEach`, and zero-generator `enqueue` / `nextLine`. The default limit is 8 MiB per line excluding LF. Drain each generator before reusing the chunk buffer. A break retains unread bytes for the next call. At most two undrained chunk references are accepted by default, with optional byte budgeting via `maxPendingBytes`.
-- `createSequenceState(initial?)`, `applySequence(event, state)`, `checkNextSequence(sequence, cursor, lastSequence, lastCursor)`, `ReplayWindowExpiredError`, `classifyStreamError(error, signal?)`, `isRecoverableStreamError(error, signal?)`, and `isResyncRequiredError(error)` validate ordered replay atomically and classify recovery actions.
-- `createReplayBuffer({ stream, maxFrames?, maxBytes? })` retains private wire bytes and exposes `append(data, cursor?)`, `replayAfter(afterSequence)`, `replayOrThrow(afterSequence)`, `latestCursor()`, `evictedBefore()`, `size`, and `stats()`.
-- `createStreamMultiplexer(options)` exposes `register(cursor, options?)`, `cancel(stream, reason?)`, `isCancelled(stream)`, `unregister(stream)`, `cursor(stream)`, `cursors()`, `push(bytes, onFrame?)`, `finish(onFrame?)`, `drain(stream)`, `ack(stream, sequence?)`, `close()`, and `stats(stream?)`.
-- `createMemoryTransport(options)` exposes `open(cursor, signal?)`, `connect(cursor, signal?)`, `openMultiplexed(cursors, signal?)`, and payload-free `stats()`.
+- A log keeps 1,024 lines, in memory. A client that was away for longer needs a snapshot.
+- One event is at most 8 MiB. Send files as references.
+- `longRunning()` gives up after 60 minutes without one byte.
+- Without `longRunning()` and `isolate`, the defaults are those of version 0.1.0: three reconnects, and a clean close means "done".
+- Tested on Node.js 22, 24 and 26 on macOS, and checked once in Chromium. Not tested: Firefox, Safari, phones, real networks. [Details](docs/COMPATIBILITY.md)
 
-## Errors and recovery
+[All limits and error codes](docs/LIMITS.md)
 
-| Failure | Classification | Recovery |
-| --- | --- | --- |
-| `ReplayWindowExpiredError` (`code: "REPLAY_WINDOW_EXPIRED"`, extends `IncompleteChatStreamError`) | `resync_required` (`recoverable: false`, `resyncRequired: true`) | Fetch a fresh authoritative snapshot and replace the local cursor; never loop blindly. |
-| `IncompleteChatStreamError` (`code: "SEQUENCE_GAP"`, extends `ChatProtocolError`) | `protocol` (`recoverable: false`) | Sequence gap on the wire; inspect producer or reconnect from saved durable checkpoint / snapshot. |
-| `ChatProtocolError` (with stable `.code`, e.g. `WRONG_STREAM`, `INVALID_CURSOR`, `INVALID_UTF8`, `INVALID_JSON`, `FRAME_BYTE_LIMIT`, `QUEUE_FRAME_LIMIT`, `QUEUE_BYTE_LIMIT`, `INVALID_ACK`, `STREAM_CANCELLED`) | `protocol` (or `aborted` for `STREAM_CANCELLED`) | Fix producer, configuration, or consumer; never skip the bad frame. Discard failed readers and decoders. |
-| Transient transport / socket error | `recoverable` (`recoverable: true`) | Reconnect from the last durable checkpoint (handled automatically by `readResumableFrames` up to `maxReconnects`). |
-| Abort (`signal.reason` / `AbortError`), parser or consumer exception | `aborted` / application error (`recoverable: false`) | Stop this connection without retrying. Resume later from durable state with a fresh signal. |
+## Examples
 
-## Platform-decoupled examples, stress suite, and benchmarks
+Each one is a program in a clone. It checks its own result.
 
-- **Browser Web Streams example**: `node examples/browser-readable-stream.mjs` — pure Web Standards (`ReadableStream`, `TextEncoder`, `AbortController`, zero `node:*` imports or `Buffer`), demonstrating split UTF-8, reconnect, `backpressure: "wait"`, mid-write cancellation, and payload-free diagnostics.
-- **Node async durable consumer example**: `node examples/node-async-consumer.mjs` — atomic temp-file + rename disk checkpoints (`ack()` only after durable rename), recoverable drops, `replayOrThrow` resync handling, fatal protocol rejection, and cancellation + resume.
-- **Local HTTP replay server**: `node examples/replay-server.mjs` — request `http://127.0.0.1:8080/?after=0&drop=3` for three messages and a truncated fourth, then resume with `?after=3`. No authentication or persistence is provided.
-- **Standalone stress, 1M-frame & 100ms RTT suites**: `npm run stress` (`node stress.mjs`) — runs 100,000 fixed-seed frames across 100 concurrent logical streams with 1,000 total interruptions (10 per stream, 0 missing, 0 duplicates, active backpressure waits, strict cap assertions, isolated `protocolCpuMs` vs `fixtureGenMs`), a real 100 ms slow consumer + multi-stream independent cancellation scenario, exact retention boundary checks, and raw-byte multi-attempt minimal failure reproducer capture (`--emit-repro`). Pass `--challenge` (`node --expose-gc stress.mjs --challenge`) to additionally run the 1,000,000-frame full stress load (dual frame/byte caps, slow consumers, oversized frame rejections, expired cursor resync), 100 concurrent resumable streams × 10,000 frames (1,000,000 frames / 10,000 total reconnects, 100 serial reconnects per stream), and the loopback HTTP 100 ms RTT 100-frame backlog catch-up benchmark (p95 ~103 ms single-window / ~303 ms 3×100 ms server-paced chunks vs 1,000 ms target).
-- **Alternating same-machine benchmarks & parity (`bench-compare.mjs`)**: runs ABBA counterbalanced per-group isolated child processes (`--expose-gc`, warmup=2, `n=11`, seed `0x51eed`) on Linux x86_64 Node v24.23.0 against baseline `c199ba8e` (100% identical event-log parity across all 10 checks):
-  - **`encodeBatch()` (200k frames, 16.16 MiB wire)**: 238.4 ms → **82.4 ms** (**+189.2% / 2.89×**, 2.43M f/s), peak heap **-34.0%** (65.2 → 43.0 MiB), RSS **-38.9%**.
-  - **`encode()` (200k frames, standalone `Uint8Array`)**: 359.0 ms → **206.5 ms** (**+73.9% / 1.74×**, 969k f/s), peak heap **-26.0%** (113.7 → 84.2 MiB), RSS **-16.0%**.
-  - **`createReplayBuffer` 50k append + eviction**: 233.2 ms → **121.7 ms** (**+91.5% / 1.92×**, 411k f/s), peak heap **-1.6%**.
-  - **`createReplayBuffer` 50k replay read**: 99.0 ms → **54.6 ms** (**+81.5% / 1.82×**, 916k f/s), peak heap +0.6%.
-  - **`createStreamMultiplexer` 100 streams × 1,000 frames (100k)**: 93.9 ms → **60.3 ms** (**+55.6% / 1.56×**, 1.66M f/s), peak heap **-6.6%**, RSS **-3.8%**.
-  - **`readFrames` 10k random splits + 18 reconnects (same API)**: 62.5 ms → **49.6 ms** (**+26.1% / 1.26×**, P95 81.1 → 51.2 ms), peak heap +0.5%.
-  - **`reader()` 200k (16 KiB chunks / random splits)**: **+24.4%** (1.59M f/s, heap -0.7%) / **+17.4%** (995k f/s, heap -2.6%).
-  - **`readResumableFrames` 50k protocol (49 reconnects)**: 131.6 ms → **112.6 ms** (**+16.9%**, P95 162.2 → 141.6 ms).
-  - **Published artifact**: 17 files, 34.7 kB packed `.tgz` (150.5 kB unpacked, zero runtime dependencies).
+| Command | Shows |
+| --- | --- |
+| `node examples/multi-agent.mjs` | Three agents on one connection: text, a table of 1 MB, a stop by the user, one break |
+| `node examples/node-async-consumer.mjs` | State in a file that survives a crash, a snapshot, a cancel |
+| `node examples/browser-readable-stream.mjs` | Only Web APIs: cut characters, a reconnect, a slow consumer |
+| `node examples/task-server.mjs --self-test` | An HTTP server for several tasks. Without the option it listens on port 8081. |
 
-These are in-memory Linux/Node 24 fixture results, not network guarantees. See the [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md), [architecture](docs/ARCHITECTURE.md), and [test guide](docs/TESTING.md).
+## Documentation
 
-## Migration and rollback
-
-All wire framing, cursor formats, and existing exports (`.`, `/decoder`, `/sequence`, `/replay`, `/multiplexer`) remain 100% backwards-compatible:
-
-- **Upgrading**: Drop-in replacement. Existing callers get direct UTF-8 wire/replay speedups and stable `.code` fields on `ChatProtocolError` automatically. Opt into `backpressure: 'wait'`, `onDiagnostic`, `classifyStreamError`, `replayOrThrow`, `mux.cancel` / per-stream `signal`, or `/transport` incrementally.
-- **Rolling back**: Because wire NDJSON lines and saved `{ stream, afterSequence, cursor? }` checkpoints are unchanged, revert to the previous commit (`c199ba8e` / `13ac959`) and remove any opt-in calls to the new options (`backpressure`, `onDiagnostic`, `mux.cancel`, `replayOrThrow`, `createMemoryTransport`).
-
-## License
-
-Released under the [MIT License](LICENSE).
+| Read this | For |
+| --- | --- |
+| [Recovery](docs/RECOVERY.md) | One stream: retry, silence, snapshots, crashes |
+| [Many streams](docs/MULTIPLEXING.md) | Sessions and the multiplexer |
+| [Server](docs/SERVER.md) | Logs, senders, restarts, an outbox |
+| [Transports](docs/TRANSPORTS.md), [events](docs/EVENTS.md) | HTTP, SSE, WebSocket, message ports, and typed events |
+| [API](docs/API.md) | Every public name |
+| [Limits and errors](docs/LIMITS.md), [troubleshooting](docs/TROUBLESHOOTING.md) | What to do when something stops |
+| [Migration](docs/MIGRATION.md), [changelog](CHANGELOG.md), [compatibility](docs/COMPATIBILITY.md) | Upgrade from 0.1.0, and go back |
+| [Architecture](docs/ARCHITECTURE.md), [performance](docs/PERFORMANCE.md), [testing](docs/TESTING.md) | How it works and how it was measured |
+| [Contributing](CONTRIBUTING.md), [agent guide](AGENTS.md), [handoff](docs/HANDOFF.md), [requirements](docs/REQUIREMENTS.md), [roadmap](docs/ROADMAP.md) | Work on the package |

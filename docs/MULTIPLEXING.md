@@ -6,7 +6,7 @@ There are two ways to use it:
 - `createStreamSession` owns the connection. Each part of the interface reads its own async iterator. Start here.
 - `createStreamMultiplexer` is the synchronous core. You push bytes and it returns events. Use it when you own the connection.
 
-The server side is a log for each stream and one fair sender for each connection. See [SERVER.md](SERVER.md).
+The server side is a log for each stream and one fair sender for each connection. [SERVER.md](SERVER.md#quick-start) has the server for the client below.
 `node examples/multi-agent.mjs` runs both sides in one process.
 
 ## Session
@@ -16,16 +16,14 @@ import { createRetry, createStreamSession } from "@phil8-li/open-resumable-chat-
 
 const session = createStreamSession({
   async connect(requests, signal) {
-    const id = crypto.randomUUID()
-    const res = await fetch(`/streams?link=${id}`, { method: "POST", body: JSON.stringify(requests), signal })
-    if (!res.ok) throw new Error(`HTTP ${res.status}`)
-    return {
-      source: res.body,
-      send: async request => {
-        const sent = await fetch(`/requests?link=${id}`, { method: "POST", body: JSON.stringify(request), signal })
-        if (!sent.ok) throw new Error(`HTTP ${sent.status}`)
-      },
+    const link = crypto.randomUUID() // names this connection. In a browser it needs HTTPS or localhost
+    const post = async (path, body) => {
+      const response = await fetch(`${path}?link=${link}`, { method: "POST", body: JSON.stringify(body), signal })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`) // the session tries again
+      return response
     }
+    const { body } = await post("/streams", requests)
+    return { source: body, send: async request => { await post("/requests", request) } }
   },
   parse: value => value, // validate here
   retry: createRetry(),
@@ -93,24 +91,17 @@ for (const stream of mux.ready()) for (const { frame, ack } of mux.drain(stream)
 for (const request of mux.reconnect()) newSocket.send(JSON.stringify(request))
 ```
 
-Without `isolate`, everything works as in 0.1.0. A full queue throws and keeps the line, or drops it when `onStreamError` is set.
+Always set `isolate`. Without it, everything works as in 0.1.0: one full queue throws and stops all streams, or loses events of that stream when `onStreamError` is set.
 
-### Limits
+### Memory
 
-| Limit | Default | At the limit, with `isolate` |
-| --- | --- | --- |
-| `maxQueuedFramesPerStream` | 64 | the stream parks |
-| `maxQueuedBytesPerStream` | off | the stream parks |
-| `maxQueuedBytes`, all streams, with the parts of unfinished values | 32 MiB | the stream parks |
-| `maxBytes`, one line, and one value in parts | 8 MiB | a line stops the connection, a value fails its stream: `FRAME_BYTE_LIMIT` |
-| `maxStreams`, live streams | 1,024 | `STREAM_LIMIT` |
-| `maxCancelledStreams`, names of cancelled streams, and as many of ended ones | 4 x `maxStreams`, at least 4,096 | the oldest name is forgotten |
+`maxQueuedBytes` limits the events of all streams that wait, with the parts of unfinished values. [All limits](LIMITS.md#limits)
 
 The unread input is extra: one chunk that you push, and one partial line of at most `maxBytes`. The bytes are the UTF-8 bytes on the wire. Parsed objects take more memory than that.
 
 A stream may take a line only if its own bytes and the line fit in what the total leaves free. So one stream uses at most half of the total, two streams a third each,
 and a new stream always finds room. A value that is larger than half of `maxQueuedBytes` can still arrive as one line when nothing else waits.
-In parts it cannot: it fails with `QUEUE_BYTE_LIMIT`. Set `maxQueuedBytes` to more than twice the largest value.
+In parts it cannot: it fails with `QUEUE_BYTE_LIMIT`. Set `maxQueuedBytes` to more than twice the largest value, as it is on the wire.
 
 ### States
 

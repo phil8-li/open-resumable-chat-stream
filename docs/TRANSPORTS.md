@@ -31,7 +31,7 @@ for await (const { frame, ack } of readResumableFrames(connect, {
 
 | HTTP status | Content-Type | Behavior |
 | --- | --- | --- |
-| `204` | any | Empty source (clean end). |
+| `204` | any | Empty source (clean end). With `longRunning()` this is an interruption, so do not answer 204 for a finished stream. |
 | `2xx` | `text/event-stream` | Decoded through `fromSse(fromReadableStream(body))`. |
 | `2xx` | `text/html` | Cancels body and throws `StreamInterruptedError(..., "HTTP_STATUS")` (retryable). Protects against proxy or captive-portal error pages. |
 | `2xx` | other | Returned through `fromReadableStream(body)`. |

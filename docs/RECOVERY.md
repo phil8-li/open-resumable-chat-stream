@@ -2,20 +2,19 @@
 
 How one reader follows a task that runs for hours: through drops, silent sockets, server restarts, long outages and crashes of its own process.
 
-The defaults of `readResumableFrames` did not change: three reconnects for the life of the stream, no delay, and a clean close means "done". They fit a short answer. For a long task, use `longRunning()`.
+The defaults of `readResumableFrames` are those of 0.1.0: three reconnects for the life of the stream, no delay, and a clean close means "done". They fit a short answer. For a long task, use `longRunning()`.
 
 ## A long task in one live process
 
 ```js
-import { longRunning, readResumableFrames, StreamInterruptedError } from "@phil8-li/open-resumable-chat-stream"
+import { fetchFrames, longRunning, readResumableFrames } from "@phil8-li/open-resumable-chat-stream"
 
 const stream = readResumableFrames(
-  async (cursor, signal) => {
-    const query = new URLSearchParams({ after: cursor.afterSequence, ...(cursor.epoch && { epoch: cursor.epoch }) })
-    const response = await fetch(`/stream?${query}`, { signal })
-    if (!response.ok) throw new StreamInterruptedError(`HTTP ${response.status}`, "HTTP_STATUS")
-    return response.body
-  },
+  fetchFrames({
+    request: ({ afterSequence, epoch }) => ({
+      url: `/stream?${new URLSearchParams({ after: afterSequence, ...(epoch && { epoch }) })}`,
+    }),
+  }),
   {
     ...longRunning(),
     cursor: { stream: "task-7", afterSequence: 0 },
@@ -35,7 +34,7 @@ for await (const { frame, ack } of stream) {
 console.log(stream.ended()) // "completed", "failed" or "cancelled"
 ```
 
-This example retries every HTTP error. Throw a plain `ChatProtocolError` for a status that a retry cannot fix, for example 401 or 404.
+`fetchFrames` [sorts the HTTP errors](TRANSPORTS.md#status-code-classification). In a `connect` of your own, check the status. Throw `StreamInterruptedError` with the code `HTTP_STATUS` for a status that a retry can fix, and `ChatProtocolError` with the code `REQUEST_REJECTED` for one that it cannot, for example 401 or 404. If you return the body of a failed response, an empty one looks like a stream that is done.
 
 **The server must do two things.** It puts `end` on the last event, and it puts an `epoch` on every event. Without `end`, `longRunning()` treats each clean close as an interruption and reconnects until its retry gives up. Without `epoch`, nobody can see that a restarted server counts from 1 again.
 
@@ -170,18 +169,4 @@ const store = {
 }
 ```
 
-## Limits
-
-- The reader cannot see a restart when the server sends no epoch.
-- The timers are timers of the process. A browser can slow them down in a background tab, and a device stops them while it sleeps. The idle limit uses the wall clock, so a silent connection is replaced soon after the device wakes.
-- With `keepDeliveries`, a reader that fails for good invalidates its open deliveries. Store `delivery.cursor`, not the result of a late `ack()`.
-- The outage tests use a virtual clock. The crash tests kill the process, not the power. On macOS, fsync does not flush the cache of the drive.
-
-## Move an existing reader
-
-1. Update the readers first. A cursor from 0.1.0 works, and 0.1.0 ignores the `epoch` of a newer cursor.
-2. Add `epoch` and `end` on the server.
-3. Add `...longRunning()` on the client, and remove `maxReconnects` and `backoffMs`.
-4. Let the server cut large values into parts. A 0.1.0 reader stops with `INVALID_FRAME` on a part.
-
-To go back, undo the steps in the reverse order.
+More: [limits and failure modes](LIMITS.md), [how to change an existing reader](MIGRATION.md), [troubleshooting](TROUBLESHOOTING.md).

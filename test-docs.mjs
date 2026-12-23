@@ -1,0 +1,247 @@
+// The documentation is checked like code: every JavaScript sample runs, every public name and error code is described,
+// and every link, command and count is right. A new sample needs an entry in SAMPLES.
+import test from "node:test"
+import assert from "node:assert/strict"
+import { execFile, execFileSync } from "node:child_process"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { dirname, join, normalize } from "node:path"
+import { fileURLToPath } from "node:url"
+import * as lib from "./dist/index.js"
+
+const root = fileURLToPath(new URL(".", import.meta.url))
+const read = file => readFileSync(join(root, file), "utf8")
+const pages = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "CHANGELOG.md", "site/setup.md", ...readdirSync(join(root, "docs")).map(name => `docs/${name}`)]
+const blocks = (file, language) => [...read(file).matchAll(/^```(\w*)\n([\s\S]*?)^```$/gm)].filter(match => match[1] === language).map(match => match[2])
+
+/** Runs a module inside the package, so that it imports the package by its name, as a user does. */
+function run(code) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, ["--input-type=module"], { cwd: root, timeout: 60_000 },
+      (error, stdout, stderr) => error ? reject(new Error(`${stderr || error}\n${stdout}`)) : resolve(stdout))
+    child.stdin.end(code)
+  })
+}
+
+const SETUP = `
+import * as lib from "@phil8-li/open-resumable-chat-stream"
+import assert from "node:assert/strict"
+import { setTimeout as delay } from "node:timers/promises"
+const signal = new AbortController().signal
+/** A log with three events, and fetch() that serves its pages by the query of the request. */
+const serveLog = (log, answer = () => undefined) => {
+  let calls = 0
+  globalThis.fetch = async (url) => {
+    const query = new URL(url, "http://host").searchParams
+    const page = log().page({ stream: log().latestCursor().stream, afterSequence: Number(query.get("after")), ...(query.has("epoch") && { epoch: query.get("epoch") }) })
+    if (page.gap) return new Response(JSON.stringify({ notice: "expired", reason: page.reason, requested: 0, earliest: 1, latest: 1 }), { status: 410 })
+    return answer(++calls, page) ?? new Response(page.bytes)
+  }
+}
+const logOf = (stream, epoch, ...events) => {
+  const log = lib.createReplayBuffer({ stream, epoch })
+  for (const event of events.slice(0, -1)) log.append(event)
+  log.end(events.at(-1))
+  return log
+}
+const connectTo = log => async cursor => lib.fromReadableStream(new Response(log.page(cursor).bytes).body)
+`
+
+/** For each page, one entry for each sample: the code around it. */
+const SAMPLES = {
+  "README.md": [null], // has its own test
+  "docs/RECOVERY.md": [
+    [`
+      let log = logOf("task-7", "run-1", "a", "b", "c")
+      serveLog(() => log, (call, page) => {
+        if (call > 1) return
+        log = logOf("task-7", "run-2", "x", "y", "z") // the server starts again after two events
+        return new Response(page.bytes.subarray(0, page.bytes.length / 3 * 2 + 9))
+      })
+      const seen = []
+      const applyToState = data => { seen.push(data) }, replaceState = state => { seen.length = 0; seen.push(state) }
+      const fetchSnapshot = async () => ({ state: "x", cursor: { stream: "task-7", afterSequence: 1, epoch: "run-2" } })`,
+    `assert.deepEqual([stream.ended(), ...seen], ["completed", "x", "y", "z"])`],
+    [`
+      const connect = connectTo(logOf("task-7", "run-1", "a", "b", "c")), saves = []
+      const store = { load: async () => undefined, save: async (_, checkpoint) => { saves.push(checkpoint) } }
+      const fetchSnapshot = async () => assert.fail("no snapshot needed")`,
+    `assert.deepEqual([state.text, end, saves.at(-1).cursor], ["abc", "completed", { stream: "task-7", afterSequence: 3, epoch: "run-1" }])`],
+    [`
+      const stream = lib.readFrames(await connectTo(logOf("s", "r", 1, 2))({ stream: "s", afterSequence: 0 }), { cursor: { stream: "s", afterSequence: 0 }, parse: v => v })
+      const rows = [], db = { transaction: action => action({ insertEvent: async frame => { rows.push(frame.data) }, saveCursor: async cursor => { rows.push(cursor.afterSequence) } }) }`,
+    `assert.deepEqual(rows, [1, 1, 2, 2])`],
+    [`
+      const table = new Map(), db = {
+        transaction(name, mode, options) {
+          assert.equal(name, "checkpoints")
+          const tx = { error: null, objectStore: () => ({
+            get: key => ({ result: table.get(key) }), put: (value, key) => { table.set(key, structuredClone(value)); return { result: key } },
+          }) }
+          queueMicrotask(() => tx.oncomplete())
+          return tx
+        },
+      }`,
+    `const connect = connectTo(logOf("s", "r", 1, 2, 3))
+     const options = { stream: "s", connect, store, parse: v => v, initial: () => 0, apply: (sum, frame) => sum + frame.data }
+     assert.equal((await lib.consumeDurable(options)).state, 6)
+     assert.equal((await lib.consumeDurable({ ...options, connect: () => assert.fail("finished") })).state, 6)`],
+  ],
+  "docs/MULTIPLEXING.md": [
+    [`${blocks("docs/SERVER.md", "js")[0]}
+      await new Promise(ready => server.listen(0, "127.0.0.1", ready))
+      const real = fetch, address = "http://127.0.0.1:" + server.address().port
+      globalThis.fetch = (path, init) => real(address + path, init)
+      const task = startTask("task-1"), other = startTask("task-2"), saved = []
+      const saveEffectAndCursor = async (frame, cursor) => { saved.push(cursor.afterSequence) }
+      setTimeout(() => { task.append({ rows: "x".repeat(100_000) }); task.end("done") }, 50)`,
+    `assert.equal(task.size, 8)
+     assert.deepEqual(saved, [7, 8])
+     const second = session.open({ stream: "task-2", afterSequence: 0 })
+     other.append(1)
+     await second.next()
+     second.cancel() // the server ends the log
+     while (!other.ended) await delay(5)
+     assert.equal(other.ended, "cancelled")
+     assert.equal((await real(address + "/streams?link=1", { method: "POST", body: "no JSON" })).status, 400)
+     session.close()
+     while (senders.size > 0) await delay(5)
+     server.close()`],
+    [`
+      const cursor = { stream: "s", afterSequence: 1, epoch: "old" }, shown = [], apply = frame => { shown.push(frame.data) }
+      const render = state => { shown.push(state) }, log = logOf("s", "new", 1, 2)
+      const loadSnapshot = async stream => ({ state: "snapshot of " + stream, cursor: { stream, afterSequence: 1, epoch: "new" } })
+      const session = lib.createStreamSession({ parse: v => v, retry: lib.createRetry(), connect(requests, signal) {
+        const sender = lib.createFairSender({ resolve: () => log, signal })
+        for (const request of requests) sender.request(request)
+        return { source: sender, send: request => sender.request(request) }
+      } })`,
+    `assert.deepEqual(shown, ["snapshot of s"])
+     session.close()`],
+    [`
+      const log = logOf("task-1", "r", 1, 2, 3), lines = log.replayAfter(0).encoded, sent = [], shown = []
+      const socket = { send: text => { sent.push(JSON.parse(text)) } }, newSocket = socket
+      const showError = (stream, error) => assert.fail(error), apply = (stream, frame) => { shown.push(frame.data) }
+      Object.defineProperty(globalThis, "bytes", { get: () => lines.shift() })`,
+    `assert.deepEqual(shown, [1, 2])
+     assert.deepEqual(sent.filter(r => r.type === "open").map(r => [r.afterSequence, r.priority]), [[0, "interactive"], [2, "interactive"]])`],
+  ],
+  "docs/SERVER.md": [
+    ["", "assert.equal(startTask('a').epoch.length, 36); assert.equal(server.listening, false)"], // runs with the session client above
+    [`
+      const { parseStreamRequest } = lib, { EventEmitter } = await import("node:events")
+      const sender = lib.createFairSender({ resolve: () => logOf("s", "r", 1, 2), closeWhenDone: true }), got = [], closed = []
+      const ws = Object.assign(new EventEmitter(), { OPEN: 1, readyState: 1, send(page, done) { got.push(Buffer.from(page).toString()); setTimeout(done, 1) }, close: code => closed.push(code) })
+      setTimeout(() => ws.emit("message", '{"type":"open","stream":"s","afterSequence":0}'), 1)`,
+    `assert.match(got.join(""), /"end":"completed","data":2/)
+     assert.equal(ws.listenerCount("close"), 1)
+     ws.emit("message", "no JSON")
+     assert.deepEqual(closed, [1008])`],
+    [`const { createReplayBuffer } = lib, saved = { epoch: "run-1", lines: Buffer.concat([...logOf("task-1", "run-1", 1, 2).replayAfter(0).encoded, Buffer.from('{"stream"')]) }`,
+      `assert.deepEqual([frames, droppedBytes, log.latestCursor().epoch], [2, 9, "run-1"])`],
+    [`const log = logOf("task-1", "r", 1, 2, 3), state = {}, cursor = { stream: "task-1", afterSequence: 2 }, saveSnapshot = async () => {}`,
+      `assert.deepEqual([log.size, log.page(1).reason, log.page(2).frames], [1, "evicted", 1])`],
+    [`const { createReplayBuffer, createFairSender } = lib, sessionEpoch = "session-1"`,
+      `for (let i = 1; i <= 512; i++) act(i)
+       assert.throws(() => act(513), /full/)
+       connected(500)
+       assert.equal(Buffer.from(uplink.take()).toString().trim().split("\\n").length, 12)
+       stored(511)
+       assert.equal(outbox.size, 1)`],
+  ],
+  "docs/TRANSPORTS.md": [[`const log = logOf("chat-1", "r", 1, 2); serveLog(() => log)`, ""]],
+  "docs/EVENTS.md": [[`
+      const cursor = { stream: "s", afterSequence: 0 }, connect = connectTo(logOf("s", "r", { type: "text.delta", id: "1", text: "a" }, { type: "own" }))`, ""]],
+  "docs/TROUBLESHOOTING.md": [[`
+      const { readResumableFrames, longRunning } = lib, connect = () => { throw new lib.ChatProtocolError("no", "REQUEST_REJECTED") }, cursor = { stream: "s", afterSequence: 0 }, parse = v => v
+      const events = []
+      console.debug = event => events.push(event)`,
+    `await assert.rejects(stream.next(), { code: "REQUEST_REJECTED" })
+     assert.deepEqual(events, [{ type: "protocol_error", code: "REQUEST_REJECTED" }])`]],
+  "docs/MIGRATION.md": [
+    ["const { createReplayBuffer } = lib", `assert.equal(Buffer.from(bytes).toString().trim().split("\\n").length, 2); assert.equal(log.ended, "completed")`],
+    [`
+      const { readResumableFrames, longRunning } = lib, parse = v => v, saved = { stream: "s", afterSequence: 1 }, states = []
+      const connect = connectTo(logOf("s", "r", 1, 2)), replaceState = state => states.push(state), fetchSnapshot = async () => assert.fail("no snapshot needed")`,
+    `for await (const { frame, ack } of stream) { assert.equal(frame.data, 2); ack() }
+     assert.equal(stream.ended(), "completed")`],
+  ],
+  "site/setup.md": [
+    [`const log = logOf("s", "r", 1, 2); serveLog(() => log)`,
+      `assert.deepEqual((await follow("s", { load: async () => undefined, save: async () => {} })).state, [1, 2])`],
+    [`import { createServer } from "node:http"`,
+      `const server = createServer(serve)
+       await new Promise(ready => server.listen(0, "127.0.0.1", ready))
+       const get = query => fetch("http://127.0.0.1:" + server.address().port + "/stream?" + query)
+       startTask("s").end("only")
+       assert.match(await (await get("stream=s&after=0")).text(), /"end":"completed","data":"only"/)
+       assert.match(await (await get("stream=other&after=0")).text(), /"notice":"refused"/)
+       assert.equal((await get("stream=s&after=x")).status, 400)
+       server.close()`],
+  ],
+}
+
+test("docs: the quick start of the README prints what the README says", { timeout: 60_000 }, async () => {
+  assert.equal(await run(blocks("README.md", "js")[0]), blocks("README.md", "text")[0])
+})
+
+test("docs: every JavaScript sample runs", { timeout: 300_000 }, async () => {
+  for (const file of pages) assert.equal(blocks(file, "js").length, SAMPLES[file]?.length ?? 0, `${file}: a sample has no entry here`)
+  const work = Object.entries(SAMPLES).flatMap(([file, around]) => blocks(file, "js").map((code, i) => ({ name: `${file}, sample ${i + 1}`, code, around: around[i] })))
+  const failed = []
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let job; (job = work.shift());) {
+      if (job.around === null) continue
+      const [before, after] = job.around
+      await run(`${SETUP}\n${before}\n${job.code}\n${after}`).catch(error => failed.push(`${job.name}: ${error.message}`))
+    }
+  }))
+  assert.deepEqual(failed, [])
+})
+
+test("docs: every public name and every error code is described", () => {
+  const api = read("docs/API.md"), limits = read("docs/LIMITS.md")
+  const declared = new Set(Object.keys(lib))
+  const publicTypes = { wire: ["Cursor", "Frame", "StreamEnd"], protocol: ["Priority", "Retry", "StreamNotice", "StreamRequest"] }
+  for (const file of readdirSync(join(root, "src"))) {
+    const name = file.slice(0, -3)
+    if (["scanner", "lane", "parts", "index"].includes(name)) continue
+    if (publicTypes[name]) for (const type of publicTypes[name]) declared.add(type)
+    else for (const [, type] of read(`src/${file}`).matchAll(/^export type (\w+)/gm)) declared.add(type)
+  }
+  assert.ok(declared.size > 80, `${declared.size} names`)
+  assert.deepEqual([...declared].filter(name => !new RegExp(`\\b${name}\\b`).test(api)), [])
+  const codes = [read("src/decoder.ts").match(/ChatErrorCode =([\s\S]*?)\n\n/)[1], read("src/sequence.ts").match(/StreamInterruptedCode =(.*)/)[1]]
+    .flatMap(text => [...text.matchAll(/"([A-Z0-9_]+)"/g)].map(match => match[1]))
+  assert.ok(codes.length > 30, `${codes.length} codes`)
+  assert.deepEqual(codes.filter(code => !limits.includes(`\`${code}\``)), [])
+})
+
+test("docs: links, headings, commands and files exist", () => {
+  const anchors = file => new Set([...read(file).replace(/^```[\s\S]*?^```$/gm, "").matchAll(/^#+ (.+)$/gm)]
+    .map(([, title]) => title.toLowerCase().replace(/[^\w\- ]/g, "").replaceAll(" ", "-")))
+  const { scripts } = JSON.parse(read("package.json"))
+  const wrong = []
+  for (const file of pages) {
+    const text = read(file)
+    for (const [, link] of text.matchAll(/\]\(([^)\s]+)\)/g)) {
+      if (/^https?:/.test(link)) continue
+      const [path, anchor] = link.split("#")
+      const target = path ? normalize(join(dirname(file), path)) : file
+      if (!existsSync(join(root, target)) || (anchor && !anchors(target).has(anchor))) wrong.push(`${file}: ${link}`)
+    }
+    for (const [, name] of text.matchAll(/npm run ([\w:]+)/g)) if (!scripts[name]) wrong.push(`${file}: npm run ${name}`)
+    for (const [, path] of text.matchAll(/node (?:--[\w-]+ )*([\w/.-]+\.mjs)/g)) if (path !== "quickstart.mjs" && !existsSync(join(root, path))) wrong.push(`${file}: node ${path}`)
+  }
+  assert.deepEqual(wrong, [])
+})
+
+test("docs: the counts in site/entity.json are those of the package", () => {
+  // The number of tests is what `npm test` prints; it is written by hand.
+  const { counts, softwareVersion } = JSON.parse(read("site/entity.json")), manifest = JSON.parse(read("package.json"))
+  const [pack] = JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], { cwd: root, encoding: "utf8" }))
+  assert.deepEqual(
+    { version: softwareVersion, entryPoints: counts.entryPoints, runtimeExports: counts.runtimeExports, packedFiles: counts.packedFiles },
+    { version: manifest.version, entryPoints: Object.keys(manifest.exports).length, runtimeExports: Object.keys(lib).length, packedFiles: pack.entryCount },
+  )
+  assert.ok(Math.abs(pack.size / 1000 - counts.packedSizeKb) < counts.packedSizeKb * 0.03, `the archive has ${pack.size} bytes`)
+})

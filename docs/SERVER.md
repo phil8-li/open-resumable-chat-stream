@@ -1,62 +1,71 @@
-# Server guide: shared replay logs and fair sending
+# Server: logs and fair sending
 
-A server keeps one bounded `ReplayBuffer` per stream and creates one `FairSender` per client connection.
-The sender holds only a sequence position, a flow-control limit, and a priority per stream. It holds no payload bytes.
-When the socket is ready for bytes, the sender copies one page directly from the shared logs.
+A server keeps one log (`createReplayBuffer`) for each stream and creates one sender (`createFairSender`) for each connection.
+The sender holds a position, a limit and a priority for each stream, and no payload. When the connection can take bytes, it copies one page from the shared logs.
 
-## Contract and ownership
-
-- **Authorization**: `FairSenderOptions.resolve(stream)` owns authorization. Return `undefined` to refuse a stream with a `refused` notice.
-- **Persistence and snapshots**: the host owns durable storage and snapshot generation. The log holds retained NDJSON wire bytes in memory.
-- **Cancellation**: `detach` only stops sending on one connection. The producer keeps running. Only `cancel` calls `onCancel(stream)` once; the producer decides whether to stop and should close the log with `log.end(data, "cancelled")`.
-- **Delivery guarantee**: at-least-once delivery across disconnects and restarts. Use `(stream, epoch, sequence)` as the idempotency key.
-- **Payload-free diagnostics**: `stats()` and error messages never contain payload text or untrusted request input.
+- **Authorization is yours.** `resolve(stream)` runs for each `open`. Return `undefined` to refuse.
+- **Durable storage and snapshots are yours.** The log is in memory.
+- **A client that leaves does not stop the task.** Only `cancel` calls `onCancel(stream)`. Stop the producer there, and end its log.
 
 ## Quick start
 
-Create a log with a run identity (`epoch`) and a line size limit (`maxFrameBytes`) so large tool results split into parts instead of blocking interactive text:
+This is the server for the [session client](MULTIPLEXING.md#session). `POST /streams` opens the connection, and `POST /requests` carries later requests to it.
 
 ```js
 import { createServer } from "node:http"
-import { once } from "node:events"
-import { createReplayBuffer } from "@phil8-li/open-resumable-chat-stream/replay"
-import { createFairSender, parseStreamRequest } from "@phil8-li/open-resumable-chat-stream/sender"
+import { json } from "node:stream/consumers"
+import { pipeline } from "node:stream/promises"
+import { createFairSender, createReplayBuffer, parseStreamRequest } from "@phil8-li/open-resumable-chat-stream"
 
 const logs = new Map()
-const chat = createReplayBuffer({
-  stream: "chat-1",
-  epoch: "run-2026-01",
-  maxFrames: 1024,
-  maxFrameBytes: 16_384,
-})
-logs.set("chat-1", chat)
+const senders = new Map() // connection -> sender
 
-chat.append({ type: "text.delta", text: "Working on it." })
-chat.end({ type: "final", text: "Done." }, "completed")
+export function startTask(stream) {
+  const log = createReplayBuffer({
+    stream,
+    epoch: crypto.randomUUID(), // a new run gets a new identity
+    maxFrameBytes: 16_384, // cut large values, so that they do not hold back the others
+  })
+  logs.set(stream, log)
+  return log // the producer calls log.append(event), and log.end(event) for the last one
+}
 
-const server = createServer(async (req, res) => {
+export const server = createServer(async (req, res) => {
+  const { pathname, searchParams } = new URL(req.url, "http://localhost")
+  const link = searchParams.get("link")
+  let requests
+  try {
+    requests = [await json(req)].flat().map(parseStreamRequest) // untrusted input
+  } catch {
+    return res.writeHead(400).end()
+  }
+  if (pathname === "/requests") {
+    const sender = senders.get(link)
+    for (const request of requests) sender?.request(request)
+    return res.writeHead(sender ? 204 : 404).end()
+  }
   const sender = createFairSender({
-    resolve: stream => logs.get(stream),
-    onCancel: stream => {
+    resolve: stream => logs.get(stream), // check here that this user may read the stream
+    onCancel(stream) {
       const log = logs.get(stream)
-      if (log && !log.ended) log.end({ type: "cancelled" }, "cancelled")
+      if (!log.ended) log.end({ type: "cancelled" }, "cancelled") // and stop the producer
     },
   })
-  sender.request(parseStreamRequest({ type: "open", stream: "chat-1", afterSequence: 0, priority: "interactive" }))
-  res.writeHead(200, { "content-type": "application/x-ndjson" })
-  res.on("close", () => sender.close())
-  for await (const page of sender) {
-    if (!res.write(page)) await once(res, "drain")
-  }
-  res.end()
+  senders.set(link, sender)
+  for (const request of requests) sender.request(request)
+  res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
+  await pipeline(sender, res).catch(() => {}) // waits for a slow client, and closes the sender at the end
+  senders.delete(link)
 })
 ```
 
-See `examples/task-server.mjs` for a complete loopback HTTP example with `POST /open`, `POST /request?link=`, and `GET /stream?after=&epoch=`.
+`flushHeaders()` matters: without it, a client waits for the first event before it knows that the connection is open. In production, limit the size of a request body.
 
-### WebSocket hosts
+[examples/task-server.mjs](../examples/task-server.mjs) is a longer server on the loopback address, with a `GET /stream?after=&epoch=` for one stream.
 
-Connect `FairSender` to a Node WebSocket (`ws`) with backpressure and per-connection error handling:
+### WebSocket
+
+For a server socket with a `send` callback, as in the package `ws`:
 
 ```js
 ws.on("message", raw => {
@@ -64,149 +73,105 @@ ws.on("message", raw => {
     sender.request(parseStreamRequest(JSON.parse(String(raw))))
   } catch {
     sender.close()
-    ws.close?.(1008, "invalid request")
+    ws.close(1008, "invalid request")
   }
 })
 ws.on("close", () => sender.close())
 for await (const page of sender) {
   if (ws.readyState !== ws.OPEN) break
   await new Promise((resolve, reject) => {
-    const onClose = () => resolve()
-    ws.once("close", onClose)
-    ws.send(page, err => {
-      ws.off("close", onClose)
-      if (err) reject(err)
+    ws.once("close", resolve)
+    ws.send(page, error => {
+      ws.off("close", resolve)
+      if (error) reject(error)
       else resolve()
     })
   })
 }
 ```
 
-Waiting for `ws.send`'s callback keeps only one page in flight per socket so slow clients cannot queue megabytes ahead of interactive events.
-If your WebSocket API has no `send` callback (such as WHATWG `WebSocket`), wait until `ws.bufferedAmount` drops below a low watermark (for example 64 KiB) before pulling the next page.
-Wrapping `parseStreamRequest(JSON.parse(...))` in `try` / `catch` ensures a malformed client message closes only that socket instead of throwing an uncaught exception.
+One page at a time is on its way, so a slow client cannot collect megabytes in front of a chat event. If your socket has no callback, wait until `bufferedAmount` is small, for example below 64 KiB, before you take the next page. A bad message closes only its own socket.
 
-## Trap: `page()` vs `replayAfter()` on ended logs
+## A log that has ended
 
-When a log has ended via `log.end(...)`, a client that reconnects at the exact final sequence needs to learn that the stream ended:
+Serve clients with `page()` or a sender, not with `replayAfter()`:
 
-- `log.page(latestSequence)` repeats the last line (or the last part of a split final value). A compliant reader drops the duplicate payload and records `end`.
-- `log.replayAfter(latestSequence)` returns `{ frames: [], encoded: [], gap: false }` so existing 0.1.0 callers see unchanged behavior.
+- `log.page(position)` at the end of an ended log repeats the last line. The reader drops the event as a repeat and learns the end.
+- `log.replayAfter(position)` returns nothing there, as in 0.1.0. A client that reconnects at the end never learns that the stream is over.
 
-A server that uses `end()` must serve clients with `page()` or `createFairSender`, not `replayAfter()`.
+For the same reason, do not answer 204 for a finished stream.
 
-## Restart with `after` or `restore`
+## Restart the server
 
-Without an `epoch`, a restarted process starts counting from sequence `1` again. A reconnecting client with cursor `3` would silently splice events `4, 5, 6` from the new run onto `1, 2, 3` of the old run.
+A new process counts from 1 again. Without an `epoch`, a client at sequence 3 takes events 4 and 5 of the new run as the continuation of the old one, and nobody sees an error. So give every new run a new `epoch`. A client of the old run then gets `reason: "epoch"` and asks for a snapshot.
 
-Give every fresh run a unique `epoch` (1 to 64 characters of `A-Z a-z 0-9 . _ : -`). Any client carrying a cursor from a previous `epoch` receives `gap: true` with `reason: "epoch"` (or an `expired` notice from `FairSender`), prompting it to load a fresh snapshot.
-
-To resume the same run after a process restart:
-
-- **Safety rule for reusing `epoch`**: you may keep the same `epoch` across a restart **only if** every event is durably persisted before it is sent to any client.
-  If an event can reach a client before its write is durable, a crash with a torn write (`droppedBytes > 0`) would discard that event on `restore()`, reuse its sequence number for a different event, and silently splice client state with `gap: false`.
-  Whenever persist-before-send is not guaranteed — or whenever `droppedBytes > 0` without that order — start the restarted buffer with a **new `epoch`** so clients receive `gap: true` (`reason: "epoch"`) and resync from a snapshot.
-- **With a stored log file**: create an empty `ReplayBuffer` with the same `stream` and `epoch`, then call `log.restore(storedBytes)`.
-  `restore()` validates stream name, epoch, unbroken sequence order, cursors, and part integrity before inserting anything.
-  A trailing line without LF is treated as a torn write and dropped; any trailing parts of an incomplete split value are dropped too. Both are reported in `droppedBytes`. Any other corruption throws and leaves the log empty.
-  Buffer limits (`maxFrames`, `maxBytes`) apply during restore; oldest complete values are evicted (including old values larger than a lowered limit when newer values follow).
-- **With only a durable snapshot and cursor**: create the buffer with `after: savedCursor`. Reuse the old `epoch` only if no client could have received any event after `savedCursor`; otherwise assign a new `epoch`. The next `append()` receives `afterSequence + 1` and continues the monotonic log cursor. History at or before `after` counts as evicted.
+To continue the **same run** after a restart, store each line before you send it. Then fill an empty log:
 
 ```js
-// Persist each line durably before sending it to clients to keep the same epoch safely.
 const log = createReplayBuffer({ stream: "task-1", epoch: saved.epoch, maxFrames: 2048 })
-const { frames, droppedBytes } = log.restore(fileBytes)
-if (droppedBytes > 0 && !persistedBeforeSend) {
-  // Discard restored history and start a fresh run with a new epoch so clients resync.
-  const fresh = createReplayBuffer({ stream: "task-1", epoch: newEpoch(), after: saved.cursor })
-}
-// Or, when starting after a durable snapshot with no retained tail:
-const resumed = createReplayBuffer({ stream: "task-1", epoch: noEventsSentAfterSnapshot ? saved.epoch : newEpoch(), after: saved.cursor })
+const { frames, droppedBytes } = log.restore(saved.lines)
+console.log(`${frames} lines, ${droppedBytes} bytes of a torn last line dropped`)
 ```
 
-## Snapshot and `truncate()`
+`restore()` checks the name, the epoch, the order and the parts before it takes anything. It drops a last line without a line feed, and the parts of an unfinished value, and tells you in `droppedBytes`. Any other damage throws and leaves the log empty. The limits of the log still apply.
 
-After persisting a durable snapshot covering sequences up to `through`, call `log.truncate(through)` to release retained memory immediately:
+**WARNING: keep an epoch only if no client can have an event that is not in storage.** If a client received event 9 and storage lost it, the new process gives the number 9 to another event, and the client drops that one as a repeat. If you cannot be sure, start with a new `epoch`.
+
+If you have a snapshot and no lines, start after it: `createReplayBuffer({ stream, epoch, after: snapshot.cursor })`. The same warning applies.
+
+## Snapshots, `truncate()` and age
+
+When a stored snapshot covers the events up to a position, free them:
 
 ```js
-await saveSnapshot(stream, state, cursor)
-const evicted = log.truncate(cursor.afterSequence)
+await saveSnapshot("task-1", state, cursor)
+log.truncate(cursor.afterSequence)
 ```
 
-`truncate(through)` counts as eviction, never advances past `latestSequence`, and stops before a multi-part value if `through` lands in the middle of its parts so no reader can resume mid-value.
+`truncate()` counts as eviction. It stops before a value in parts that the position cuts. A client that still needs an evicted event gets `reason: "evicted"`.
 
-## Expiry by a host timer
-
-The log does not expire entries by wall-clock age. A host enforces retention policy with a timer:
-
-- Trim old frames on active streams by calling `log.truncate(seq)` once a snapshot or age watermark passes `seq`.
-- Retire idle or finished streams by deleting them from the map behind `resolve`. Any subsequent `open` receives a `refused` notice.
+The log has no clock. To forget by age, call `truncate()` from a timer, and remove idle or finished logs from the map behind `resolve`. A later `open` of such a stream is refused.
 
 ## Client outbox with a log and a sender
 
-A local-first client that needs a resumable outbound queue does not need a separate outbox type.
-Append outgoing user actions to a local `ReplayBuffer` (with `epoch` and optional `restore()` from local storage) and drain it to the server through a `FairSender`.
-
-Because `ReplayBuffer.append()` evicts the oldest entries without throwing once `maxFrames` or `maxBytes` is full, an offline client that appends past the limit would lose unacknowledged user actions.
-When that happens, the uplink `FairSender` emits an `expired` notice (`reason: "evicted"`) to the server, signalling that the client's outbox overflowed and both sides must resync from full state.
-To prevent silent loss, check `outbox.size` (and `outbox.stats().bytes` when `maxBytes` is set) before calling `append()`, and refuse new edits or spill them to durable local storage when the outbox is full:
+A client that works without a network can queue its actions the same way: a log in the client, and a sender that sends it to the server.
 
 ```js
-const MAX_OUTBOX_FRAMES = 512
-const outbox = createReplayBuffer({ stream: "outbox-1", epoch: sessionEpoch, maxFrames: MAX_OUTBOX_FRAMES })
+const MAX_ACTIONS = 512
+const outbox = createReplayBuffer({ stream: "outbox-1", epoch: sessionEpoch, maxFrames: MAX_ACTIONS })
 const uplink = createFairSender({ resolve: name => (name === "outbox-1" ? outbox : undefined) })
-uplink.request({ type: "open", stream: "outbox-1", afterSequence: serverAckedSeq })
 
-// When the user acts (online or offline):
-function enqueueAction(patch) {
-  if (outbox.size >= MAX_OUTBOX_FRAMES) {
-    throw new Error("Outbox full: wait for sync or save to durable local storage")
-  }
-  outbox.append({ type: "ui.patch", baseRevision: 4, author: "user", patch })
+// The user acts, online or offline.
+function act(action) {
+  if (outbox.size >= MAX_ACTIONS) throw new Error("The outbox is full. Save the action somewhere else.")
+  outbox.append(action)
 }
 
-// On reconnect, move the send position to the server's last durable sequence:
-uplink.request({ type: "open", stream: "outbox-1", afterSequence: serverAckedSeq })
+// After each connect: continue after the last action that the server stored.
+function connected(serverPosition) {
+  uplink.request({ type: "open", stream: "outbox-1", afterSequence: serverPosition })
+}
 
-// Once the server acknowledges sequence N durably, reclaim space:
-outbox.truncate(serverAckedSeq)
+// The server stored everything up to this position.
+function stored(serverPosition) {
+  outbox.truncate(serverPosition)
+}
 ```
 
-## Scheduling, flow control, and limits
+The check of `size` is necessary. A full log drops its oldest events without an error, and these are the actions that the server does not have. If it happens, the server gets an `expired` notice with `reason: "evicted"`.
 
-`FairSender` schedules streams lazily when `take()` runs:
+## Scheduling and flow control
 
-- **Priority tiers**: `interactive`, `normal` (default), `background`. The highest non-empty tier runs first.
-- **Anti-starvation**: after 8 turns in which a lower ready tier waited, that lower tier receives one turn.
-- **Within a tier**: deficit round robin with a 16 KiB quantum. Every turn is O(1) in the number of streams.
-- **Flow control**: `window` sets an absolute sequence limit `through = max(through, new)`. Lost, repeated, or out-of-order `window` messages are harmless.
-- **Eviction isolation**: if one log evicts lines past a slow stream's position, `FairSender` emits an `expired` notice for that stream only and keeps serving all sibling streams.
+- **Priority.** `interactive`, then `normal`, then `background`. After 8 turns in which a lower class waited, it gets one turn.
+- **Inside a class,** streams take turns by bytes, 16 KiB at a time. A stream that sent a longer line waits until the others caught up.
+- **Window.** The client says up to which sequence it has room. Only the highest value counts, so a lost, late or repeated message does no harm.
+- **Eviction.** If a log drops events that one slow client still needs, only that stream gets an `expired` notice. The others go on.
+- **Heartbeat.** After 15 seconds without a page the sender gives one empty line.
 
-| Limit | Default | At the limit |
-| --- | --- | --- |
-| `ReplayBuffer.maxFrames` | `1024` | Oldest complete value evicted; if one append's parts exceed `maxFrames`, throws `FRAME_BYTE_LIMIT` atomically |
-| `ReplayBuffer.maxBytes` | off | Oldest complete values evicted; if one append exceeds `maxBytes`, throws `FRAME_BYTE_LIMIT` atomically |
-| `ReplayBuffer.maxFrameBytes` | off (minimum `1024`; `16_384` recommended) | Value is cut into part lines, one sequence per part |
-| `FairSender.maxStreams` | `1024` | Extra `open` receives a `refused` notice |
-| `FairSender.pageBytes` | `32_768` | Next `take()` continues; a single line larger than `pageBytes` is still sent whole |
-| `FairSender.heartbeatMs` | `15_000` (`0` disables; max `2_147_483_647`) | Yields one `\n` heartbeat byte after silence; values above `2^31 - 1` throw `INVALID_OPTIONS` |
-| `parseStreamRequest` stream name | `1..1024` chars | Throws `ChatProtocolError` (`INVALID_FRAME`) without echoing the input |
+A page is at most 32 KiB, or one line when the line is longer. So set `maxFrameBytes` on each log that can hold large values.
 
-### Multi-part wire overhead and cursors
+## Large values and your own positions
 
-When `maxFrameBytes` splits a large value, the JSON text of `data` is quoted inside each part's `"text"` string field.
-For JSON tables with many quoted keys and string cells, expect about 13% more wire bytes than a single unsplit line (measured at 1.128x for a 5.8 MB table cut at 16,384 bytes).
-Each part line is guaranteed to fit within `maxFrameBytes` UTF-8 bytes including envelope, escapes, and LF, and cuts never split a UTF-16 surrogate pair.
+A value in parts takes one sequence for each part, and about 13 % more bytes for a table (a 5.8 MB table became 6.55 MB). Text with many escapes grows more. A part never cuts a character.
 
-Each part consumes one sequence number, and the wire protocol advances the effective cursor watermark to at least the sequence number of each intermediate part.
-If a host supplies an explicit `cursor` argument to `append(data, cursor)` or `end(data, end, cursor)` on a log with `maxFrameBytes`, that cursor is placed on the last part and must stay strictly greater than both the previous cursor and the sequence number before that last part (else `INVALID_CURSOR` is thrown before mutating the log).
-Hosts that number events sequentially `1, 2, 3, ...` should omit the explicit `cursor` argument when `maxFrameBytes` is enabled and rely on the log's own `sequence` numbers, or pass a cursor larger than the part sequence span (such as a byte offset or timestamp).
-
-## Rollout and rollback order
-
-1. Deploy readers that understand `epoch`, `end`, parts, and notices.
-2. Turn on `epoch` and `end()` on servers, serving clients through `page()` or `FairSender`.
-3. Enable `maxFrameBytes` on logs carrying large payloads.
-
-Rollback reverses the order: disable `maxFrameBytes`, then stop sending `end()` / `epoch`.
-A 0.1.0 reader ignores `epoch` and `end` on single-line event frames, and fails closed with `INVALID_FRAME` on part frames and notices.
+`append(data, cursor)` takes a position of your own. It must grow, and with parts it must also be larger than the sequence before the last part, or `append` throws `INVALID_CURSOR` and changes nothing. If your events are only counted 1, 2, 3, leave the argument out.
