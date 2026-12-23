@@ -636,7 +636,7 @@ function network(logs, { cutEvery = Infinity } = {}) {
               const [stream] = server.ready()
               if (stream !== undefined) {
                 const bytes = server.take(stream)
-                if (++sent > cutEvery) { end(); if (r01()) throw new Error('cut'); return { done: false, value: bytes.subarray(0, 9) } }
+                if (++sent > cutEvery) { end(); if (alternate()) throw new Error('cut'); return { done: false, value: bytes.subarray(0, 9) } }
                 return { done: false, value: bytes }
               }
               await new Promise(resolve => { wake = resolve })
@@ -650,7 +650,7 @@ function network(logs, { cutEvery = Infinity } = {}) {
     return link
   }
   let flip = 0
-  const r01 = () => flip++ % 2 === 0
+  const alternate = () => flip++ % 2 === 0
   return net
 }
 const numbered = (stream, count, extra = {}) =>
