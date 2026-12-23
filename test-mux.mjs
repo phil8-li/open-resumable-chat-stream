@@ -1070,9 +1070,9 @@ test('session: a delay longer than a timer can hold waits, and does not become a
   })
   const pull = session.open({ stream: 'a', afterSequence: 0 }).next()
   await new Promise(resolve => setTimeout(resolve, 30))
-  assert.equal(connects, 1)
   session.close()
   assert.equal((await pull).done, true)
+  assert.equal(connects, 1)
 })
 
 test('session: silence, a hanging connect, a hanging close and a failed send all lead to a new connection', timed, async () => {
