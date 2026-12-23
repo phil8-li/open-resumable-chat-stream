@@ -31,53 +31,168 @@ import {
 const ENC = new TextEncoder()
 const DEC = new TextDecoder("utf-8", { fatal: true })
 
-// Exact copy of the seam FrameScanner (ChatNdjsonDecoder + decodeWireLine) kept as the differential oracle.
-class OracleScanner {
-  stream = ""
-  sequence = 0
-  cursor = undefined
-  epoch = undefined
-  end = undefined
-  part = undefined
-  parts = undefined
-  notice = undefined
-  data = undefined
-  bytes = 0
-  constructor(maxFrameBytes, maxPendingBytes) {
-    this.decoder = new ChatNdjsonDecoder(maxFrameBytes, maxPendingBytes)
-  }
-  get decodedBytes() { return this.decoder.decodedBytes }
-  get bufferedBytes() { return this.decoder.bufferedBytes }
-  enqueue(chunk) { this.decoder.enqueue(chunk) }
-  next(final = false) {
-    let line
-    while ((line = this.decoder.nextLine(final)) !== undefined) {
-      if (isBlankLine(line)) continue
-      let frame
-      try {
-        frame = decodeWireLine(line)
-      } catch (error) {
-        const named = error instanceof ChatProtocolError && error.code === "INVALID_FRAME" && JSON.parse(line)
-        this.stream = typeof named?.stream === "string" ? named.stream : ""
-        throw error
-      }
-      this.stream = frame.stream
-      this.sequence = frame.sequence
-      this.cursor = frame.cursor
-      this.epoch = frame.epoch
-      this.end = frame.end
-      this.part = frame.part
-      this.parts = frame.parts
-      this.notice = frame.notice
-      this.data = frame.data
-      this.bytes = this.decoder.lastLineBytes
-      return true
+// Frozen 0.1.0 reference NDJSON decoder kept independent of src/decoder.ts so decoder bugs cannot hide in the oracle.
+class Frozen010Decoder {
+  constructor(maxFrameBytes = 8 * 1024 * 1024, maxPendingBytes) {
+    if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
+      throw new ChatProtocolError("The chat frame limit is invalid.", "INVALID_OPTIONS")
     }
-    this.data = undefined
-    return false
+    if (maxPendingBytes !== undefined && (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < 1)) {
+      throw new ChatProtocolError("The pending byte limit is invalid.", "INVALID_OPTIONS")
+    }
+    this.maxFrameBytes = maxFrameBytes
+    this.maxPendingBytes = maxPendingBytes
+    this.partial = []
+    this.partialBytes = 0
+    this.queue = []
+    this.pendingBytes = 0
+    this.failed = false
+    this.decodedBytes = 0
+    this.lastLineBytes = 0
   }
-  detach() { this.decoder.detach() }
+  get bufferedBytes() {
+    return this.partialBytes + this.pendingBytes
+  }
+  enqueue(chunk) {
+    if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.", "DECODER_FAILED")
+    if (!(chunk instanceof Uint8Array || (ArrayBuffer.isView(chunk) && chunk.BYTES_PER_ELEMENT === 1))) {
+      throw new ChatProtocolError("Expected Uint8Array chunks.", "INVALID_CHUNK")
+    }
+    if (chunk.byteLength === 0) return
+    if (this.queue.length >= 2) {
+      throw new ChatProtocolError("Drain pending input before pushing another chunk.", "PENDING_CHUNK_LIMIT")
+    }
+    if (this.maxPendingBytes !== undefined && chunk.byteLength > this.maxPendingBytes - this.pendingBytes) {
+      throw new ChatProtocolError("Pending decoder input exceeds byte limit.", "PENDING_BYTE_LIMIT")
+    }
+    this.queue.push({ chunk, offset: 0 })
+    this.pendingBytes += chunk.byteLength
+  }
+  _fail(msg, code) {
+    this.failed = true
+    this.queue = []
+    this.partial = []
+    this.partialBytes = 0
+    this.pendingBytes = 0
+    throw new ChatProtocolError(msg, code)
+  }
+  _decode(bytes) {
+    try {
+      return DEC.decode(bytes)
+    } catch {
+      this._fail("The chat stream returned invalid UTF-8.", "INVALID_UTF8")
+    }
+  }
+  nextLine(final = false) {
+    if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.", "DECODER_FAILED")
+    while (this.queue.length > 0) {
+      const head = this.queue[0]
+      const nl = head.chunk.indexOf(10, head.offset)
+      if (nl < 0) {
+        const rest = head.chunk.subarray(head.offset)
+        this.queue.shift()
+        this.pendingBytes -= rest.byteLength
+        if (this.partialBytes + rest.byteLength > this.maxFrameBytes) {
+          this._fail("The chat stream returned an oversized frame.", "FRAME_BYTE_LIMIT")
+        }
+        this.partial.push(rest)
+        this.partialBytes += rest.byteLength
+        continue
+      }
+      const seg = head.chunk.subarray(head.offset, nl)
+      const consumed = seg.byteLength + 1
+      head.offset = nl + 1
+      this.pendingBytes -= consumed
+      if (head.offset === head.chunk.byteLength) this.queue.shift()
+      const total = this.partialBytes + seg.byteLength
+      if (total > this.maxFrameBytes) {
+        this._fail("The chat stream returned an oversized frame.", "FRAME_BYTE_LIMIT")
+      }
+      let raw
+      if (this.partial.length === 0) {
+        raw = seg
+      } else {
+        raw = new Uint8Array(total)
+        let off = 0
+        for (const p of this.partial) { raw.set(p, off); off += p.byteLength }
+        raw.set(seg, off)
+        this.partial = []
+        this.partialBytes = 0
+      }
+      const line = total === 0 ? "" : this._decode(raw)
+      this.lastLineBytes = total
+      this.decodedBytes += total + 1
+      return line
+    }
+    if (final && this.partialBytes > 0) {
+      const total = this.partialBytes
+      const raw = new Uint8Array(total)
+      let off = 0
+      for (const p of this.partial) { raw.set(p, off); off += p.byteLength }
+      this.partial = []
+      this.partialBytes = 0
+      const line = this._decode(raw)
+      this.lastLineBytes = total
+      this.decodedBytes += total
+      return line
+    }
+    return undefined
+  }
+  detach() {}
 }
+
+// Reference scanner built on the frozen 0.1.0 decoder + decodeWireLine.
+function makeLineScanner(DecoderCtor) {
+  return class LineScanner {
+    stream = ""
+    sequence = 0
+    cursor = undefined
+    epoch = undefined
+    end = undefined
+    part = undefined
+    parts = undefined
+    notice = undefined
+    data = undefined
+    bytes = 0
+    constructor(maxFrameBytes, maxPendingBytes) {
+      this.decoder = new DecoderCtor(maxFrameBytes, maxPendingBytes)
+    }
+    get decodedBytes() { return this.decoder.decodedBytes }
+    get bufferedBytes() { return this.decoder.bufferedBytes }
+    enqueue(chunk) { this.decoder.enqueue(chunk) }
+    next(final = false) {
+      let line
+      while ((line = this.decoder.nextLine(final)) !== undefined) {
+        if (isBlankLine(line)) continue
+        let frame
+        try {
+          frame = decodeWireLine(line)
+        } catch (error) {
+          const named = error instanceof ChatProtocolError && error.code === "INVALID_FRAME" && JSON.parse(line)
+          this.stream = typeof named?.stream === "string" ? named.stream : ""
+          throw error
+        }
+        this.stream = frame.stream
+        this.sequence = frame.sequence
+        this.cursor = frame.cursor
+        this.epoch = frame.epoch
+        this.end = frame.end
+        this.part = frame.part
+        this.parts = frame.parts
+        this.notice = frame.notice
+        this.data = frame.data
+        this.bytes = this.decoder.lastLineBytes
+        return true
+      }
+      this.data = undefined
+      return false
+    }
+    detach() { this.decoder.detach() }
+  }
+}
+
+const OracleScanner = makeLineScanner(Frozen010Decoder)
+const DecoderScanner = makeLineScanner(ChatNdjsonDecoder)
 
 function makePrng(seed) {
   let s = seed >>> 0
@@ -104,6 +219,78 @@ function snapshot(sc) {
     decodedBytes: sc.decodedBytes,
     bufferedBytes: sc.bufferedBytes,
   }
+}
+
+function assertSameStep(a, b, label) {
+  assert.equal(a.stream, b.stream, `${label}: stream`)
+  assert.equal(a.sequence, b.sequence, `${label}: sequence`)
+  assert.equal(a.cursor, b.cursor, `${label}: cursor`)
+  assert.equal(a.epoch, b.epoch, `${label}: epoch`)
+  assert.equal(a.end, b.end, `${label}: end`)
+  assert.equal(a.part, b.part, `${label}: part`)
+  assert.equal(a.parts, b.parts, `${label}: parts`)
+  assert.equal(a.bytes, b.bytes, `${label}: bytes`)
+  assert.equal(a.decodedBytes, b.decodedBytes, `${label}: decodedBytes`)
+  assert.equal(a.bufferedBytes, b.bufferedBytes, `${label}: bufferedBytes`)
+  if (a.notice !== b.notice) assert.deepEqual(a.notice, b.notice, `${label}: notice`)
+  if (a.data !== b.data) assert.deepEqual(a.data, b.data, `${label}: data`)
+}
+
+function compareLockstep(chunks, label, maxBytes) {
+  const oracle = new OracleScanner(maxBytes)
+  const dec = new DecoderScanner(maxBytes)
+  const fast = new FrameScanner(maxBytes)
+  const stepOne = (sc, final) => {
+    try {
+      const ok = sc.next(final)
+      if (!ok) assert.equal(sc.data, undefined)
+      return { ok, err: undefined }
+    } catch (err) {
+      return { ok: false, err }
+    }
+  }
+  const drain = (final) => {
+    while (true) {
+      const ro = stepOne(oracle, final)
+      const rd = stepOne(dec, final)
+      const rf = stepOne(fast, final)
+      if (ro.err !== undefined) {
+        const expCode = ro.err instanceof ChatProtocolError ? ro.err.code : ro.err.name
+        for (const [name, r, sc] of [["decoder", rd, dec], ["scanner", rf, fast]]) {
+          assert.ok(r.err !== undefined, `${label} (${name}): expected error ${expCode}`)
+          const gotCode = r.err instanceof ChatProtocolError ? r.err.code : r.err.name
+          assert.equal(gotCode, expCode, `${label} (${name}): error code`)
+          assert.equal(sc.stream, oracle.stream, `${label} (${name}): error stream`)
+          assert.equal(sc.decodedBytes, oracle.decodedBytes, `${label} (${name}): error decodedBytes`)
+          assert.equal(sc.bufferedBytes, oracle.bufferedBytes, `${label} (${name}): error bufferedBytes`)
+        }
+        if (expCode === "INVALID_UTF8" || expCode === "FRAME_BYTE_LIMIT" || expCode === "DECODER_FAILED") {
+          return true
+        }
+        continue
+      }
+      assert.equal(rd.err, undefined, `${label} (decoder): unexpected error ${rd.err}`)
+      assert.equal(rf.err, undefined, `${label} (scanner): unexpected error ${rf.err}`)
+      assert.equal(rd.ok, ro.ok, `${label} (decoder): next()`)
+      assert.equal(rf.ok, ro.ok, `${label} (scanner): next()`)
+      if (!ro.ok) {
+        assert.equal(dec.decodedBytes, oracle.decodedBytes, `${label} (decoder): wait decodedBytes`)
+        assert.equal(dec.bufferedBytes, oracle.bufferedBytes, `${label} (decoder): wait bufferedBytes`)
+        assert.equal(fast.decodedBytes, oracle.decodedBytes, `${label} (scanner): wait decodedBytes`)
+        assert.equal(fast.bufferedBytes, oracle.bufferedBytes, `${label} (scanner): wait bufferedBytes`)
+        return false
+      }
+      assertSameStep(dec, oracle, `${label} (decoder)`)
+      assertSameStep(fast, oracle, `${label} (scanner)`)
+    }
+  }
+  for (const ch of chunks) {
+    oracle.enqueue(ch)
+    dec.enqueue(ch)
+    fast.enqueue(ch)
+    if (drain(false)) return
+  }
+  drain(true)
 }
 
 function runScannerSequence(ScannerCtor, chunks, maxBytes) {
@@ -250,35 +437,45 @@ test("scanner oracle: corpus with valid and 42 bad lines matches at every split 
   }
   const bytes = ENC.encode("\uFEFF" + mixed.join("\n") + "\n")
 
-  // Whole chunk
-  const wholeOracle = runScannerSequence(OracleScanner, [bytes])
-  const wholeFast = runScannerSequence(FrameScanner, [bytes])
-  assert.deepEqual(wholeFast, wholeOracle)
-
-  // 1-byte chunks
+  // Whole chunk and 1-byte chunks on the full 7.9 KiB corpus
+  compareLockstep([bytes], "full corpus whole")
   const oneByteChunks = Array.from(bytes, (b) => Uint8Array.of(b))
-  assert.deepEqual(runScannerSequence(FrameScanner, oneByteChunks), runScannerSequence(OracleScanner, oneByteChunks))
+  compareLockstep(oneByteChunks, "full corpus 1-byte")
 
-  // Every single split point on a focused representative slice (keeps runtime fast while covering 100% of offsets)
-  const smallCorpus = ENC.encode(
-    "\uFEFF" +
-      [
-        '{"stream":"a","sequence":1,"data":"hi"}',
-        '{"stream":"a","sequence":2,"cursor":5,"epoch":"r1","end":"completed","data":{"a":1},"stream":"x"}',
-        '{"stream":"cjk","sequence":1,"data":"雨🚀"}',
-        '{"stream":"bad","sequence":0,"data":"nope"}',
-        '{"stream":"a","sequence":3,"data":"after-bad"}',
-        '{"stream":"p","sequence":1,"part":1,"parts":2,"text":"x"}',
-        '{"stream":"n","notice":"expired","reason":"ahead","requested":9,"earliest":1,"latest":5}',
-        '{"stream":"crlf","sequence":1,"data":"ok"}\r',
-        '{"stream":"tail","sequence":1,"data":"no-lf"}',
-      ].join("\n"),
-  )
-  for (let cut = 1; cut < smallCorpus.byteLength; cut++) {
-    const chunks = [smallCorpus.subarray(0, cut), smallCorpus.subarray(cut)]
-    const got = runScannerSequence(FrameScanner, chunks)
-    const exp = runScannerSequence(OracleScanner, chunks)
-    assert.deepEqual(got, exp, `mismatch at split point ${cut}`)
+  // Every single byte offset of every valid line and every one of the 42 bad lines (each flanked by valid lines)
+  const prevLimit = Error.stackTraceLimit
+  Error.stackTraceLimit = 0
+  try {
+    for (let idx = 0; idx < VALID_CORPUS_LINES.length; idx++) {
+      const sample = ENC.encode(
+        (idx === 0 ? "\uFEFF" : "") +
+          `{"stream":"ok","sequence":1,"data":"before"}\n${VALID_CORPUS_LINES[idx]}\n{"stream":"ok","sequence":2,"data":"after"}\n`,
+      )
+      for (let cut = 1; cut < sample.byteLength; cut++) {
+        compareLockstep([sample.subarray(0, cut), sample.subarray(cut)], `valid[${idx}] split ${cut}`)
+      }
+    }
+    for (let idx = 0; idx < BAD_LINES.length; idx++) {
+      const sample = ENC.encode(
+        `{"stream":"ok","sequence":1,"data":"before"}\n${BAD_LINES[idx]}\n{"stream":"ok","sequence":2,"data":"after"}\n`,
+      )
+      for (let cut = 1; cut < sample.byteLength; cut++) {
+        compareLockstep([sample.subarray(0, cut), sample.subarray(cut)], `bad[${idx}] split ${cut}`)
+      }
+    }
+    // Also cut the full joined corpus across every line boundary and window boundary
+    const fullCuts = new Set([1, 2, 3, bytes.byteLength - 1])
+    for (let i = 0; i < bytes.byteLength; i++) {
+      if (bytes[i] === 10) {
+        if (i > 0) fullCuts.add(i)
+        if (i + 1 < bytes.byteLength) fullCuts.add(i + 1)
+      }
+    }
+    for (const cut of fullCuts) {
+      compareLockstep([bytes.subarray(0, cut), bytes.subarray(cut)], `full corpus split ${cut}`)
+    }
+  } finally {
+    Error.stackTraceLimit = prevLimit
   }
 })
 
@@ -348,14 +545,32 @@ test("scanner oracle: > 2,048 unique streams evict name table cleanly and invali
     lines.push(`{"stream":"s-${i}","sequence":1,"data":"v-${i}"}`)
   }
   const bytes = ENC.encode(lines.join("\n") + "\n")
+  assert.deepEqual(runScannerSequence(DecoderScanner, [bytes]), runScannerSequence(OracleScanner, [bytes]))
   assert.deepEqual(runScannerSequence(FrameScanner, [bytes]), runScannerSequence(OracleScanner, [bytes]))
+
+  // Assert the internal name table actually evicted at 2,048 entries and skips names > 256 chars.
+  const sc = new FrameScanner()
+  sc.enqueue(bytes)
+  let count = 0
+  while (sc.next()) count++
+  assert.equal(count, 2200)
+  assert.ok(sc.names.size <= 2048, `expected name table <= 2048, got ${sc.names.size}`)
+  assert.equal(sc.names.size, 2200 - 2048)
+
+  const longName = "long-" + "z".repeat(260)
+  sc.enqueue(ENC.encode(`{"stream":"${longName}","sequence":1,"data":"x"}\n`))
+  assert.equal(sc.next(), true)
+  assert.equal(sc.stream, longName)
+  assert.equal(sc.names.has(longName), false)
 
   // Invalid UTF-8 after valid lines
   const badUtf8 = new Uint8Array(Buffer.concat([ENC.encode('{"stream":"a","sequence":1,"data":"ok"}\n'), Uint8Array.of(0xff, 10)]))
+  assert.deepEqual(runScannerSequence(DecoderScanner, [badUtf8]), runScannerSequence(OracleScanner, [badUtf8]))
   assert.deepEqual(runScannerSequence(FrameScanner, [badUtf8]), runScannerSequence(OracleScanner, [badUtf8]))
 
   // Oversized frame
   const big = ENC.encode('{"stream":"a","sequence":1,"data":"' + "x".repeat(200) + '"}\n')
+  assert.deepEqual(runScannerSequence(DecoderScanner, [big], 64), runScannerSequence(OracleScanner, [big], 64))
   assert.deepEqual(runScannerSequence(FrameScanner, [big], 64), runScannerSequence(OracleScanner, [big], 64))
 })
 
@@ -419,8 +634,9 @@ test("encode and encodeBatch fast paths for epoch and end match JSON.stringify a
 // --- 3. Finding-named tests: R11, R12, R19, R20 ---
 
 test("R11 kept stream names and payloads do not pin 64 KiB chunks", () => {
+  const scannerUrl = new URL("./dist/scanner.js", import.meta.url).href
   const script = `
-    import { FrameScanner } from "./dist/scanner.js";
+    import { FrameScanner } from ${JSON.stringify(scannerUrl)};
     const enc = new TextEncoder();
     const N = 256, chunkBytes = 65536;
     const measure = (kind) => {
@@ -612,6 +828,30 @@ test("R20 detach() isolates unread bytes when the caller reuses a pooled read bu
       }
 
       assert.deepEqual(got, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], `${label} ${Target.name}`)
+    }
+  }
+
+  // Multi-window (> 16 KiB) Node Buffer pool reuse: Buffer.prototype.slice returns a view, so detach() must copy into standalone memory.
+  const line = (n, d) => `{"stream":"s","sequence":${n},"data":"${d}"}\n`
+  const good = Buffer.from(Array.from({ length: 400 }, (_, i) => line(i + 1, "good-" + "g".repeat(45))).join(""))
+  const evil = Buffer.from(Array.from({ length: 400 }, (_, i) => line(i + 1, "EVIL-" + "e".repeat(45))).join(""))
+  for (const makePool of [(n) => new Uint8Array(n), (n) => Buffer.alloc(n)]) {
+    for (const Target of [ChatNdjsonDecoder, FrameScanner]) {
+      const pool = makePool(65536)
+      pool.set(good)
+      const inst = new Target()
+      inst.enqueue(pool.subarray(0, good.byteLength))
+      const readOne = () => {
+        if (Target === FrameScanner) return inst.next() ? inst.data : undefined
+        const l = inst.nextLine()
+        return l === undefined ? undefined : JSON.parse(l).data
+      }
+      const got = [readOne()]
+      inst.detach()
+      pool.set(evil)
+      for (let d; (d = readOne()) !== undefined;) got.push(d)
+      assert.equal(got.length, 400, `${Target.name} with ${pool.constructor.name}`)
+      assert.equal(got.filter((d) => !d.startsWith("good-")).length, 0, `${Target.name} leaked reused ${pool.constructor.name}`)
     }
   }
 })
@@ -1119,6 +1359,328 @@ test("adapters: fromFrames encodes sync and async iterables and closes generator
     ack()
   }
   assert.deepEqual(asyncSeen, [10, 20])
+})
+
+test("adapters regression: fromMessages treats unclean and abnormal WebSocket close as STREAM_INCOMPLETE after draining queued frames", async () => {
+  const opts = { cursor: { stream: "s", afterSequence: 0 }, parse: String }
+
+  // Unclean close (code 1006, wasClean: false) without an error event
+  const t1 = new EventTarget()
+  t1.close = () => {}
+  const src1 = fromMessages(t1)
+  t1.dispatchEvent(new MessageEvent("message", { data: '{"stream":"s","sequence":1,"data":"first"}' }))
+  t1.dispatchEvent(Object.assign(new Event("close"), { code: 1006, wasClean: false, reason: "" }))
+  const got1 = []
+  await assert.rejects(async () => {
+    for await (const { frame, ack } of readFrames(src1, opts)) {
+      got1.push(frame.data)
+      ack()
+    }
+  }, (err) => err instanceof StreamInterruptedError && err.code === "STREAM_INCOMPLETE")
+  assert.deepEqual(got1, ["first"])
+
+  // readResumableFrames reconnects on close 1006 wasClean: false
+  let connects = 0
+  const recovered = []
+  for await (const { frame, ack } of readResumableFrames(
+    () => {
+      connects++
+      const t = new EventTarget()
+      t.close = () => {}
+      const s = fromMessages(t)
+      if (connects === 1) {
+        t.dispatchEvent(new MessageEvent("message", { data: '{"stream":"s","sequence":1,"data":"part1"}' }))
+        t.dispatchEvent(Object.assign(new Event("close"), { code: 1006, wasClean: false }))
+      } else {
+        t.dispatchEvent(new MessageEvent("message", { data: '{"stream":"s","sequence":2,"data":"part2"}' }))
+        t.dispatchEvent(Object.assign(new Event("close"), { code: 1000, wasClean: true }))
+      }
+      return s
+    },
+    { cursor: { stream: "s", afterSequence: 0 }, parse: String, maxReconnects: 2 },
+  )) {
+    recovered.push(frame.data)
+    ack()
+  }
+  assert.equal(connects, 2)
+  assert.deepEqual(recovered, ["part1", "part2"])
+
+  // Abnormal clean-flag close codes (1011 internal error, 1012 restart) raise STREAM_INCOMPLETE
+  for (const code of [1001, 1011, 1012, 1013]) {
+    const t = new EventTarget()
+    t.close = () => {}
+    const s = fromMessages(t)
+    t.dispatchEvent(new MessageEvent("message", { data: '{"stream":"s","sequence":1,"data":"queued"}' }))
+    t.dispatchEvent(Object.assign(new Event("close"), { code, wasClean: true }))
+    const seen = []
+    await assert.rejects(async () => {
+      for await (const { frame, ack } of readFrames(s, opts)) {
+        seen.push(frame.data)
+        ack()
+      }
+    }, { code: "STREAM_INCOMPLETE" })
+    assert.deepEqual(seen, ["queued"])
+  }
+
+  // Normal close codes (1000, 1005) end cleanly
+  for (const code of [1000, 1005]) {
+    const t = new EventTarget()
+    t.close = () => {}
+    const s = fromMessages(t)
+    t.dispatchEvent(new MessageEvent("message", { data: '{"stream":"s","sequence":1,"data":"done"}' }))
+    t.dispatchEvent(Object.assign(new Event("close"), { code, wasClean: true }))
+    const seen = []
+    for await (const { frame, ack } of readFrames(s, opts)) {
+      seen.push(frame.data)
+      ack()
+    }
+    assert.deepEqual(seen, ["done"])
+  }
+})
+
+test("adapters regression: return() closes sources immediately before first read, while waiting, and on readFrames abort", async () => {
+  const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+  function makePort() {
+    const listeners = new Map()
+    return {
+      closed: false,
+      addEventListener(t, f) { listeners.set(t, f) },
+      removeEventListener(t) { listeners.delete(t) },
+      close() { this.closed = true },
+      get count() { return listeners.size },
+    }
+  }
+  function makeStream() {
+    const state = { cancelled: false }
+    state.stream = new ReadableStream({ cancel() { state.cancelled = true } })
+    return state
+  }
+
+  const cases = [
+    ["fromMessages", () => { const p = makePort(); return [fromMessages(p), () => p.closed && p.count === 0] }],
+    ["fromReadableStream", () => { const s = makeStream(); return [fromReadableStream(s.stream), () => s.cancelled] }],
+    ["fromSse(fromReadableStream)", () => { const s = makeStream(); return [fromSse(fromReadableStream(s.stream)), () => s.cancelled] }],
+    ["fromSse(fromMessages)", () => { const p = makePort(); return [fromSse(fromMessages(p)), () => p.closed && p.count === 0] }],
+    ["toSse(fromReadableStream)", () => { const s = makeStream(); return [toSse(fromReadableStream(s.stream)), () => s.cancelled] }],
+  ]
+
+  for (const [name, make] of cases) {
+    // Before first read
+    {
+      const [src, isClosed] = make()
+      const it = src[Symbol.asyncIterator]()
+      const settled = await Promise.race([it.return().then(() => true), wait(250).then(() => false)])
+      assert.equal(settled, true, `${name}: return() before first read hung`)
+      assert.equal(isClosed(), true, `${name}: return() before first read did not close source`)
+    }
+    // While next() is waiting
+    {
+      const [src, isClosed] = make()
+      const it = src[Symbol.asyncIterator]()
+      const pendingNext = it.next()
+      await wait(10)
+      const settled = await Promise.race([it.return().then(() => true), wait(250).then(() => false)])
+      assert.equal(settled, true, `${name}: return() while waiting hung`)
+      assert.equal(isClosed(), true, `${name}: return() while waiting did not close source`)
+      const nextStep = await Promise.race([pendingNext, wait(250).then(() => null)])
+      assert.deepEqual(nextStep, { value: undefined, done: true }, `${name}: pending next() did not settle`)
+    }
+    // On readFrames AbortSignal abort
+    if (!name.startsWith("toSse")) {
+      const [src, isClosed] = make()
+      const ac = new AbortController()
+      const task = (async () => {
+        for await (const _ of readFrames(src, { cursor: { stream: "s", afterSequence: 0 }, parse: (v) => v, signal: ac.signal })) {}
+      })().catch(() => {})
+      await wait(10)
+      ac.abort()
+      await task
+      await wait(20)
+      assert.equal(isClosed(), true, `${name}: readFrames abort did not close source`)
+    }
+  }
+})
+
+test("adapters regression: fromMessages bounds memory under tiny message and Blob floods", async () => {
+  // Tiny empty string messages coalesce into slabs and overflow past maxBufferedBytes
+  let onMsg
+  const port = {
+    closed: false,
+    addEventListener(t, f) { if (t === "message") onMsg = f },
+    removeEventListener() {},
+    close() { this.closed = true },
+  }
+  const limit = 32768
+  const src = fromMessages(port, { maxBufferedBytes: limit })
+  for (let i = 0; i < limit; i++) onMsg({ data: "" })
+  assert.equal(port.closed, false)
+  onMsg({ data: "" })
+  assert.equal(port.closed, true)
+  await assert.rejects(async () => { for await (const _ of src) {} }, { code: "STREAM_INCOMPLETE" })
+
+  // Empty Blob messages charge per-item overhead so they cannot exhaust memory
+  let onBlob
+  const blobPort = {
+    closed: false,
+    addEventListener(t, f) { if (t === "message") onBlob = f },
+    removeEventListener() {},
+    close() { this.closed = true },
+  }
+  const blobSrc = fromMessages(blobPort, { maxBufferedBytes: 4096 })
+  let accepted = 0
+  while (!blobPort.closed && accepted < 4096) {
+    onBlob({ data: new Blob([""]) })
+    accepted++
+  }
+  assert.equal(blobPort.closed, true)
+  assert.ok(accepted < 32, `expected Blob flood to trip limit well under 32 items, got ${accepted}`)
+  await assert.rejects(async () => { for await (const _ of blobSrc) {} }, { code: "STREAM_INCOMPLETE" })
+})
+
+test("adapters regression: fromSse rejects truncated events at EOF, preserves CRLF across empty chunks, allows prefix on maxBytes, and toSse sanitizes internal CR", async () => {
+  async function* one(b) { yield b }
+
+  // 1. Every byte cut of a 3-event SSE body never silently drops an event that started
+  const wire = Buffer.concat([1, 2, 3].map((n) => encode({ stream: "s", sequence: n, data: "d" + n })))
+  const sseChunks = []
+  for await (const ch of toSse(one(wire))) sseChunks.push(ch)
+  const sse = Buffer.concat(sseChunks)
+  const starts = []
+  for (let i = sse.indexOf('{"stream"'); i >= 0; i = sse.indexOf('{"stream"', i + 1)) starts.push(i + 8)
+  for (let cut = 1; cut < sse.length; cut++) {
+    let n = 0
+    let end = "clean"
+    try {
+      for await (const { ack } of readFrames(fromSse(one(sse.subarray(0, cut))), {
+        cursor: { stream: "s", afterSequence: 0 },
+        parse: String,
+      })) {
+        n++
+        ack()
+      }
+    } catch (e) {
+      end = e.code ?? e.name
+    }
+    const begun = starts.filter((s) => s < cut).length
+    assert.ok(!(end === "clean" && n < begun), `silent drop at cut ${cut}: got ${n} of ${begun}`)
+  }
+
+  // Invalid UTF-8 in a truncated final line still reports INVALID_UTF8
+  await assert.rejects(async () => {
+    for await (const _ of fromSse(one(Uint8Array.of(0x64, 0x61, 0x74, 0x61, 0x3a, 0xff)))) {}
+  }, { code: "INVALID_UTF8" })
+
+  // 2. Empty chunk between CR and LF does not split CRLF into two newlines
+  async function* splitWithEmpty() {
+    yield ENC.encode('data: {"stream":"s",\r')
+    yield new Uint8Array(0)
+    yield ENC.encode('\ndata: "sequence":1,"data":"ok"}\r\n\r\n')
+  }
+  const gotCrLf = []
+  for await (const { frame, ack } of readFrames(fromSse(splitWithEmpty()), {
+    cursor: { stream: "s", afterSequence: 0 },
+    parse: String,
+  })) {
+    gotCrLf.push(frame.data)
+    ack()
+  }
+  assert.deepEqual(gotCrLf, ["ok"])
+
+  // 3. Frame of exactly maxBytes round-trips through toSse -> fromSse (with and without BOM); maxBytes + 1 fails
+  const max = 200
+  const baseLen = encode({ stream: "s", sequence: 1, data: "" }).byteLength - 1
+  const exactFrame = encode({ stream: "s", sequence: 1, data: "x".repeat(max - baseLen) })
+  const overFrame = encode({ stream: "s", sequence: 1, data: "x".repeat(max - baseLen + 1) })
+  const readCount = async (src) => {
+    let c = 0
+    for await (const { ack } of readFrames(src, { cursor: { stream: "s", afterSequence: 0 }, parse: String, maxBytes: max })) {
+      c++
+      ack()
+    }
+    return c
+  }
+  assert.equal(await readCount(fromSse(toSse(one(exactFrame)), { maxBytes: max })), 1)
+  const bomExactSse = Buffer.concat([ENC.encode("\uFEFFdata: "), exactFrame, ENC.encode("\n")])
+  assert.equal(await readCount(fromSse(one(bomExactSse), { maxBytes: max })), 1)
+  await assert.rejects(() => readCount(fromSse(toSse(one(overFrame)), { maxBytes: max })), { code: "FRAME_BYTE_LIMIT" })
+
+  // 4. Legal JSON line with CR between fields survives toSse -> fromSse
+  const crJson = ENC.encode('{"stream":"s",\r"sequence":1,"data":1}\n')
+  const crGot = []
+  for await (const { frame, ack } of readFrames(fromSse(toSse(one(crJson))), {
+    cursor: { stream: "s", afterSequence: 0 },
+    parse: Number,
+  })) {
+    crGot.push(frame.data)
+    ack()
+  }
+  assert.deepEqual(crGot, [1])
+})
+
+test("adapters regression: fetchFrames bounds 410 notice reads, forwards abort without AbortSignal.any, and caps Retry-After", async () => {
+  const wait = (ms, val) => new Promise((r) => setTimeout(r, ms, val))
+  let mode = "410-open"
+  const server = createServer((req, res) => {
+    if (mode === "410-open") {
+      res.writeHead(410, { "content-type": "application/x-ndjson" })
+      res.write('{"stream":"s","notice":"expired","requested":0,"earliest":5,"latest":9}\n')
+      // Intentionally leave body open.
+    } else if (mode === "200-open") {
+      res.writeHead(200, { "content-type": "application/x-ndjson" })
+      res.write("\n")
+    }
+  })
+  await new Promise((r) => server.listen(0, "127.0.0.1", r))
+  const url = `http://127.0.0.1:${server.address().port}`
+  const cur = { stream: "s", afterSequence: 0 }
+  const origAny = AbortSignal.any
+
+  try {
+    // 410 with a complete notice line and open body resolves immediately
+    mode = "410-open"
+    const res410 = await Promise.race([
+      fetchFrames({ request: () => ({ url }) })(cur).then(
+        () => "ok",
+        (e) => `${e.code}:${e.earliestSequence}:${e.latestSequence}`,
+      ),
+      wait(1000, "timeout"),
+    ])
+    assert.equal(res410, "REPLAY_WINDOW_EXPIRED:5:9")
+
+    // Abort reaches response body even when AbortSignal.any is unavailable
+    mode = "200-open"
+    AbortSignal.any = undefined
+    const ac = new AbortController()
+    const own = new AbortController()
+    const it = (await fetchFrames({ request: () => ({ url, init: { signal: own.signal } }) })(cur, ac.signal))[
+      Symbol.asyncIterator
+    ]()
+    await it.next()
+    const bodyRead = it.next().then(
+      () => "ended",
+      (e) => `aborted:${e.name}`,
+    )
+    ac.abort()
+    const abortOutcome = await Promise.race([bodyRead, wait(1000, "hung")])
+    assert.equal(abortOutcome, "aborted:AbortError")
+
+    // Large Retry-After values are capped at 2^31 - 1 ms
+    for (const hdr of ["9999999", "9999999999999999999999999999999", "Wed, 01 Jan 2100 00:00:00 GMT"]) {
+      const connect = fetchFrames({
+        request: () => ({ url }),
+        fetch: async () => new Response("", { status: 503, headers: { "retry-after": hdr } }),
+      })
+      await assert.rejects(() => connect(cur), (err) => {
+        assert.ok(err instanceof StreamInterruptedError)
+        assert.equal(err.retryAfterMs, 0x7fffffff)
+        return true
+      })
+    }
+  } finally {
+    AbortSignal.any = origAny
+    server.closeAllConnections()
+    server.close()
+  }
 })
 
 // --- 6. Compatibility tests (named with "compat") ---
