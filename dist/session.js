@@ -2,6 +2,7 @@ import { ChatProtocolError } from "./decoder.js";
 import { createStreamMultiplexer, } from "./multiplexer.js";
 import { classifyStreamError, StreamInterruptedError } from "./sequence.js";
 import { checkpointCursor } from "./wire.js";
+const PRIORITIES = new Set(["interactive", "normal", "background"]);
 /**
  * Many independent iterators over one connection. The session owns the connection: it opens it for the first
  * stream, repairs it, and closes it after the last one. A stream is done when its last event carries `end`.
@@ -38,6 +39,8 @@ export function createStreamSession(options) {
     let recoveryStart;
     let link;
     let connection;
+    /** `stats().endedStreams` as of the last look. */
+    let endedStreams = 0;
     let interrupt;
     /** A failure that came while the loop was not waiting. */
     let broken;
@@ -71,17 +74,12 @@ export function createStreamSession(options) {
             if (!handle || handle.settled)
                 return;
             report(error, true);
+            // Events of the same chunk come before the error.
+            for (const delivery of mux.drain(stream))
+                handle.queue.push(delivery);
             settle(handle, { error });
         },
-        onDiagnostic(event) {
-            emit(event);
-            const handle = event.type === "ended" ? handles.get(event.stream) : undefined;
-            if (!handle || handle.settled)
-                return;
-            // The stream was already at its end when it was opened, so no event brings the news.
-            handle.end = mux.ended(event.stream);
-            settle(handle);
-        },
+        onDiagnostic: emit,
     });
     /** Give waiting `next()` calls what is there. */
     function flush(handle) {
@@ -186,9 +184,26 @@ export function createStreamSession(options) {
         if (state === "on")
             void sendAll();
     }
+    /** Wait for one `send`. A stuck one ends with its connection, so nothing of it stays behind. */
+    async function sendOne(sent, { signal: over }) {
+        let timer;
+        let stop;
+        try {
+            await new Promise((resolve, reject) => {
+                stop = () => reject(IDLE);
+                over.addEventListener("abort", stop, { once: true });
+                timer = setTimeout(() => reject(new StreamInterruptedError("A request was not sent in time.", "CONNECT_TIMEOUT")), connectTimeoutMs);
+                Promise.resolve(sent).then(resolve, reject);
+            });
+        }
+        finally {
+            clearTimeout(timer);
+            over.removeEventListener("abort", stop);
+        }
+    }
     /** One at a time, because a late `open` after a newer `window` would close the window again. */
     async function sendAll() {
-        const current = link;
+        const current = link, own = connection;
         if (sending === current)
             return;
         sending = current;
@@ -196,18 +211,10 @@ export function createStreamSession(options) {
             while (link === current && outbox.length > 0) {
                 const request = outbox.shift();
                 const sent = current.send(request);
-                if (sent) {
-                    let timer;
-                    try {
-                        await Promise.race([sent, new Promise((_, reject) => {
-                                timer = setTimeout(() => reject(new StreamInterruptedError("A request was not sent in time.", "CONNECT_TIMEOUT")), connectTimeoutMs);
-                            })]);
-                    }
-                    finally {
-                        clearTimeout(timer);
-                    }
-                }
-                if (request.type === "cancel" && link === current) {
+                if (sent)
+                    await sendOne(sent, own);
+                // The host can have opened and cancelled the name again meanwhile. Then the last cancel counts.
+                if (request.type === "cancel" && link === current && !outbox.some(o => o.type === "cancel" && o.stream === request.stream)) {
                     unsentCancels.delete(request.stream);
                     checkWanted();
                 }
@@ -236,6 +243,18 @@ export function createStreamSession(options) {
             else
                 flush(handle);
         }
+        // A stream that was at its end when it was opened finishes without an event, so look for it.
+        const total = mux.stats().endedStreams;
+        if (total === endedStreams)
+            return;
+        endedStreams = total;
+        for (const handle of handles.values()) {
+            if (handle.settled)
+                continue;
+            handle.end = mux.ended(handle.stream);
+            if (handle.end !== undefined)
+                settle(handle);
+        }
     }
     /** One connection, from the first request to the failure that ends it. */
     async function runConnection() {
@@ -243,9 +262,13 @@ export function createStreamSession(options) {
         outbox.length = 0;
         // A stream that failed for its reader stays known until the reader sees the error, but needs no events.
         const requests = mux.reconnect().filter(({ type, stream }) => type !== "open" || !handles.get(stream)?.settled);
+        // This list is complete. The host opened a missing name again, or it is one of too many to remember.
+        unsentCancels.clear();
         for (const request of requests)
             if (request.type === "cancel")
                 unsentCancels.add(request.stream);
+        if (!wanted())
+            return;
         const own = connection = new AbortController();
         let iterator;
         let opening;
@@ -421,6 +444,9 @@ export function createStreamSession(options) {
             throw new ChatProtocolError("Session closed", "READER_CLOSED");
         local?.throwIfAborted();
         const { stream } = checkpointCursor(cursor);
+        if (priority !== undefined && !PRIORITIES.has(priority)) {
+            throw new ChatProtocolError("Invalid stream priority", "INVALID_OPTIONS");
+        }
         if (handles.get(stream)?.settled !== false) {
             // An earlier use of this name is over. Its open acknowledgements end here.
             mux.unregister(stream);

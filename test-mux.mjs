@@ -21,7 +21,12 @@ const part = (stream, sequence, n, of, piece, extra = {}) =>
 const notice = (stream, fields) => text.encode(JSON.stringify({ stream, notice: 'expired', requested: 0, earliest: 5, latest: 9, ...fields }) + '\n')
 const EMPTY = new Uint8Array(0)
 const turns = async (n = 5) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)) }
-const until = async condition => { while (!condition()) await new Promise(r => setTimeout(r, 1)) }
+const until = async condition => {
+  for (const start = Date.now(); !condition();) {
+    if (Date.now() - start > 30_000) throw new Error(`never true: ${condition}`)
+    await new Promise(r => setTimeout(r, 1))
+  }
+}
 
 /** Lines of one value cut into `count` parts, from sequence `first`. */
 function cut(stream, first, value, count, extra = {}) {
@@ -683,7 +688,7 @@ async function read(stream, onEvent = () => {}) {
 }
 const upTo = n => Array.from({ length: n }, (_, i) => i + 1)
 
-test('session: one iterator that never reads costs the nine others nothing, and loses nothing', { ...timed, ...needsLane }, async () => {
+test('session: one iterator that never reads costs the nine others nothing, and loses nothing', timed, async () => {
   const names = Array.from({ length: 10 }, (_, i) => `t${i}`)
   const net = network(new Map(names.map(n => [n, numbered(n, 1000)])))
   const session = createStreamSession({ connect: net.connect, parse: v => v, retry: eager() })
@@ -704,7 +709,7 @@ test('session: one iterator that never reads costs the nine others nothing, and 
   assert.throws(() => session.open({ stream: 'x', afterSequence: 0 }), { code: 'READER_CLOSED' })
 })
 
-test('session: 1,000 reconnects repeat and lose nothing and leave no timer or listener', { timeout: 60_000, ...needsLane }, async () => {
+test('session: 1,000 reconnects repeat and lose nothing and leave no timer or listener', { timeout: 60_000 }, async () => {
   const names = ['a', 'b', 'c', 'd']
   const net = network(new Map(names.map(n => [n, numbered(n, 2500)])), { cutEvery: 10 })
   const host = new AbortController(), retry = eager(), events = []
@@ -727,7 +732,7 @@ test('session: 1,000 reconnects repeat and lose nothing and leave no timer or li
   assert.equal(getEventListeners(host.signal, 'abort').length, 0)
 })
 
-test('session: return() ends a waiting next(); cancel() reaches the producer after a cut', { ...timed, ...needsLane }, async () => {
+test('session: return() ends a waiting next(); cancel() reaches the producer after a cut', timed, async () => {
   const net = network(new Map([['a', [line('a', 1)]], ['b', [line('b', 1)]]]))
   const session = createStreamSession({ connect: net.connect, parse: v => v, retry: eager() })
   const a = session.open({ stream: 'a', afterSequence: 0 }), b = session.open({ stream: 'b', afterSequence: 0 })
@@ -768,7 +773,7 @@ test('session: an error of one stream rejects its next() once, and the name can 
   session.close()
 })
 
-test('session: retry gives up, protocol errors do not retry, and a later stream starts fresh', { ...timed, ...needsLane }, async () => {
+test('session: retry gives up, protocol errors do not retry, and a later stream starts fresh', timed, async () => {
   let up = false
   const net = network(new Map([['a', numbered('a', 3)]]))
   const retry = eager(3)
@@ -794,7 +799,7 @@ test('session: retry gives up, protocol errors do not retry, and a later stream 
   await assert.rejects(wrong.open({ stream: 'a', afterSequence: 0 }).next(), { code: 'INVALID_OPTIONS' })
 })
 
-test('session: silence, a hanging connect, a hanging close and a failed send all lead to a new connection', { ...timed, ...needsLane }, async () => {
+test('session: silence, a hanging connect, a hanging close and a failed send all lead to a new connection', timed, async () => {
   const lines = numbered('a', 3)
   const never = new Promise(() => {})
   const plans = [
@@ -816,7 +821,7 @@ test('session: silence, a hanging connect, a hanging close and a failed send all
   await until(() => signals.every(s => s.aborted))
 })
 
-test('session: aborts reject what waits, unread errors stay quiet, and close() ends every iterator', { ...timed, ...needsLane }, async () => {
+test('session: aborts reject what waits, unread errors stay quiet, and close() ends every iterator', timed, async () => {
   const unhandled = []
   const listener = e => unhandled.push(e)
   process.on('unhandledRejection', listener)
@@ -847,4 +852,157 @@ test('session: aborts reject what waits, unread errors stay quiet, and close() e
   process.off('unhandledRejection', listener)
   assert.deepEqual(unhandled, [])
   assert.throws(() => createStreamSession({ parse: v => v }), ChatProtocolError)
+})
+
+/** A connection that the test drives: `give()` hands over one chunk, `end()` closes it. */
+function wire(send = () => {}) {
+  const chunks = []
+  let wake, over = false
+  return {
+    send, give(...parts) { chunks.push(join(parts)); wake?.() }, end() { over = true; wake?.() },
+    source: {
+      [Symbol.asyncIterator]: () => ({
+        async next() {
+          while (chunks.length === 0 && !over) await new Promise(resolve => { wake = resolve })
+          return chunks.length > 0 ? { done: false, value: chunks.shift() } : { done: true, value: undefined }
+        },
+        async return() { over = true; wake?.(); return { done: true, value: undefined } },
+      }),
+    },
+  }
+}
+
+test('session: events that share a chunk with the error of their stream arrive before it', timed, async () => {
+  const errors = {
+    SEQUENCE_GAP: line('a', 4), INVALID_FRAME: text.encode('{"stream":"a","sequence":3}\n'), 'no': line('a', 3, 'boom'),
+  }
+  for (const [code, bad] of Object.entries(errors)) for (const waiting of [0, 1, 4]) {
+    const link = wire()
+    const session = createStreamSession({ connect: () => link, parse: v => { if (v === 'boom') throw new TypeError('no'); return v }, retry: eager() })
+    const a = session.open({ stream: 'a', afterSequence: 0 }), b = session.open({ stream: 'b', afterSequence: 0 })
+    const early = Array.from({ length: waiting }, () => a.next())
+    await until(() => session.stats().connected)
+    link.give(line('a', 1, 'one'), line('b', 1, 'first'), line('a', 2, 'two'), bad, line('a', 3, 'late'), line('b', 2, 'second'))
+    await until(() => session.stats().failedStreams === 1 || waiting === 4)
+    const steps = await Promise.allSettled([...early, ...Array.from({ length: 4 - waiting }, () => a.next())])
+    assert.deepEqual(steps.map(s => s.value?.value?.frame.data ?? s.reason?.code ?? s.reason?.message ?? 'done'), ['one', 'two', code, 'done'])
+    assert.deepEqual([(await b.next()).value.frame.data, (await b.next()).value.frame.data], ['first', 'second'])
+    session.close()
+  }
+})
+
+test('session: a cancel that nobody received is dropped when the host opens the name again', timed, async () => {
+  const links = [], given = []
+  const session = createStreamSession({
+    connect: requests => { given.push(requests.map(q => q.type)); links.push(wire()); return links.at(-1) }, parse: v => v, retry: eager(20),
+  })
+  session.open({ stream: 'a', afterSequence: 0 }).cancel()
+  const a = session.open({ stream: 'a', afterSequence: 0 })
+  await until(() => session.stats().connected)
+  assert.deepEqual(given, [['open']])
+  links[0].give(line('a', 1))
+  const { value } = await a.next()
+  value.ack()
+  await a.return()
+  await until(() => !session.stats().connected)
+  await turns(20)
+  assert.equal(links.length, 1, 'no stream is open, so nothing connects')
+  session.close()
+})
+
+test('session: cancel, open and cancel of one name on a slow link still stop the producer after a cut', timed, async () => {
+  const links = [], given = []
+  let release
+  const session = createStreamSession({
+    connect: requests => {
+      given.push(requests.map(q => q.type))
+      links.push(wire(() => new Promise(resolve => { release = resolve })))
+      return links.at(-1)
+    }, parse: v => v, retry: eager(20),
+  })
+  const other = session.open({ stream: 'other', afterSequence: 0 })
+  const a = session.open({ stream: 'a', afterSequence: 0 })
+  await until(() => session.stats().connected)
+  a.cancel()
+  session.open({ stream: 'a', afterSequence: 0 }).cancel()
+  await other.return()
+  release() // the first cancel arrives, the requests after it do not
+  await turns()
+  links[0].end()
+  await until(() => links.length === 2)
+  assert.deepEqual(given[1], ['cancel'])
+  await until(() => !session.stats().connected)
+  await turns(20)
+  assert.equal(links.length, 2)
+  session.close()
+})
+
+test('session: a send that hangs leaves no timer after a cut or close(), and sends nothing after it', timed, async () => {
+  const timers = () => process.getActiveResourcesInfo().filter(t => t === 'Timeout').length
+  const before = timers(), links = [], signals = []
+  let sends = 0
+  const session = createStreamSession({
+    connect: (_, signal) => { signals.push(signal); links.push(wire(() => { sends++; return new Promise(() => {}) })); return links.at(-1) },
+    parse: v => v, retry: eager(20), idleTimeoutMs: Infinity, connectTimeoutMs: Infinity,
+  })
+  session.open({ stream: 'a', afterSequence: 0 })
+  for (let i = 1; i <= 5; i++) {
+    await until(() => links.length === i && session.stats().connected)
+    for (const name of ['b', 'c']) session.open({ stream: name + i, afterSequence: 0 })
+    assert.equal(sends, i, 'one request at a time')
+    if (i < 5) links.at(-1).end()
+  }
+  session.close()
+  await until(() => signals.every(s => s.aborted))
+  await turns(20)
+  assert.ok(timers() <= before, `${timers()} timers`)
+  assert.equal(sends, 5)
+  assert.deepEqual(signals.map(s => getEventListeners(s, 'abort').length), [0, 0, 0, 0, 0])
+})
+
+test('session: wrong options for open() leave the last use of the name alone', timed, async () => {
+  const link = wire()
+  const session = createStreamSession({ connect: () => link, parse: v => v, retry: eager() })
+  const a = session.open({ stream: 'a', afterSequence: 0 })
+  await until(() => session.stats().connected)
+  link.give(line('a', 1), line('a', 2, 'x', { end: 'completed' }))
+  const { value } = await a.next()
+  for (const [cursor, options] of [[{ stream: 'a', afterSequence: 0 }, { priority: 'urgent' }], [{ stream: 'a', afterSequence: -1 }, {}]]) {
+    assert.throws(() => session.open(cursor, options), ChatProtocolError)
+  }
+  assert.deepEqual(value.ack(), { stream: 'a', afterSequence: 1 })
+  assert.equal((await a.next()).value.frame.sequence, 2)
+  assert.equal((await a.next()).done, true)
+  session.close()
+})
+
+test('session: a stream that is opened at its end finishes without an event, also before a broken line', { ...timed, ...needsLane }, async () => {
+  for (const tail of [[], [text.encode('{"broken\n')]]) {
+    const link = wire(), events = []
+    const session = createStreamSession({ connect: () => link, parse: v => v, retry: eager(), onDiagnostic: e => events.push(e.type) })
+    const a = session.open({ stream: 'a', afterSequence: 7 }), b = session.open({ stream: 'b', afterSequence: 0 })
+    await until(() => session.stats().connected)
+    link.give(line('a', 7, 'x', { end: 'failed' }), ...tail)
+    assert.deepEqual(await a.next(), { done: true, value: undefined })
+    assert.equal(a.ended, 'failed')
+    if (tail.length > 0) await assert.rejects(b.next(), { code: 'INVALID_JSON' })
+    assert.deepEqual(events, tail.length > 0 ? ['protocol_error'] : [])
+    session.close()
+  }
+})
+
+test('session: a name that is opened again without its epoch goes on over the same connection', { ...timed, ...needsLane }, async () => {
+  const net = network(new Map([['a', numbered('a', 30, { epoch: 'r1' })], ['open', [line('open', 1)]]]))
+  const session = createStreamSession({ connect: net.connect, parse: v => v, retry: eager() })
+  session.open({ stream: 'open', afterSequence: 0 }) // keeps the connection
+  const first = session.open({ stream: 'a', afterSequence: 0 })
+  for (let i = 1; i <= 5; i++) (await first.next()).value.ack()
+  await first.return()
+  for (const after of [5, 0]) {
+    const again = session.open({ stream: 'a', afterSequence: after })
+    assert.deepEqual(await read(again), upTo(30).slice(after))
+    assert.equal(again.ended, 'completed')
+  }
+  assert.equal(net.connects, 1)
+  session.close()
 })
