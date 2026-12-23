@@ -60,12 +60,13 @@ test("golden: no new options matches 0.1.0 bytes, frames, cursors, stats, and la
   payload.text = "mutated-before-read"
   payload.nested.push(99)
 
-  // Lazy, enumerable, remembered getters.
-  const keys = []
-  for (const k in e2) keys.push(k)
-  assert.deepEqual(keys.sort(), ["bytes", "encoded", "frame"])
-  assert.equal(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e2), "frame").enumerable, true)
-  assert.equal(Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e2), "encoded").enumerable, true)
+  // Plain object with own, enumerable, remembered properties (lazy getters for objects).
+  assert.equal(Object.getPrototypeOf(e1), Object.prototype)
+  assert.equal(Object.getPrototypeOf(e2), Object.prototype)
+  assert.deepEqual(Object.keys(e1).sort(), ["bytes", "encoded", "frame"])
+  assert.deepEqual(Object.keys(e2).sort(), ["bytes", "encoded", "frame"])
+  assert.equal(Object.getOwnPropertyDescriptor(e2, "frame").enumerable, true)
+  assert.equal(Object.getOwnPropertyDescriptor(e2, "encoded").enumerable, true)
 
   const expected1 = '{"stream":"chat","sequence":1,"cursor":10,"data":"one"}\n'
   const expected2 = '{"stream":"chat","sequence":2,"cursor":20,"data":{"text":"hello 🌍","nested":[1,2]}}\n'
@@ -1110,4 +1111,349 @@ test("FairSender: async iteration, heartbeat, closeWhenDone, double-iterator err
   const st = s2.stats()
   assert.equal(st.heldBytes, 0)
   for (const v of Object.values(st)) assert.equal(typeof v, "number")
+})
+
+test("restore() from a Node Buffer copies detached Uint8Arrays immune to caller writes and buffer transfer", () => {
+  const src = createReplayBuffer({ stream: "s", epoch: "r1", maxFrames: 200 })
+  for (let i = 1; i <= 100; i++) src.append(`event ${i}`)
+  const rawBuf = Buffer.from(src.page(0).bytes)
+
+  const dst = createReplayBuffer({ stream: "s", epoch: "r1", maxFrames: 200 })
+  const res = dst.restore(rawBuf)
+  assert.deepEqual(res, { frames: 100, droppedBytes: 0 })
+
+  // Mutating the caller's read Buffer must not touch restored history.
+  rawBuf.fill(0)
+  assert.equal(dst.replayAfter(99).frames[0].data, "event 100")
+
+  // A 1-line page must hold only its own backing buffer, not the whole file buffer.
+  const p1 = dst.page(0, { maxFrames: 1 })
+  assert.equal(p1.bytes.buffer.byteLength, p1.bytes.byteLength)
+  assert.equal(Buffer.isBuffer(p1.bytes), false)
+
+  // Mutating or transferring a returned page must not corrupt or detach log history.
+  p1.bytes.fill(120)
+  assert.equal(dst.replayAfter(0).frames[0].data, "event 1")
+
+  const p2 = dst.page(5, { maxFrames: 1 })
+  structuredClone(p2.bytes, { transfer: [p2.bytes.buffer] })
+  const full = dst.page(0)
+  assert.equal(full.frames, 100)
+  assert.equal(parseLines(full.bytes).length, 100)
+})
+
+test("append() returns a plain object compatible with spread, assign, JSON, structuredClone, and assignment", () => {
+  const plainBuf = createReplayBuffer({ stream: "s" })
+  const partsBuf = createReplayBuffer({ stream: "s", maxFrameBytes: 1024 })
+  const entries = [
+    ["primitive", () => plainBuf.append("hi")],
+    ["object", () => plainBuf.append({ text: "hi" })],
+    ["parts", () => partsBuf.append({ text: "x".repeat(2500) })],
+  ]
+
+  for (const [label, make] of entries) {
+    const e1 = make()
+    assert.equal(Object.getPrototypeOf(e1), Object.prototype, label)
+    assert.deepEqual(Object.keys(e1).sort(), ["bytes", "encoded", "frame"], label)
+
+    const spread = { ...make() }
+    assert.ok(spread.frame && spread.encoded instanceof Uint8Array && spread.encoded.byteLength > 0, `${label} spread`)
+
+    const assigned = Object.assign({}, make())
+    assert.ok(assigned.frame && assigned.encoded instanceof Uint8Array, `${label} assign`)
+
+    const { bytes, ...rest } = make()
+    assert.ok(bytes > 0 && rest.frame !== undefined && rest.encoded !== undefined, `${label} rest`)
+
+    const json = JSON.parse(JSON.stringify(make()))
+    assert.ok(json.frame && typeof json.frame.sequence === "number", `${label} JSON`)
+
+    const cloned = structuredClone(make())
+    assert.ok(cloned.frame && cloned.encoded instanceof Uint8Array, `${label} structuredClone`)
+
+    const mutable = make()
+    mutable.frame = { ...mutable.frame, sequence: 999 }
+    assert.equal(mutable.frame.sequence, 999, `${label} frame assign`)
+    const replacement = new Uint8Array([1, 2, 3])
+    mutable.encoded = replacement
+    assert.equal(mutable.encoded, replacement, `${label} encoded assign`)
+  }
+})
+
+test("FairSender frees slots when an ended stream finishes and still repeats the final line on reopen", () => {
+  const logs = new Map()
+  const sender = createFairSender({ resolve: s => logs.get(s), maxStreams: 16 })
+  for (let i = 1; i <= 100; i++) {
+    const name = `task-${i}`
+    const log = createReplayBuffer({ stream: name, epoch: "r1" })
+    logs.set(name, log)
+    sender.request({ type: "open", stream: name, afterSequence: 0 })
+    log.append(`work-${i}`)
+    log.end(`done-${i}`, "completed")
+    let out = ""
+    let chunk
+    while ((chunk = sender.take())) out += DEC.decode(chunk)
+    assert.ok(!out.includes('"notice":"refused"'), `refused at task ${i}`)
+    assert.ok(out.includes('"end":"completed"'), `missing end at task ${i}`)
+    assert.equal(sender.stats().streams, 0)
+    logs.delete(name)
+  }
+
+  // Reopening an ended log at its final sequence still repeats the last line and frees the slot again.
+  const ended = createReplayBuffer({ stream: "done", epoch: "r1" })
+  ended.end("final", "completed")
+  logs.set("done", ended)
+  sender.request({ type: "open", stream: "done", afterSequence: 1, epoch: "r1" })
+  const repeat = parseLines(sender.take())
+  assert.equal(repeat.length, 1)
+  assert.equal(repeat[0].sequence, 1)
+  assert.equal(repeat[0].end, "completed")
+  assert.equal(sender.stats().streams, 0)
+  sender.close()
+})
+
+test("FairSender allows cancelling a stream name again after a new open succeeds", () => {
+  let current
+  const cancelledEpochs = []
+  const sender = createFairSender({
+    resolve: () => current,
+    onCancel: () => {
+      cancelledEpochs.push(current.epoch)
+      current.end("stopped", "cancelled")
+    },
+  })
+
+  for (const epoch of ["run-1", "run-2"]) {
+    current = createReplayBuffer({ stream: "chat", epoch })
+    current.append("working")
+    sender.request({ type: "open", stream: "chat", afterSequence: 0, epoch })
+    while (sender.take()) {
+      // drain
+    }
+    sender.request({ type: "cancel", stream: "chat" })
+    // Duplicate cancel without a new open must still be ignored.
+    sender.request({ type: "cancel", stream: "chat" })
+    assert.equal(current.ended, "cancelled")
+  }
+  assert.deepEqual(cancelledEpochs, ["run-1", "run-2"])
+  sender.close()
+})
+
+test("FairSender never drops an expired notice behind refused notices and merges repeated refusals", () => {
+  for (const maxStreams of [1, 16]) {
+    const log = createReplayBuffer({ stream: "chat", maxFrames: 2 })
+    log.append("a")
+    const sender = createFairSender({ maxStreams, resolve: s => (s === "chat" ? log : undefined) })
+    sender.request({ type: "open", stream: "chat", afterSequence: 0, through: 0 })
+    for (let i = 0; i < maxStreams * 4; i++) {
+      sender.request({ type: "open", stream: `gone-${i}`, afterSequence: 0 })
+      sender.request({ type: "open", stream: `gone-${i}`, afterSequence: 0 })
+    }
+    log.append("b")
+    log.append("c") // evicts seq 1
+
+    const notices = []
+    let chunk
+    while ((chunk = sender.take())) notices.push(...parseLines(chunk))
+    const expired = notices.filter(n => n.notice?.kind === "expired" && n.stream === "chat")
+    assert.equal(expired.length, 1)
+    assert.equal(expired[0].notice.reason, "evicted")
+    // Repeated refusals for the same stream name merged into one notice per distinct name.
+    const refused = notices.filter(n => n.notice?.kind === "refused")
+    assert.equal(refused.length, maxStreams * 4)
+    assert.equal(sender.stats().streams, 0)
+    sender.close()
+  }
+})
+
+test("FairSender serializes concurrent next() calls and settles pending waiters on return()", async () => {
+  const log = createReplayBuffer({ stream: "s" })
+  const sender = createFairSender({ resolve: () => log, heartbeatMs: 500 })
+  sender.request({ type: "open", stream: "s", afterSequence: 0 })
+
+  const it = sender[Symbol.asyncIterator]()
+  const p1 = it.next()
+  const p2 = it.next()
+  log.append("one")
+  await new Promise(r => setTimeout(r, 5))
+  log.append("two")
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(r1.done, false)
+  assert.equal(r2.done, false)
+  assert.equal(parseLines(r1.value)[0].data, "one")
+  assert.equal(parseLines(r2.value)[0].data, "two")
+
+  // Pending concurrent next() calls settle cleanly when return() is called.
+  const w1 = it.next()
+  const w2 = it.next()
+  const ret = await it.return()
+  const [wr1, wr2] = await Promise.all([w1, w2])
+  assert.equal(ret.done, true)
+  assert.equal(wr1.done, true)
+  assert.equal(wr2.done, true)
+})
+
+test("FairSender rejects heartbeatMs above 2^31 - 1", () => {
+  const log = createReplayBuffer({ stream: "s" })
+  assert.throws(
+    () => createFairSender({ resolve: () => log, heartbeatMs: 2 ** 31 }),
+    { code: "INVALID_OPTIONS" },
+  )
+  const ok = createFairSender({ resolve: () => log, heartbeatMs: 2_147_483_647 })
+  ok.close()
+})
+
+test("subscribe() keeps duplicate functions independent and never loops on re-subscription", () => {
+  const log1 = createReplayBuffer({ stream: "s" })
+  let calls = 0
+  const fn = () => {
+    calls++
+  }
+  const offA = log1.subscribe(fn)
+  const offB = log1.subscribe(fn)
+  offA()
+  log1.append("x")
+  assert.equal(calls, 1)
+  offB()
+  log1.append("y")
+  assert.equal(calls, 1)
+
+  const log2 = createReplayBuffer({ stream: "s" })
+  let reSubCalls = 0
+  let off
+  const onceFn = () => {
+    reSubCalls++
+    off()
+    if (reSubCalls < 100) off = log2.subscribe(onceFn)
+  }
+  off = log2.subscribe(onceFn)
+  log2.append("x")
+  assert.equal(reSubCalls, 1)
+  off()
+})
+
+test("reentrant restore() and truncate() inside append() toJSON() throw without corrupting state", () => {
+  const seed = createReplayBuffer({ stream: "s" })
+  for (let i = 1; i <= 5; i++) seed.append(`old ${i}`)
+  const stored = seed.page(0).bytes
+
+  const log1 = createReplayBuffer({ stream: "s" })
+  let restoreErr
+  log1.append({
+    toJSON() {
+      try {
+        log1.restore(stored)
+      } catch (e) {
+        restoreErr = e
+      }
+      return "new"
+    },
+  })
+  assert.ok(restoreErr instanceof ChatProtocolError)
+  assert.equal(log1.size, 1)
+  assert.equal(log1.stats().latestSequence, 1)
+
+  const log2 = createReplayBuffer({ stream: "s" })
+  log2.append("first")
+  let truncErr
+  log2.append({
+    toJSON() {
+      try {
+        log2.truncate(1)
+      } catch (e) {
+        truncErr = e
+      }
+      return "second"
+    },
+  })
+  assert.ok(truncErr instanceof ChatProtocolError)
+  assert.equal(log2.size, 2)
+  assert.equal(log2.evictedBefore(), 0)
+})
+
+test("truncate() below a waiting FairSender stream immediately emits an expired notice", () => {
+  const log = createReplayBuffer({ stream: "s" })
+  for (let i = 0; i < 10; i++) log.append(i)
+  log.end("done")
+
+  const sender = createFairSender({ resolve: () => log })
+  sender.request({ type: "open", stream: "s", afterSequence: 0, through: 2 })
+  assert.equal(parseLines(sender.take()).length, 2)
+  assert.equal(sender.stats().blocked, 1)
+
+  assert.equal(log.truncate(8), 8)
+  const notice = parseLines(sender.take())
+  assert.equal(notice.length, 1)
+  assert.equal(notice[0].notice.kind, "expired")
+  assert.equal(notice[0].notice.reason, "evicted")
+  assert.equal(notice[0].notice.requested, 2)
+  assert.equal(notice[0].notice.earliest, 9)
+  assert.equal(sender.stats().streams, 0)
+  assert.equal(sender.stats().blocked, 0)
+  sender.close()
+})
+
+test("FairSender DRR keeps full byte debt so oversized lines stay fair against small lines", () => {
+  for (const largeSize of [300_000, 1_000_000]) {
+    const smallLog = createReplayBuffer({ stream: "small", maxFrames: 20_000 })
+    const largeLog = createReplayBuffer({ stream: "large", maxFrames: 100 })
+    const smallText = "x".repeat(1000)
+    const largeText = "y".repeat(largeSize)
+    for (let i = 0; i < 15_000; i++) smallLog.append(smallText)
+    for (let i = 0; i < Math.ceil(1.5e7 / largeSize) + 2; i++) largeLog.append(largeText)
+
+    const sender = createFairSender({ resolve: n => (n === "small" ? smallLog : largeLog) })
+    sender.request({ type: "open", stream: "small", afterSequence: 0 })
+    sender.request({ type: "open", stream: "large", afterSequence: 0 })
+
+    let smallBytes = 0
+    let largeBytes = 0
+    while (smallBytes + largeBytes < 1e7) {
+      const c = sender.take()
+      if (c[11] === 115) smallBytes += c.byteLength
+      else largeBytes += c.byteLength
+    }
+    const ratio = largeBytes / smallBytes
+    assert.ok(ratio >= 0.8 && ratio <= 1.25, `size=${largeSize} ratio=${ratio.toFixed(2)}`)
+    sender.close()
+  }
+})
+
+test("maxFrameBytes enforces cursor monotonicity across part sequences", () => {
+  const log = createReplayBuffer({ stream: "s", maxFrameBytes: 1024 })
+  log.append("one", 1)
+  // Splitting 5000 B creates multiple parts starting at seq 2, so cursor 2 is <= preceding part seq.
+  assert.throws(() => log.append("x".repeat(5000), 2), { code: "INVALID_CURSOR" })
+  assert.equal(log.size, 1)
+  // A cursor strictly greater than the part sequence span succeeds.
+  const entry = log.append("x".repeat(5000), 100)
+  assert.equal(entry.frame.cursor, 100)
+  assert.equal(log.latestCursor().cursor, 100)
+})
+
+test("restore() evicts older values exceeding lowered limits when newer lines follow, and rejects oversized tail", () => {
+  const src = createReplayBuffer({ stream: "s", maxFrameBytes: 1024 })
+  src.append("x".repeat(6000))
+  for (let i = 0; i < 20; i++) src.append(`tail ${i}`)
+  const stored = src.page(0).bytes
+
+  const byBytes = createReplayBuffer({ stream: "s", maxBytes: 3000 })
+  const r1 = byBytes.restore(stored)
+  assert.equal(r1.droppedBytes, 0)
+  assert.equal(byBytes.size, 20)
+  assert.equal(byBytes.replayAfter(byBytes.evictedBefore() - 1).frames.length, 20)
+
+  const byFrames = createReplayBuffer({ stream: "s", maxFrames: 5 })
+  const r2 = byFrames.restore(stored)
+  assert.equal(r2.droppedBytes, 0)
+  assert.equal(byFrames.size, 5)
+  assert.equal(byFrames.replayAfter(byFrames.evictedBefore() - 1).frames.length, 5)
+
+  // If the newest value itself exceeds the lowered limit, restore throws atomically.
+  const tailBigSrc = createReplayBuffer({ stream: "s", maxFrameBytes: 1024 })
+  tailBigSrc.append("short")
+  tailBigSrc.append("x".repeat(6000))
+  const tailBig = createReplayBuffer({ stream: "s", maxBytes: 3000 })
+  assert.throws(() => tailBig.restore(tailBigSrc.page(0).bytes), { code: "FRAME_BYTE_LIMIT" })
+  assert.equal(tailBig.size, 0)
 })

@@ -213,77 +213,82 @@ function concatLines(lines: Uint8Array[], totalBytes: number): Uint8Array {
   return out
 }
 
-class LazyReplayEntry<T> {
-  readonly bytes: number
-  #encoded: Uint8Array
-  #frame: Frame<T> | undefined
-  #copy: Uint8Array | undefined
+type ListenerRecord = {
+  fn: () => void
+  active: boolean
+}
 
-  constructor(encoded: Uint8Array) {
-    this.bytes = encoded.byteLength
-    this.#encoded = encoded
-  }
-
-  get frame(): Frame<T> {
-    return this.#frame ?? (this.#frame = decodeStoredLine<T>(this.#encoded))
-  }
-
-  get encoded(): Uint8Array {
-    return this.#copy ?? (this.#copy = this.#encoded.slice())
+function makeLazyReplayEntry<T>(encoded: Uint8Array): ReplayEntry<T> {
+  let cachedFrame: Frame<T> | undefined
+  let hasFrame = false
+  let cachedCopy: Uint8Array | undefined
+  let hasCopy = false
+  return {
+    get frame(): Frame<T> {
+      if (!hasFrame) {
+        hasFrame = true
+        cachedFrame = decodeStoredLine<T>(encoded)
+      }
+      return cachedFrame!
+    },
+    set frame(value: Frame<T>) {
+      hasFrame = true
+      cachedFrame = value
+    },
+    get encoded(): Uint8Array {
+      if (!hasCopy) {
+        hasCopy = true
+        cachedCopy = encoded.slice()
+      }
+      return cachedCopy!
+    },
+    set encoded(value: Uint8Array) {
+      hasCopy = true
+      cachedCopy = value
+    },
+    bytes: encoded.byteLength,
   }
 }
-Object.defineProperty(LazyReplayEntry.prototype, "frame", { enumerable: true })
-Object.defineProperty(LazyReplayEntry.prototype, "encoded", { enumerable: true })
 
-class LazyPartsEntry<T> {
-  readonly bytes: number
-  #parts: Uint8Array[]
-  #stream: string
-  #lastSeq: number
-  #cursor: number | undefined
-  #epoch: string | undefined
-  #end: StreamEnd | undefined
-  #frame: Frame<T> | undefined
-  #copy: Uint8Array | undefined
-
-  constructor(
-    parts: Uint8Array[],
-    totalBytes: number,
-    stream: string,
-    lastSeq: number,
-    cursor: number | undefined,
-    epoch: string | undefined,
-    end: StreamEnd | undefined,
-  ) {
-    this.bytes = totalBytes
-    this.#parts = parts
-    this.#stream = stream
-    this.#lastSeq = lastSeq
-    this.#cursor = cursor
-    this.#epoch = epoch
-    this.#end = end
-  }
-
-  get frame(): Frame<T> {
-    return (
-      this.#frame ??
-      (this.#frame = decodeJoinedPartsFrame<T>(
-        this.#parts,
-        this.#stream,
-        this.#lastSeq,
-        this.#cursor,
-        this.#epoch,
-        this.#end,
-      ))
-    )
-  }
-
-  get encoded(): Uint8Array {
-    return this.#copy ?? (this.#copy = concatLines(this.#parts, this.bytes))
+function makeLazyPartsEntry<T>(
+  parts: Uint8Array[],
+  totalBytes: number,
+  stream: string,
+  lastSeq: number,
+  cursor: number | undefined,
+  epoch: string | undefined,
+  end: StreamEnd | undefined,
+): ReplayEntry<T> {
+  let cachedFrame: Frame<T> | undefined
+  let hasFrame = false
+  let cachedCopy: Uint8Array | undefined
+  let hasCopy = false
+  return {
+    get frame(): Frame<T> {
+      if (!hasFrame) {
+        hasFrame = true
+        cachedFrame = decodeJoinedPartsFrame<T>(parts, stream, lastSeq, cursor, epoch, end)
+      }
+      return cachedFrame!
+    },
+    set frame(value: Frame<T>) {
+      hasFrame = true
+      cachedFrame = value
+    },
+    get encoded(): Uint8Array {
+      if (!hasCopy) {
+        hasCopy = true
+        cachedCopy = concatLines(parts, totalBytes)
+      }
+      return cachedCopy!
+    },
+    set encoded(value: Uint8Array) {
+      hasCopy = true
+      cachedCopy = value
+    },
+    bytes: totalBytes,
   }
 }
-Object.defineProperty(LazyPartsEntry.prototype, "frame", { enumerable: true })
-Object.defineProperty(LazyPartsEntry.prototype, "encoded", { enumerable: true })
 
 /**
  * Bounded O(1) circular ring-buffer replay log for a single stream.
@@ -361,7 +366,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
   let endedReason: StreamEnd | undefined = undefined
   let endedLine: Uint8Array | undefined = undefined
   let appending = false
-  let listeners: Set<() => void> | undefined = undefined
+  let listeners: Set<ListenerRecord> | undefined = undefined
 
   const meta: ReplayMeta = { latest: latestSeq, evicted: evictedThrough }
 
@@ -433,9 +438,23 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
 
   function notifyListeners(): void {
     if (listeners === undefined || listeners.size === 0) return
-    for (const fn of listeners) {
+    if (listeners.size === 1) {
+      const record = listeners.values().next().value!
+      if (record.active) {
+        try {
+          record.fn()
+        } catch {
+          // A failing listener must not disturb the append or other listeners.
+        }
+      }
+      return
+    }
+    const snapshot = Array.from(listeners)
+    for (let i = 0; i < snapshot.length; i++) {
+      const record = snapshot[i]
+      if (!record.active) continue
       try {
-        fn()
+        record.fn()
       } catch {
         // A failing listener must not disturb the append or other listeners.
       }
@@ -601,7 +620,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         meta.latest = latestSeq
         meta.evicted = evictedThrough
 
-        resultEntry = new LazyPartsEntry<T>(
+        resultEntry = makeLazyPartsEntry<T>(
           partLines,
           totalPartBytes,
           stream,
@@ -656,7 +675,29 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         meta.latest = latestSeq
         meta.evicted = evictedThrough
 
-        resultEntry = new LazyReplayEntry<T>(privateEncoded)
+        if (isJsonPrimitive) {
+          const detachedData = (
+            typeof data === "number" ? (Number.isFinite(data) ? (data === 0 ? 0 : data) : null) : data
+          ) as T
+          const detachedFrame: Frame<T> =
+            cursor === undefined && epoch === undefined && endReason === undefined
+              ? { stream, sequence: nextSeq, data: detachedData }
+              : {
+                  stream,
+                  sequence: nextSeq,
+                  ...(cursor !== undefined && { cursor }),
+                  ...(epoch !== undefined && { epoch }),
+                  ...(endReason !== undefined && { end: endReason }),
+                  data: detachedData,
+                }
+          resultEntry = {
+            frame: detachedFrame,
+            encoded: privateEncoded.slice(),
+            bytes,
+          }
+        } else {
+          resultEntry = makeLazyReplayEntry<T>(privateEncoded)
+        }
       }
     } finally {
       appending = false
@@ -953,6 +994,9 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
   }
 
   function truncate(through: number): number {
+    if (appending) {
+      throw new ChatProtocolError("Reentrant replay buffer truncate is not allowed")
+    }
     if (typeof through !== "number" || !Number.isSafeInteger(through) || through < 0) {
       throw new ChatProtocolError("Invalid truncate sequence", "INVALID_CURSOR")
     }
@@ -973,10 +1017,14 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     const toEvict = effective - evictedThrough
     for (let i = 0; i < toEvict; i++) evictOneSlot()
     meta.evicted = evictedThrough
+    if (listeners !== undefined && listeners.size > 0) notifyListeners()
     return toEvict
   }
 
   function restore(bytes: Uint8Array): ReplayRestoreResult {
+    if (appending) {
+      throw new ChatProtocolError("Reentrant replay buffer restore is not allowed")
+    }
     if (!(bytes instanceof Uint8Array)) {
       throw new ChatProtocolError("Invalid restore input", "INVALID_CHUNK")
     }
@@ -984,6 +1032,10 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
       throw new ChatProtocolError("Cannot restore into a non-empty replay buffer", "INVALID_OPTIONS")
     }
     if (bytes.byteLength === 0) return { frames: 0, droppedBytes: 0 }
+
+    // Wrap in a plain Uint8Array view so .slice() always allocates a detached copy
+    // even when the caller passes a Node Buffer (whose Buffer.prototype.slice returns a view).
+    const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 
     type ParsedItem = {
       bytes: Uint8Array
@@ -998,7 +1050,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     const parsed: ParsedItem[] = []
     let droppedBytes = 0
     let offset = 0
-    const len = bytes.byteLength
+    const len = view.byteLength
 
     let simSeq = hasExplicitAfter ? initialAfter : -1
     let simCursor = initialCursor
@@ -1008,11 +1060,10 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     let inPart = 0
     let inParts = 0
     let partGroupStart = 0
-    let partGroupBytes = 0
     let partTexts: string[] = []
 
     while (offset < len) {
-      const lf = bytes.indexOf(10, offset)
+      const lf = view.indexOf(10, offset)
       if (lf === -1) {
         // Unterminated trailing bytes are a torn write: drop and report.
         droppedBytes += len - offset
@@ -1021,12 +1072,11 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
 
       let lineStr: string
       try {
-        lineStr = UTF8_DECODER.decode(bytes.subarray(offset, lf))
+        lineStr = UTF8_DECODER.decode(view.subarray(offset, lf))
       } catch {
         throw new ChatProtocolError("Invalid UTF-8 in restore data", "INVALID_UTF8")
       }
 
-      const lineByteLen = lf - offset + 1
       if (isBlankLine(lineStr)) {
         offset = lf + 1
         continue
@@ -1068,7 +1118,6 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
           throw new ChatProtocolError("Invalid part sequence in restore data", "INVALID_FRAME")
         }
         inPart = part
-        partGroupBytes += lineByteLen
         partTexts.push(frame.data as string)
         if (inPart === inParts) {
           try {
@@ -1076,12 +1125,8 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
           } catch {
             throw new ChatProtocolError("Invalid joined part JSON in restore data", "INVALID_JSON")
           }
-          if (inParts > maxFrames || (maxBytes !== undefined && partGroupBytes > maxBytes)) {
-            throw new ChatProtocolError("Restored frame exceeds buffer limits", "FRAME_BYTE_LIMIT")
-          }
           inPart = 0
           inParts = 0
-          partGroupBytes = 0
           partTexts = []
         }
       } else if (part > 0) {
@@ -1091,12 +1136,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         inPart = 1
         inParts = parts
         partGroupStart = parsed.length
-        partGroupBytes = lineByteLen
         partTexts = [frame.data as string]
-      } else {
-        if (maxBytes !== undefined && lineByteLen > maxBytes) {
-          throw new ChatProtocolError("Restored frame exceeds maxBytes", "FRAME_BYTE_LIMIT")
-        }
       }
 
       if (frame.end !== undefined) {
@@ -1104,7 +1144,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
       }
 
       parsed.push({
-        bytes: bytes.slice(offset, lf + 1),
+        bytes: view.slice(offset, lf + 1),
         seq: frame.sequence,
         cursor: simCursor,
         hasCursor: hasCursorSoFar,
@@ -1127,6 +1167,22 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
       return { frames: 0, droppedBytes }
     }
 
+    // Ensure the newest complete value can fit within buffer limits; older oversized values
+    // followed by newer values will be evicted during insertion.
+    const last = parsed[parsed.length - 1]
+    if (last.part > 0) {
+      const span = last.parts
+      let lastGroupBytes = 0
+      for (let j = parsed.length - span; j < parsed.length; j++) {
+        lastGroupBytes += parsed[j].bytes.byteLength
+      }
+      if (span > maxFrames || (maxBytes !== undefined && lastGroupBytes > maxBytes)) {
+        throw new ChatProtocolError("Restored frame exceeds buffer limits", "FRAME_BYTE_LIMIT")
+      }
+    } else if (maxBytes !== undefined && last.bytes.byteLength > maxBytes) {
+      throw new ChatProtocolError("Restored frame exceeds maxBytes", "FRAME_BYTE_LIMIT")
+    }
+
     // All validation succeeded: insert into the empty log atomically.
     if (!hasExplicitAfter) {
       evictedThrough = parsed[0].seq - 1
@@ -1139,6 +1195,14 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         const span = item.parts
         let groupBytes = 0
         for (let j = 0; j < span; j++) groupBytes += parsed[i + j].bytes.byteLength
+        if (span > maxFrames || (maxBytes !== undefined && groupBytes > maxBytes)) {
+          while (count > 0) evictOldest()
+          totalAppended += span
+          totalEvicted += span
+          evictedThrough += span
+          i += span
+          continue
+        }
         while (count + span > maxFrames) evictOldest()
         while (maxBytes !== undefined && count > 0 && totalBytes + groupBytes > maxBytes) {
           evictOldest()
@@ -1160,6 +1224,14 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         i += span
       } else {
         const lineBytes = item.bytes.byteLength
+        if (maxBytes !== undefined && lineBytes > maxBytes) {
+          while (count > 0) evictOldest()
+          totalAppended++
+          totalEvicted++
+          evictedThrough++
+          i++
+          continue
+        }
         if (count === maxFrames) evictOldest()
         while (maxBytes !== undefined && count > 0 && totalBytes + lineBytes > maxBytes) {
           evictOldest()
@@ -1180,7 +1252,6 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
       }
     }
 
-    const last = parsed[parsed.length - 1]
     latestSeq = last.seq
     lastCursor = last.hasCursor ? last.cursor : initialCursor
     if (last.end !== undefined) {
@@ -1198,10 +1269,13 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     if (typeof fn !== "function") {
       throw new ChatProtocolError("Invalid subscribe callback", "INVALID_CALLBACK")
     }
+    const record: ListenerRecord = { fn, active: true }
     if (listeners === undefined) listeners = new Set()
-    listeners.add(fn)
+    listeners.add(record)
     return () => {
-      listeners?.delete(fn)
+      if (!record.active) return
+      record.active = false
+      listeners?.delete(record)
     }
   }
 

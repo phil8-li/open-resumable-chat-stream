@@ -80,53 +80,68 @@ function concatLines(lines, totalBytes) {
     }
     return out;
 }
-class LazyReplayEntry {
-    bytes;
-    #encoded;
-    #frame;
-    #copy;
-    constructor(encoded) {
-        this.bytes = encoded.byteLength;
-        this.#encoded = encoded;
-    }
-    get frame() {
-        return this.#frame ?? (this.#frame = decodeStoredLine(this.#encoded));
-    }
-    get encoded() {
-        return this.#copy ?? (this.#copy = this.#encoded.slice());
-    }
+function makeLazyReplayEntry(encoded) {
+    let cachedFrame;
+    let hasFrame = false;
+    let cachedCopy;
+    let hasCopy = false;
+    return {
+        get frame() {
+            if (!hasFrame) {
+                hasFrame = true;
+                cachedFrame = decodeStoredLine(encoded);
+            }
+            return cachedFrame;
+        },
+        set frame(value) {
+            hasFrame = true;
+            cachedFrame = value;
+        },
+        get encoded() {
+            if (!hasCopy) {
+                hasCopy = true;
+                cachedCopy = encoded.slice();
+            }
+            return cachedCopy;
+        },
+        set encoded(value) {
+            hasCopy = true;
+            cachedCopy = value;
+        },
+        bytes: encoded.byteLength,
+    };
 }
-Object.defineProperty(LazyReplayEntry.prototype, "frame", { enumerable: true });
-Object.defineProperty(LazyReplayEntry.prototype, "encoded", { enumerable: true });
-class LazyPartsEntry {
-    bytes;
-    #parts;
-    #stream;
-    #lastSeq;
-    #cursor;
-    #epoch;
-    #end;
-    #frame;
-    #copy;
-    constructor(parts, totalBytes, stream, lastSeq, cursor, epoch, end) {
-        this.bytes = totalBytes;
-        this.#parts = parts;
-        this.#stream = stream;
-        this.#lastSeq = lastSeq;
-        this.#cursor = cursor;
-        this.#epoch = epoch;
-        this.#end = end;
-    }
-    get frame() {
-        return (this.#frame ??
-            (this.#frame = decodeJoinedPartsFrame(this.#parts, this.#stream, this.#lastSeq, this.#cursor, this.#epoch, this.#end)));
-    }
-    get encoded() {
-        return this.#copy ?? (this.#copy = concatLines(this.#parts, this.bytes));
-    }
+function makeLazyPartsEntry(parts, totalBytes, stream, lastSeq, cursor, epoch, end) {
+    let cachedFrame;
+    let hasFrame = false;
+    let cachedCopy;
+    let hasCopy = false;
+    return {
+        get frame() {
+            if (!hasFrame) {
+                hasFrame = true;
+                cachedFrame = decodeJoinedPartsFrame(parts, stream, lastSeq, cursor, epoch, end);
+            }
+            return cachedFrame;
+        },
+        set frame(value) {
+            hasFrame = true;
+            cachedFrame = value;
+        },
+        get encoded() {
+            if (!hasCopy) {
+                hasCopy = true;
+                cachedCopy = concatLines(parts, totalBytes);
+            }
+            return cachedCopy;
+        },
+        set encoded(value) {
+            hasCopy = true;
+            cachedCopy = value;
+        },
+        bytes: totalBytes,
+    };
 }
-Object.defineProperty(LazyPartsEntry.prototype, "frame", { enumerable: true });
-Object.defineProperty(LazyPartsEntry.prototype, "encoded", { enumerable: true });
 /**
  * Bounded O(1) circular ring-buffer replay log for a single stream.
  * Retains only private pre-encoded NDJSON bytes and returns detached decoded
@@ -271,9 +286,25 @@ export function createReplayBuffer(options) {
     function notifyListeners() {
         if (listeners === undefined || listeners.size === 0)
             return;
-        for (const fn of listeners) {
+        if (listeners.size === 1) {
+            const record = listeners.values().next().value;
+            if (record.active) {
+                try {
+                    record.fn();
+                }
+                catch {
+                    // A failing listener must not disturb the append or other listeners.
+                }
+            }
+            return;
+        }
+        const snapshot = Array.from(listeners);
+        for (let i = 0; i < snapshot.length; i++) {
+            const record = snapshot[i];
+            if (!record.active)
+                continue;
             try {
-                fn();
+                record.fn();
             }
             catch {
                 // A failing listener must not disturb the append or other listeners.
@@ -434,7 +465,7 @@ export function createReplayBuffer(options) {
                 }
                 meta.latest = latestSeq;
                 meta.evicted = evictedThrough;
-                resultEntry = new LazyPartsEntry(partLines, totalPartBytes, stream, simSeq, cursor, epoch, endReason);
+                resultEntry = makeLazyPartsEntry(partLines, totalPartBytes, stream, simSeq, cursor, epoch, endReason);
             }
             else {
                 const bytes = privateEncoded.byteLength;
@@ -485,7 +516,27 @@ export function createReplayBuffer(options) {
                 }
                 meta.latest = latestSeq;
                 meta.evicted = evictedThrough;
-                resultEntry = new LazyReplayEntry(privateEncoded);
+                if (isJsonPrimitive) {
+                    const detachedData = (typeof data === "number" ? (Number.isFinite(data) ? (data === 0 ? 0 : data) : null) : data);
+                    const detachedFrame = cursor === undefined && epoch === undefined && endReason === undefined
+                        ? { stream, sequence: nextSeq, data: detachedData }
+                        : {
+                            stream,
+                            sequence: nextSeq,
+                            ...(cursor !== undefined && { cursor }),
+                            ...(epoch !== undefined && { epoch }),
+                            ...(endReason !== undefined && { end: endReason }),
+                            data: detachedData,
+                        };
+                    resultEntry = {
+                        frame: detachedFrame,
+                        encoded: privateEncoded.slice(),
+                        bytes,
+                    };
+                }
+                else {
+                    resultEntry = makeLazyReplayEntry(privateEncoded);
+                }
             }
         }
         finally {
@@ -774,6 +825,9 @@ export function createReplayBuffer(options) {
         };
     }
     function truncate(through) {
+        if (appending) {
+            throw new ChatProtocolError("Reentrant replay buffer truncate is not allowed");
+        }
         if (typeof through !== "number" || !Number.isSafeInteger(through) || through < 0) {
             throw new ChatProtocolError("Invalid truncate sequence", "INVALID_CURSOR");
         }
@@ -795,9 +849,14 @@ export function createReplayBuffer(options) {
         for (let i = 0; i < toEvict; i++)
             evictOneSlot();
         meta.evicted = evictedThrough;
+        if (listeners !== undefined && listeners.size > 0)
+            notifyListeners();
         return toEvict;
     }
     function restore(bytes) {
+        if (appending) {
+            throw new ChatProtocolError("Reentrant replay buffer restore is not allowed");
+        }
         if (!(bytes instanceof Uint8Array)) {
             throw new ChatProtocolError("Invalid restore input", "INVALID_CHUNK");
         }
@@ -806,10 +865,13 @@ export function createReplayBuffer(options) {
         }
         if (bytes.byteLength === 0)
             return { frames: 0, droppedBytes: 0 };
+        // Wrap in a plain Uint8Array view so .slice() always allocates a detached copy
+        // even when the caller passes a Node Buffer (whose Buffer.prototype.slice returns a view).
+        const view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         const parsed = [];
         let droppedBytes = 0;
         let offset = 0;
-        const len = bytes.byteLength;
+        const len = view.byteLength;
         let simSeq = hasExplicitAfter ? initialAfter : -1;
         let simCursor = initialCursor;
         let hasCursorSoFar = initialCursor !== undefined;
@@ -817,10 +879,9 @@ export function createReplayBuffer(options) {
         let inPart = 0;
         let inParts = 0;
         let partGroupStart = 0;
-        let partGroupBytes = 0;
         let partTexts = [];
         while (offset < len) {
-            const lf = bytes.indexOf(10, offset);
+            const lf = view.indexOf(10, offset);
             if (lf === -1) {
                 // Unterminated trailing bytes are a torn write: drop and report.
                 droppedBytes += len - offset;
@@ -828,12 +889,11 @@ export function createReplayBuffer(options) {
             }
             let lineStr;
             try {
-                lineStr = UTF8_DECODER.decode(bytes.subarray(offset, lf));
+                lineStr = UTF8_DECODER.decode(view.subarray(offset, lf));
             }
             catch {
                 throw new ChatProtocolError("Invalid UTF-8 in restore data", "INVALID_UTF8");
             }
-            const lineByteLen = lf - offset + 1;
             if (isBlankLine(lineStr)) {
                 offset = lf + 1;
                 continue;
@@ -871,7 +931,6 @@ export function createReplayBuffer(options) {
                     throw new ChatProtocolError("Invalid part sequence in restore data", "INVALID_FRAME");
                 }
                 inPart = part;
-                partGroupBytes += lineByteLen;
                 partTexts.push(frame.data);
                 if (inPart === inParts) {
                     try {
@@ -880,12 +939,8 @@ export function createReplayBuffer(options) {
                     catch {
                         throw new ChatProtocolError("Invalid joined part JSON in restore data", "INVALID_JSON");
                     }
-                    if (inParts > maxFrames || (maxBytes !== undefined && partGroupBytes > maxBytes)) {
-                        throw new ChatProtocolError("Restored frame exceeds buffer limits", "FRAME_BYTE_LIMIT");
-                    }
                     inPart = 0;
                     inParts = 0;
-                    partGroupBytes = 0;
                     partTexts = [];
                 }
             }
@@ -896,19 +951,13 @@ export function createReplayBuffer(options) {
                 inPart = 1;
                 inParts = parts;
                 partGroupStart = parsed.length;
-                partGroupBytes = lineByteLen;
                 partTexts = [frame.data];
-            }
-            else {
-                if (maxBytes !== undefined && lineByteLen > maxBytes) {
-                    throw new ChatProtocolError("Restored frame exceeds maxBytes", "FRAME_BYTE_LIMIT");
-                }
             }
             if (frame.end !== undefined) {
                 sawEnd = frame.end;
             }
             parsed.push({
-                bytes: bytes.slice(offset, lf + 1),
+                bytes: view.slice(offset, lf + 1),
                 seq: frame.sequence,
                 cursor: simCursor,
                 hasCursor: hasCursorSoFar,
@@ -927,6 +976,22 @@ export function createReplayBuffer(options) {
         if (parsed.length === 0) {
             return { frames: 0, droppedBytes };
         }
+        // Ensure the newest complete value can fit within buffer limits; older oversized values
+        // followed by newer values will be evicted during insertion.
+        const last = parsed[parsed.length - 1];
+        if (last.part > 0) {
+            const span = last.parts;
+            let lastGroupBytes = 0;
+            for (let j = parsed.length - span; j < parsed.length; j++) {
+                lastGroupBytes += parsed[j].bytes.byteLength;
+            }
+            if (span > maxFrames || (maxBytes !== undefined && lastGroupBytes > maxBytes)) {
+                throw new ChatProtocolError("Restored frame exceeds buffer limits", "FRAME_BYTE_LIMIT");
+            }
+        }
+        else if (maxBytes !== undefined && last.bytes.byteLength > maxBytes) {
+            throw new ChatProtocolError("Restored frame exceeds maxBytes", "FRAME_BYTE_LIMIT");
+        }
         // All validation succeeded: insert into the empty log atomically.
         if (!hasExplicitAfter) {
             evictedThrough = parsed[0].seq - 1;
@@ -939,6 +1004,15 @@ export function createReplayBuffer(options) {
                 let groupBytes = 0;
                 for (let j = 0; j < span; j++)
                     groupBytes += parsed[i + j].bytes.byteLength;
+                if (span > maxFrames || (maxBytes !== undefined && groupBytes > maxBytes)) {
+                    while (count > 0)
+                        evictOldest();
+                    totalAppended += span;
+                    totalEvicted += span;
+                    evictedThrough += span;
+                    i += span;
+                    continue;
+                }
                 while (count + span > maxFrames)
                     evictOldest();
                 while (maxBytes !== undefined && count > 0 && totalBytes + groupBytes > maxBytes) {
@@ -964,6 +1038,15 @@ export function createReplayBuffer(options) {
             }
             else {
                 const lineBytes = item.bytes.byteLength;
+                if (maxBytes !== undefined && lineBytes > maxBytes) {
+                    while (count > 0)
+                        evictOldest();
+                    totalAppended++;
+                    totalEvicted++;
+                    evictedThrough++;
+                    i++;
+                    continue;
+                }
                 if (count === maxFrames)
                     evictOldest();
                 while (maxBytes !== undefined && count > 0 && totalBytes + lineBytes > maxBytes) {
@@ -986,7 +1069,6 @@ export function createReplayBuffer(options) {
                 i++;
             }
         }
-        const last = parsed[parsed.length - 1];
         latestSeq = last.seq;
         lastCursor = last.hasCursor ? last.cursor : initialCursor;
         if (last.end !== undefined) {
@@ -1002,11 +1084,15 @@ export function createReplayBuffer(options) {
         if (typeof fn !== "function") {
             throw new ChatProtocolError("Invalid subscribe callback", "INVALID_CALLBACK");
         }
+        const record = { fn, active: true };
         if (listeners === undefined)
             listeners = new Set();
-        listeners.add(fn);
+        listeners.add(record);
         return () => {
-            listeners?.delete(fn);
+            if (!record.active)
+                return;
+            record.active = false;
+            listeners?.delete(record);
         };
     }
     function latestCursor() {

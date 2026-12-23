@@ -8,9 +8,9 @@ import { encodeLineUtf8, isEpoch } from "./wire.js"
 const DEFAULT_MAX_STREAMS = 1024
 const DEFAULT_PAGE_BYTES = 32_768
 const DEFAULT_HEARTBEAT_MS = 15_000
+const MAX_HEARTBEAT_MS = 2_147_483_647
 const MAX_STREAM_NAME_LENGTH = 1024
 const DRR_QUANTUM = 16_384
-const DRR_MAX_DEBT = DRR_QUANTUM * 8
 const STARVATION_TURNS = 8
 const HEARTBEAT_BYTE = new Uint8Array([10])
 
@@ -73,7 +73,6 @@ type StreamSlot = {
   through: number
   priority: TierIndex
   deficit: number
-  sentEnd: boolean
   state: SlotState
   inReady: boolean
   prev: StreamSlot | undefined
@@ -217,14 +216,14 @@ export function createFairSender(options: FairSenderOptions): FairSender {
   if (!isPositiveSafeInt(pageBytes)) {
     throw new ChatProtocolError("Invalid FairSender pageBytes", "INVALID_OPTIONS")
   }
-  if (heartbeatMs !== 0 && !isPositiveSafeInt(heartbeatMs)) {
+  if (heartbeatMs !== 0 && (!isPositiveSafeInt(heartbeatMs) || heartbeatMs > MAX_HEARTBEAT_MS)) {
     throw new ChatProtocolError("Invalid FairSender heartbeatMs", "INVALID_OPTIONS")
   }
   if (typeof closeWhenDone !== "boolean") {
     throw new ChatProtocolError("Invalid FairSender closeWhenDone", "INVALID_OPTIONS")
   }
 
-  const maxPendingNotices = maxStreams * 4
+  const maxPendingRefused = maxStreams * 4
   const streams = new Map<string, StreamSlot>()
   const cancelled = new Set<string>()
   const tiers: [TierQueue, TierQueue, TierQueue] = [
@@ -233,12 +232,11 @@ export function createFairSender(options: FairSenderOptions): FairSender {
     { head: undefined, tail: undefined, count: 0, waited: 0 },
   ]
 
-  let noticeQueue: PendingNotice[] = []
-  let noticeHead = 0
+  const expiredNotices = new Map<string, PendingNotice>()
+  const refusedNotices = new Map<string, PendingNotice>()
 
   let readyCount = 0
   let blockedCount = 0
-  let activeUndoneCount = 0
   let everOpened = false
   let bytesSent = 0
   let framesSent = 0
@@ -250,26 +248,42 @@ export function createFairSender(options: FairSenderOptions): FairSender {
   let heartbeatTimer: ReturnType<typeof setTimeout> | undefined = undefined
 
   function pendingNoticeCount(): number {
-    return noticeQueue.length - noticeHead
+    return expiredNotices.size + refusedNotices.size
   }
 
   function pushNotice(notice: PendingNotice): void {
-    if (pendingNoticeCount() >= maxPendingNotices) return
-    noticeQueue.push(notice)
+    if (notice.kind === "expired") {
+      // Never drop expired notices; at most one pending expired notice exists per stream.
+      expiredNotices.set(notice.stream, notice)
+    } else {
+      // Merge repeated refused notices for the same stream name and bound distinct refused names.
+      if (!refusedNotices.has(notice.stream) && refusedNotices.size >= maxPendingRefused) {
+        const oldest = refusedNotices.keys().next().value
+        if (oldest !== undefined) refusedNotices.delete(oldest)
+      }
+      refusedNotices.set(notice.stream, notice)
+    }
     wake("data")
   }
 
+  function peekNotice(): PendingNotice | undefined {
+    const exp = expiredNotices.values().next().value
+    if (exp !== undefined) return exp
+    return refusedNotices.values().next().value
+  }
+
   function popNotice(): PendingNotice | undefined {
-    if (noticeHead >= noticeQueue.length) return undefined
-    const item = noticeQueue[noticeHead++]
-    if (noticeHead >= noticeQueue.length) {
-      noticeQueue = []
-      noticeHead = 0
-    } else if (noticeHead >= 64 && noticeHead * 2 >= noticeQueue.length) {
-      noticeQueue = noticeQueue.slice(noticeHead)
-      noticeHead = 0
+    const exp = expiredNotices.values().next().value
+    if (exp !== undefined) {
+      expiredNotices.delete(exp.stream)
+      return exp
     }
-    return item
+    const ref = refusedNotices.values().next().value
+    if (ref !== undefined) {
+      refusedNotices.delete(ref.stream)
+      return ref
+    }
+    return undefined
   }
 
   function enqueueReady(slot: StreamSlot): void {
@@ -339,7 +353,7 @@ export function createFairSender(options: FairSenderOptions): FairSender {
     if (slot.pos < latest) {
       return slot.pos < slot.through ? STATE_READY : STATE_BLOCKED
     }
-    if (slot.log.ended !== undefined && !slot.sentEnd) {
+    if (slot.log.ended !== undefined) {
       return slot.through >= latest ? STATE_READY : STATE_BLOCKED
     }
     return STATE_IDLE
@@ -371,12 +385,11 @@ export function createFairSender(options: FairSenderOptions): FairSender {
     if (slot.state === STATE_BLOCKED) blockedCount--
     if (slot.inReady) unlinkReady(slot)
     slot.state = STATE_IDLE
-    if (!slot.sentEnd) activeUndoneCount--
     streams.delete(slot.stream)
   }
 
   function isAllDone(): boolean {
-    return everOpened && pendingNoticeCount() === 0 && activeUndoneCount === 0
+    return everOpened && pendingNoticeCount() === 0 && streams.size === 0
   }
 
   function clearHeartbeat(): void {
@@ -488,6 +501,9 @@ export function createFairSender(options: FairSenderOptions): FairSender {
       return
     }
 
+    // A successful open starts a fresh lifecycle for cancel tracking.
+    cancelled.delete(req.stream)
+
     const nextPriority = priorityToTier(req.priority)
     const nextThrough = req.through ?? Infinity
 
@@ -501,10 +517,6 @@ export function createFairSender(options: FairSenderOptions): FairSender {
       if (existing.priority !== nextPriority) {
         if (existing.inReady) unlinkReady(existing)
         existing.priority = nextPriority
-      }
-      if (existing.sentEnd) {
-        existing.sentEnd = false
-        activeUndoneCount++
       }
       existing.pos = req.afterSequence
       existing.epoch = req.epoch
@@ -524,7 +536,6 @@ export function createFairSender(options: FairSenderOptions): FairSender {
       through: nextThrough,
       priority: nextPriority,
       deficit: 0,
-      sentEnd: false,
       state: STATE_IDLE,
       inReady: false,
       prev: undefined,
@@ -532,7 +543,6 @@ export function createFairSender(options: FairSenderOptions): FairSender {
       unsub: undefined,
     }
     streams.set(req.stream, slot)
-    activeUndoneCount++
     slot.unsub = log.subscribe(() => onLogUpdate(slot))
     syncSlot(slot)
     if (slot.state === STATE_READY) wake("data")
@@ -607,7 +617,7 @@ export function createFairSender(options: FairSenderOptions): FairSender {
     const parts: Uint8Array[] = [firstBytes]
     let total = firstBytes.byteLength
     while (pendingNoticeCount() > 0) {
-      const peek = noticeQueue[noticeHead]
+      const peek = peekNotice()!
       const encoded = encodeNotice(peek)
       if (total + encoded.byteLength > limit) break
       popNotice()
@@ -663,7 +673,23 @@ export function createFairSender(options: FairSenderOptions): FairSender {
           skipped++
         }
         if (slot.deficit <= 0) {
-          slot.deficit = DRR_QUANTUM
+          // Every ready stream in this tier owes debt from oversized lines.
+          // Advance virtual rounds so the least-indebted stream turns positive
+          // while preserving exact relative byte fairness across all siblings.
+          let best = slot
+          for (let cur = tier.head; cur !== undefined; cur = cur.next) {
+            if (cur.deficit > best.deficit) best = cur
+          }
+          const jump = (Math.floor(-best.deficit / DRR_QUANTUM) + 1) * DRR_QUANTUM
+          slot.deficit += jump
+          for (let cur = tier.head; cur !== undefined; cur = cur.next) {
+            cur.deficit += jump
+          }
+          if (best !== slot) {
+            enqueueReady(slot)
+            unlinkReady(best)
+            slot = best
+          }
         }
       } else {
         slot.deficit = 0
@@ -721,22 +747,23 @@ export function createFairSender(options: FairSenderOptions): FairSender {
 
       markTierServed(tierIndex)
       slot.pos = page.after
-      if (!slot.sentEnd && slot.log.ended !== undefined && slot.pos === page.latestSequence) {
-        slot.sentEnd = true
-        activeUndoneCount--
-      }
+      const finishedEnd = slot.log.ended !== undefined && slot.pos === page.latestSequence
 
-      if (hasSiblings) {
+      if (hasSiblings && !finishedEnd) {
         slot.deficit -= page.bytes.byteLength
-        if (slot.deficit < -DRR_MAX_DEBT) slot.deficit = -DRR_MAX_DEBT
       }
 
       bytesSent += page.bytes.byteLength
       framesSent += page.frames
 
-      // Re-evaluate readiness; if still ready, push to tail of its tier.
-      slot.state = STATE_IDLE
-      syncSlot(slot)
+      if (finishedEnd) {
+        slot.state = STATE_IDLE
+        removeSlot(slot)
+      } else {
+        // Re-evaluate readiness; if still ready, push to tail of its tier.
+        slot.state = STATE_IDLE
+        syncSlot(slot)
+      }
       return page.bytes
     }
 
@@ -770,9 +797,8 @@ export function createFairSender(options: FairSenderOptions): FairSender {
     }
     readyCount = 0
     blockedCount = 0
-    activeUndoneCount = 0
-    noticeQueue = []
-    noticeHead = 0
+    expiredNotices.clear()
+    refusedNotices.clear()
     wake("close")
   }
 
@@ -816,32 +842,51 @@ export function createFairSender(options: FairSenderOptions): FairSender {
       return { value: undefined, done: true }
     }
 
-    return {
-      async next(): Promise<IteratorResult<Uint8Array>> {
-        if (finished || closed) return finish()
-        while (true) {
-          const chunk = take()
-          if (chunk !== undefined) {
-            return { value: chunk, done: false }
-          }
-          if (closed || (closeWhenDone && isAllDone())) {
-            return finish()
-          }
-          const reason = await waitNext()
-          if (finished || closed) return finish()
-          if (reason === "close") return finish()
-          if (reason === "heartbeat") {
-            if (closeWhenDone && isAllDone()) return finish()
-            bytesSent += 1
-            return { value: HEARTBEAT_BYTE.slice(), done: false }
-          }
+    let pendingTail: Promise<unknown> | undefined = undefined
+
+    const stepNext = async (): Promise<IteratorResult<Uint8Array>> => {
+      if (finished || closed) return finish()
+      while (true) {
+        const chunk = take()
+        if (chunk !== undefined) {
+          return { value: chunk, done: false }
         }
+        if (closed || (closeWhenDone && isAllDone())) {
+          return finish()
+        }
+        const reason = await waitNext()
+        if (finished || closed) return finish()
+        if (reason === "close") return finish()
+        if (reason === "heartbeat") {
+          if (closeWhenDone && isAllDone()) return finish()
+          bytesSent += 1
+          return { value: HEARTBEAT_BYTE.slice(), done: false }
+        }
+      }
+    }
+
+    return {
+      next(): Promise<IteratorResult<Uint8Array>> {
+        const run = pendingTail === undefined ? stepNext() : pendingTail.then(stepNext, stepNext)
+        const tail = run.then(
+          () => {
+            if (pendingTail === tail) pendingTail = undefined
+          },
+          () => {
+            if (pendingTail === tail) pendingTail = undefined
+          },
+        )
+        pendingTail = tail
+        return run
       },
       async return(): Promise<IteratorResult<Uint8Array>> {
-        return finish()
+        const res = finish()
+        if (pendingTail !== undefined) await pendingTail
+        return res
       },
       async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
         finish()
+        if (pendingTail !== undefined) await pendingTail
         throw err
       },
     }
