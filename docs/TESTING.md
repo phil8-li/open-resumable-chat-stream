@@ -14,14 +14,14 @@ npm run test:integration
 | Command | What it does | Time |
 | --- | --- | --- |
 | `npm run test:smoke` | `test.mjs` alone: decoder, readers, log, multiplexer as in 0.1.0 | 5 to 60 s |
-| `npm test`, `npm run test:regression` | builds, then every `test*.mjs` | 1 to 3 min |
-| `npm run test:integration` | five examples, then the packed archive in an empty project: strict types, every entry point, size limit | 10 s to 2 min |
+| `npm test`, `npm run test:regression` | builds, then every `test*.mjs` | 2 to 4 min |
+| `npm run test:integration` | five examples, then the packed archive in an empty project: strict types, every entry point, size limit | 30 s to 4 min |
 | `npm run test:compatibility` | wire lines and cursors of 0.1.0 | 5 to 60 s |
 | `npm run test:performance` | `bench.mjs` and `bench-isolation.mjs`. It prints numbers and has no limit. | 10 to 40 s |
-| `npm run stress`, `npm run test:stress` | 100,000 events, 100 streams, 1,000 breaks, a slow consumer, limits of the log | 5 to 10 s |
-| `npm run test:soak` | the same, then 1 million events, 10,000 reconnects and 100 ms of added delay | 20 to 40 s |
+| `npm run stress`, `npm run test:stress` | 100,000 events, 100 streams, 1,000 breaks, a slow consumer, limits of the log | 5 to 30 s |
+| `npm run test:soak` | the same, then 1 million events, 10,000 reconnects and 100 ms of added delay | 30 s to 3 min |
 
-The times are from a development machine, free or very busy. `test:soak` is a long stress run and not hours of real time. How the real soak runs went is in [PERFORMANCE.md](PERFORMANCE.md#memory).
+The times are from a very busy development machine. A free one is faster. `test:soak` is a long stress run and not hours of real time. How the real soak runs went is in [PERFORMANCE.md](PERFORMANCE.md#memory).
 
 More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test test-tasks.mjs`. Each seed is another schedule of breaks, restarts and evictions, and the same seed gives the same schedule.
 

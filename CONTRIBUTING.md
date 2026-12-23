@@ -13,7 +13,7 @@ npm ci
 npm test
 ```
 
-`npm test` builds `dist/` and takes one to three minutes. For a quick check, run `npm run test:smoke`.
+`npm test` builds `dist/` and takes a few minutes. For a quick check, run `npm run test:smoke`.
 
 ## Before a pull request
 

@@ -118,6 +118,6 @@ npm run test:soak
 node bench-compare.mjs --baseline <folder with 0.1.0, built> --candidate .
 ```
 
-`test:performance` runs `bench.mjs` (throughput, one run) and `bench-isolation.mjs`. `test:soak` runs `stress.mjs --challenge`: 1 million events and 10,000 reconnects, about half a minute. It is a stress run, not hours of real time. `bench-compare.mjs` runs two checkouts in turn, checks that both give the same log of events, and reports time and memory. For 0.1.0 and 0.2.0 the logs are the same. Its times are wall-clock times, so run it on a quiet machine: under our load the same version changed by a factor of ten between rounds.
+`test:performance` runs `bench.mjs` (throughput, one run) and `bench-isolation.mjs`. `test:soak` runs `stress.mjs --challenge`: 1 million events and 10,000 reconnects in less than three minutes. It is a stress run, not hours of real time. `bench-compare.mjs` runs two checkouts in turn, checks that both give the same log of events, and reports time and memory. For 0.1.0 and 0.2.0 the logs are the same. Its times are wall-clock times, so run it on a quiet machine: under our load the same version changed by a factor of ten between rounds.
 
 The tables above, except the first one, come from harnesses that are not in this repository. Each row names its input, so that you can build the case.
