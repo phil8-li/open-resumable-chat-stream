@@ -230,6 +230,9 @@ type StreamSlot<T> = {
   large: boolean
   /** Epoch of the position that this stream left. Its lines can still be on the wire. */
   staleEpoch: string | undefined
+  /** Name as the scanner returns it, and the slot of the line that came after ours last time. */
+  wireName: string
+  follower: StreamSlot<T> | undefined
 }
 
 type Tombstone = { byHost: boolean; epoch: string | undefined }
@@ -361,6 +364,7 @@ export function createStreamMultiplexer<T>(
   let stashed = false
   let closedBytesDecoded = 0
   const slots = new Map<string, StreamSlot<T>>()
+  let lastSlot: StreamSlot<T> | undefined
   /** Slots with undelivered frames, oldest first. Used by drain mode only. */
   const readySlots = new Set<StreamSlot<T>>()
   let finished = false
@@ -481,7 +485,21 @@ export function createStreamMultiplexer<T>(
       valueBytes: 0,
       large: false,
       staleEpoch: undefined,
+      wireName: "",
+      follower: undefined,
     }
+  }
+
+  /** One stream alone and streams in turns both hit the guess, which saves the hash lookup. */
+  function findSlot(stream: string): StreamSlot<T> | undefined {
+    let slot = lastSlot?.follower
+    if (slot === undefined || slot.wireName !== stream) {
+      slot = slots.get(stream)
+      if (slot === undefined) return undefined
+      slot.wireName = stream
+      if (lastSlot !== undefined) lastSlot.follower = slot
+    }
+    return lastSlot = slot
   }
 
   function addSlot(slot: StreamSlot<T>): void {
@@ -585,6 +603,10 @@ export function createStreamMultiplexer<T>(
 
   function removeSlot(slot: StreamSlot<T>): void {
     releaseSlot(slot)
+    // Never found again, and it keeps no other slot alive.
+    slot.wireName = ""
+    slot.follower = undefined
+    if (lastSlot === slot) lastSlot = undefined
     slotMutationEpoch++
     slots.delete(slot.stream)
   }
@@ -920,7 +942,7 @@ export function createStreamMultiplexer<T>(
         if (signal !== undefined) checkSignal()
         const { sequence, cursor: rawCursor, epoch, end, part, bytes: lineBytes } = line
 
-        let slot = slots.get(line.stream)
+        let slot = findSlot(line.stream)
         let isNewSlot = false
         if (slot === undefined) {
           slot = unknownStream(line)
