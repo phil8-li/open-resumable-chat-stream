@@ -147,7 +147,8 @@ export type StreamMultiplexer<T> = {
     /**
      * Start a new connection. Forgets the unread rest of the old one and keeps everything else: queues, open
      * acknowledgements, parts, tombstones and counters. Works after `finish()` and after a wire error.
-     * Returns the requests to send first: the cancels since the last call, then one `open` for each stream.
+     * Returns the requests to send first, in this order: cancels that the sender may have missed, then one
+     * `open` for each stream that can continue.
      */
     reconnect: () => StreamRequest[];
     /** Continue one stream from another position, for example after a snapshot. Drops its open deliveries. */

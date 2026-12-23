@@ -232,6 +232,7 @@ type StreamSlot<T> = {
   staleEpoch: string | undefined
 }
 
+type Tombstone = { byHost: boolean; epoch: string | undefined }
 type EndedStream = { cursor: Cursor; end: StreamEnd; reported: boolean }
 
 export type StreamMultiplexer<T> = {
@@ -253,7 +254,8 @@ export type StreamMultiplexer<T> = {
   /**
    * Start a new connection. Forgets the unread rest of the old one and keeps everything else: queues, open
    * acknowledgements, parts, tombstones and counters. Works after `finish()` and after a wire error.
-   * Returns the requests to send first: the cancels since the last call, then one `open` for each stream.
+   * Returns the requests to send first, in this order: cancels that the sender may have missed, then one
+   * `open` for each stream that can continue.
    */
   reconnect: () => StreamRequest[]
   /** Continue one stream from another position, for example after a snapshot. Drops its open deliveries. */
@@ -380,9 +382,12 @@ export function createStreamMultiplexer<T>(
   let parkedFramesDropped = 0
   let endedStreams = 0
   let slotMutationEpoch = 0
-  /** Names whose late lines are dropped: true after cancel(), false after unregister() with `isolate`. */
-  const cancelled = new Map<string, boolean>()
-  const newCancels = new Set<string>()
+  /** Names whose late lines are dropped: after cancel(), and after unregister() with `isolate`. */
+  const cancelled = new Map<string, Tombstone>()
+  /** Cancels that the sender may not know. True: returned by the last `reconnect()`. */
+  const newCancels = new Map<string, boolean>()
+  /** The current connection brought input, so its first requests arrived. */
+  let heard = false
   const endedByName = new Map<string, EndedStream>()
   let detachMuxSignal: (() => void) | undefined
 
@@ -399,7 +404,7 @@ export function createStreamMultiplexer<T>(
 
   function dropCancelledFrame(stream: string) {
     cancelledFramesDropped++
-    if (cancelled.get(stream) !== false) emit("cancelled_frame_dropped", stream)
+    if (cancelled.get(stream)?.byHost !== false) emit("cancelled_frame_dropped", stream)
   }
 
   function request(message: StreamRequest): void {
@@ -518,7 +523,7 @@ export function createStreamMultiplexer<T>(
     if (isolate && (cancelled.has(stream) || endedByName.has(stream))) {
       // Lines from the earlier use of this name can still be on the wire.
       slot.state = "rejoining"
-      slot.staleEpoch = endedByName.get(stream)?.cursor.epoch
+      slot.staleEpoch = cancelled.get(stream)?.epoch ?? endedByName.get(stream)?.cursor.epoch
     }
     const local = options?.signal
     cancelled.delete(stream)
@@ -600,7 +605,7 @@ export function createStreamMultiplexer<T>(
     const { active } = slot
     removeSlot(slot)
     if (isolate && active) {
-      remember(cancelled, slot.stream, false)
+      remember(cancelled, slot.stream, { byHost: false, epoch: slot.lane.epoch })
       request({ type: "detach", stream: slot.stream })
       rejoinWaiting()
     }
@@ -613,8 +618,8 @@ export function createStreamMultiplexer<T>(
     // Keep the reason only on the old delivery's slot, never in the tombstones.
     slot.cancellation = { reason }
     removeSlot(slot)
-    remember(cancelled, slot.stream, true)
-    newCancels.add(slot.stream)
+    remember(cancelled, slot.stream, { byHost: true, epoch: slot.lane.epoch })
+    newCancels.set(slot.stream, false)
     cancelledStreams++
     emit("cancelled", slot.stream)
     if (isolate) request({ type: "cancel", stream: slot.stream })
@@ -623,7 +628,7 @@ export function createStreamMultiplexer<T>(
   }
 
   function isCancelled(stream: string): boolean {
-    return cancelled.get(stream) === true
+    return cancelled.get(stream)?.byHost === true
   }
 
   function ended(stream: string): StreamEnd | undefined {
@@ -666,20 +671,25 @@ export function createStreamMultiplexer<T>(
    * than the value needs, or stopped siblings could hold it back for ever.
    */
   function rejoinLimit(slot: StreamSlot<T>): number {
-    if (slot.queuedBytes + slot.valueBytes > slotByteLimit) return -1
     const limit = byteLimit - slot.queuedBytes - slot.needBytes
-    return slot.qCount === 0 ? limit : Math.min(limit, byteLimit / 2)
+    // An estimate can be too high. With nothing left anywhere, try.
+    if (slot.qCount === 0) return Math.max(0, limit)
+    return slot.queuedBytes + slot.valueBytes > slotByteLimit ? -1 : Math.min(limit, byteLimit / 2)
   }
 
   function rejoinWaiting(): void {
     if (onRequest === undefined || waiting.size === 0 || queuedBytes + heldBytes > rejoinBelow) return
-    const total = queuedBytes + heldBytes
     const open: StreamSlot<T>[] = []
+    let total = queuedBytes + heldBytes
     rejoinBelow = -1
     for (const slot of waiting) {
       const limit = rejoinLimit(slot)
       if (total > limit) rejoinBelow = Math.max(rejoinBelow, limit)
-      else if (rejoin(slot)) open.push(slot)
+      else if (rejoin(slot)) {
+        open.push(slot)
+        // Leave room for its next value, so that the streams that open together do not park again at once.
+        total += slot.needBytes
+      }
     }
     for (const slot of open) {
       // An earlier request of this loop can have changed the slot.
@@ -706,19 +716,18 @@ export function createStreamMultiplexer<T>(
   /** The current line does not fit. Drop it and what follows, or fail the stream if it can never fit. */
   function park(slot: StreamSlot<T>, bytes: number, part: number | undefined, parts: number | undefined): void {
     const { lane } = slot
-    // The parts of one value have about the same size. Without this estimate, a value that is too large
-    // would be sent again and again, a little further each time.
-    const value = part === undefined ? bytes : Math.ceil((lane.heldBytes + bytes) / part * parts!)
-    const need = 2 * value - bytes
-    if (value > slotByteLimit || need > byteLimit) {
-      failSlot(slot, new ChatProtocolError(`One value needs about ${value} bytes and can never fit`, "QUEUE_BYTE_LIMIT"))
+    // Alone, with an empty queue, this line would still not fit. Waiting cannot help.
+    if (lane.heldBytes + bytes > slotByteLimit || 2 * lane.heldBytes + bytes > byteLimit) {
+      failSlot(slot, new ChatProtocolError("One value is larger than the queue limits allow", "QUEUE_BYTE_LIMIT"))
       return
     }
+    // The parts of one value usually have the same size. The estimate only decides when to try again.
+    const value = part === undefined ? bytes : Math.ceil((lane.heldBytes + bytes) / part * parts!)
     parkedFramesDropped++
     dropParts(slot)
     slot.state = "parked"
     slot.valueBytes = value
-    slot.needBytes = need
+    slot.needBytes = 2 * value - bytes
     slot.large = part !== undefined
     waitForRoom(slot)
     rejoinWaiting()
@@ -758,12 +767,16 @@ export function createStreamMultiplexer<T>(
       slot.queuedBytes -= bytes
       queuedBytes -= bytes
       Entry.commit(entry, slot as StreamSlot<unknown>)
-      if (slot.lane.end !== undefined && slot.qCount === 0) finishSlot(slot)
-      else if (slot.state === "parked") waitForRoom(slot)
-      else if (slot.state !== "failed") sendWindow(slot)
-      rejoinWaiting()
+      if (isolate || slot.lane.end !== undefined) afterAck(slot)
     }
     return entry.cursor
+  }
+
+  function afterAck(slot: StreamSlot<T>): void {
+    if (slot.lane.end !== undefined && slot.qCount === 0) finishSlot(slot)
+    else if (slot.state === "parked") waitForRoom(slot)
+    else if (slot.state !== "failed") sendWindow(slot)
+    rejoinWaiting()
   }
 
   function notePeak(slot: StreamSlot<T>): void {
@@ -855,7 +868,8 @@ export function createStreamMultiplexer<T>(
     const { stream } = line
     const slot = slots.get(stream)
     if (slot !== undefined) {
-      if (slot.state === "live") failSlot(slot, error)
+      // The sender repeats lines for a parked stream later, but a rejoining one could wait for this line for ever.
+      if (slot.state === "live" || slot.state === "rejoining") failSlot(slot, error)
       else parkedFramesDropped++
     } else if (cancelled.has(stream)) dropCancelledFrame(stream)
     else if (!endedByName.has(stream)) {
@@ -870,7 +884,7 @@ export function createStreamMultiplexer<T>(
     const { notice, epoch } = line
     if (notice !== undefined) return notice.kind === "expired" && notice.requested !== lane.sequence
     return line.sequence > lane.sequence + 1 ||
-      (epoch !== undefined && epoch === staleEpoch && epoch !== lane.epoch)
+      (epoch !== undefined && epoch === staleEpoch && lane.epoch !== undefined && epoch !== lane.epoch)
   }
 
   function processLines(
@@ -890,6 +904,7 @@ export function createStreamMultiplexer<T>(
       if (!final) {
         line.enqueue(bytes!)
         queuedInput = bytes!.byteLength > 0
+        if (queuedInput) heard = true
       }
       while (!closed && !finished) {
         if (stashed) stashed = false
@@ -955,7 +970,7 @@ export function createStreamMultiplexer<T>(
             stashed = !onStreamError && value <= slotByteLimit && value <= byteLimit
             throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
           }
-          const payload = payloadOf(lane, line, lineBytes, valueByteLimit)
+          const payload = part === undefined ? line.data : payloadOf(lane, line, lineBytes, valueByteLimit)
           if (payload === HELD) held = true
           else {
             parsing = true
@@ -1015,10 +1030,10 @@ export function createStreamMultiplexer<T>(
         }
 
         const heldBefore = lane.heldBytes
-        const knewEpoch = lane.epoch !== undefined
+        const newEpoch = epoch !== undefined && lane.epoch === undefined
         advance(lane, line, next)
-        if (!knewEpoch && lane.epoch !== undefined) lane.epoch = ownText(lane.epoch)
-        heldBytes += lane.heldBytes - heldBefore
+        if (newEpoch) lane.epoch = ownText(epoch)
+        if (part !== undefined) heldBytes += lane.heldBytes - heldBefore
         if (slot.state === "rejoining") {
           slot.state = "live"
           slot.staleEpoch = undefined
@@ -1115,18 +1130,29 @@ export function createStreamMultiplexer<T>(
     // The old connection is gone, and a request that brought a large value again went with it.
     resending = undefined
     rejoinBelow = Infinity
-    const total = queuedBytes + heldBytes
+    let total = queuedBytes + heldBytes
     const open: StreamSlot<T>[] = []
     for (const slot of slots.values()) {
       if (slot.state === "failed") continue
-      if (slot.state === "parked" && !(waiting.has(slot) && total <= rejoinLimit(slot) && rejoin(slot))) continue
+      if (slot.state === "parked") {
+        if (!waiting.has(slot) || total > rejoinLimit(slot) || !rejoin(slot)) continue
+        total += slot.needBytes
+      }
       slot.state = "live"
       slot.staleEpoch = undefined
-      open.push(slot)
+      // A stream that waits only for its last acknowledgements needs nothing more.
+      if (slot.lane.end === undefined) open.push(slot)
     }
     const rank = (slot: StreamSlot<T>) => PRIORITIES.indexOf(slot.priority ?? "normal")
-    const requests: StreamRequest[] = [...newCancels].map(stream => ({ type: "cancel", stream }))
-    newCancels.clear()
+    const requests: StreamRequest[] = []
+    for (const [stream, returned] of newCancels) {
+      if (returned && heard) newCancels.delete(stream)
+      else {
+        newCancels.set(stream, true)
+        requests.push({ type: "cancel", stream })
+      }
+    }
+    heard = false
     for (const slot of open.sort((a, b) => rank(a) - rank(b))) requests.push(openRequest(slot))
     return requests
   }
