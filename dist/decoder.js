@@ -2,7 +2,13 @@ export const CHAT_STREAM_MAX_FRAME_BYTES = 8 * 1024 * 1024;
 // Stateless single-shot UTF-8 decoder (fatal: true resets automatically per call).
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const INITIAL_PARTIAL_BUFFER_BYTES = 512;
-const BATCH_WINDOW_BYTES = 8192;
+const BATCH_WINDOW_BYTES = 16384;
+function copyBytes(chunk, offset = 0) {
+    const view = offset === 0 ? chunk : chunk.subarray(offset);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
+}
 function describeValueType(value) {
     if (value === null)
         return "null";
@@ -40,7 +46,7 @@ export class ChatNdjsonDecoder {
     nextChunk;
     nextDetached = false;
     pendingBytes = 0;
-    // Optimistic batch-decoded slice of complete lines within headChunk (capped at 8 KiB).
+    // Optimistic batch-decoded slice of complete lines within headChunk (capped at 16 KiB).
     batchText;
     batchCharPos = 0;
     batchIsAscii = false;
@@ -107,7 +113,7 @@ export class ChatNdjsonDecoder {
             return;
         if (!this.headDetached) {
             const off = this.headOffset;
-            this.headChunk = this.headChunk.slice(off);
+            this.headChunk = copyBytes(this.headChunk, off);
             this.headOffset = 0;
             if (this.batchText !== undefined) {
                 this.batchByteEnd -= off;
@@ -118,7 +124,7 @@ export class ChatNdjsonDecoder {
             this.headDetached = true;
         }
         if (this.nextChunk !== undefined && !this.nextDetached) {
-            this.nextChunk = this.nextChunk.slice();
+            this.nextChunk = copyBytes(this.nextChunk);
             this.nextDetached = true;
         }
     }
@@ -277,14 +283,17 @@ export class ChatNdjsonDecoder {
         }
     }
     /**
-     * When >= 2 complete lines reside inside `chunk` within a window of `min(8 KiB, maxFrameBytes)`,
+     * When >= 2 complete lines reside inside `chunk` within a window of `min(16 KiB, maxFrameBytes)`,
      * decode the slice in a single TextDecoder call. On invalid UTF-8 anywhere in the window,
      * remember `windowEnd + 1` and fall back to linear line-by-line decoding up to that boundary.
      */
     tryStartBatch(chunk, offset, len, firstNewline) {
         const windowLimit = this.maxFrameBytes < BATCH_WINDOW_BYTES ? this.maxFrameBytes : BATCH_WINDOW_BYTES;
         const searchLimit = offset + windowLimit;
-        const windowEnd = chunk.lastIndexOf(10, searchLimit < len ? searchLimit : len - 1);
+        if (firstNewline >= searchLimit)
+            return false;
+        const end = searchLimit < len ? searchLimit : len - 1;
+        const windowEnd = chunk[end] === 10 ? end : chunk.lastIndexOf(10, end);
         if (windowEnd <= firstNewline)
             return false;
         const span = windowEnd - offset;

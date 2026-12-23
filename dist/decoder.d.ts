@@ -51,7 +51,7 @@ export declare class ChatNdjsonDecoder {
     private drain;
     private drainEach;
     /**
-     * When >= 2 complete lines reside inside `chunk` within a window of `min(8 KiB, maxFrameBytes)`,
+     * When >= 2 complete lines reside inside `chunk` within a window of `min(16 KiB, maxFrameBytes)`,
      * decode the slice in a single TextDecoder call. On invalid UTF-8 anywhere in the window,
      * remember `windowEnd + 1` and fall back to linear line-by-line decoding up to that boundary.
      */

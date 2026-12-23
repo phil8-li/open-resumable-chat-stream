@@ -45,6 +45,13 @@ function isByteChunk(value: unknown): value is Uint8Array {
   )
 }
 
+function copyBytes(chunk: Uint8Array, offset = 0): Uint8Array {
+  const view = offset === 0 ? chunk : chunk.subarray(offset)
+  const copy = new Uint8Array(view.byteLength)
+  copy.set(view)
+  return copy
+}
+
 /** Break V8 SlicedString parent pointers so retained names never pin a decoded window. */
 function detachString(str: string): string {
   if (str.length < 13) return str
@@ -494,7 +501,7 @@ export class FrameScanner {
     }
     if (!this.headDetached) {
       const off = this.headOffset
-      this.headChunk = this.headChunk.slice(off)
+      this.headChunk = copyBytes(this.headChunk, off)
       this.headOffset = 0
       if (this.winText !== undefined) {
         this.winByteStart -= off
@@ -506,7 +513,7 @@ export class FrameScanner {
       this.headDetached = true
     }
     if (this.nextChunk !== undefined && !this.nextDetached) {
-      this.nextChunk = this.nextChunk.slice()
+      this.nextChunk = copyBytes(this.nextChunk)
       this.nextDetached = true
     }
   }
@@ -514,7 +521,9 @@ export class FrameScanner {
   private tryStartWindow(chunk: Uint8Array, offset: number, len: number, firstNewline: number): boolean {
     const windowLimit = this.maxFrameBytes < BATCH_WINDOW_BYTES ? this.maxFrameBytes : BATCH_WINDOW_BYTES
     const searchLimit = offset + windowLimit
-    const windowEnd = chunk.lastIndexOf(10, searchLimit < len ? searchLimit : len - 1)
+    if (firstNewline >= searchLimit) return false
+    const end = searchLimit < len ? searchLimit : len - 1
+    const windowEnd = chunk[end] === 10 ? end : chunk.lastIndexOf(10, end)
     if (windowEnd <= firstNewline) return false
     const span = windowEnd - offset
     let text: string

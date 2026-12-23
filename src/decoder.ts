@@ -34,7 +34,14 @@ export type ChatErrorCode =
   | "WRONG_STREAM"
 
 const INITIAL_PARTIAL_BUFFER_BYTES = 512
-const BATCH_WINDOW_BYTES = 8192
+const BATCH_WINDOW_BYTES = 16384
+
+function copyBytes(chunk: Uint8Array, offset = 0): Uint8Array {
+  const view = offset === 0 ? chunk : chunk.subarray(offset)
+  const copy = new Uint8Array(view.byteLength)
+  copy.set(view)
+  return copy
+}
 
 function describeValueType(value: unknown): string {
   if (value === null) return "null"
@@ -74,7 +81,7 @@ export class ChatNdjsonDecoder {
   private nextDetached = false
   private pendingBytes = 0
 
-  // Optimistic batch-decoded slice of complete lines within headChunk (capped at 8 KiB).
+  // Optimistic batch-decoded slice of complete lines within headChunk (capped at 16 KiB).
   private batchText: string | undefined
   private batchCharPos = 0
   private batchIsAscii = false
@@ -147,7 +154,7 @@ export class ChatNdjsonDecoder {
     if (this.headChunk === undefined) return
     if (!this.headDetached) {
       const off = this.headOffset
-      this.headChunk = this.headChunk.slice(off)
+      this.headChunk = copyBytes(this.headChunk, off)
       this.headOffset = 0
       if (this.batchText !== undefined) {
         this.batchByteEnd -= off
@@ -158,7 +165,7 @@ export class ChatNdjsonDecoder {
       this.headDetached = true
     }
     if (this.nextChunk !== undefined && !this.nextDetached) {
-      this.nextChunk = this.nextChunk.slice()
+      this.nextChunk = copyBytes(this.nextChunk)
       this.nextDetached = true
     }
   }
@@ -317,14 +324,16 @@ export class ChatNdjsonDecoder {
   }
 
   /**
-   * When >= 2 complete lines reside inside `chunk` within a window of `min(8 KiB, maxFrameBytes)`,
+   * When >= 2 complete lines reside inside `chunk` within a window of `min(16 KiB, maxFrameBytes)`,
    * decode the slice in a single TextDecoder call. On invalid UTF-8 anywhere in the window,
    * remember `windowEnd + 1` and fall back to linear line-by-line decoding up to that boundary.
    */
   private tryStartBatch(chunk: Uint8Array, offset: number, len: number, firstNewline: number): boolean {
     const windowLimit = this.maxFrameBytes < BATCH_WINDOW_BYTES ? this.maxFrameBytes : BATCH_WINDOW_BYTES
     const searchLimit = offset + windowLimit
-    const windowEnd = chunk.lastIndexOf(10, searchLimit < len ? searchLimit : len - 1)
+    if (firstNewline >= searchLimit) return false
+    const end = searchLimit < len ? searchLimit : len - 1
+    const windowEnd = chunk[end] === 10 ? end : chunk.lastIndexOf(10, end)
     if (windowEnd <= firstNewline) return false
     const span = windowEnd - offset
     let text: string
