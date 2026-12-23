@@ -52,6 +52,9 @@ export type StreamSession<T> = {
   close: () => void
 }
 
+/** A longer timer would fire at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1
+
 const PRIORITIES: ReadonlySet<string> = new Set<Priority>(["interactive", "normal", "background"])
 
 type Waiter<T> = { resolve: (result: IteratorResult<MultiplexedDelivery<T>>) => void; reject: (error: unknown) => void }
@@ -84,7 +87,7 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
   const limit = (name: "idleTimeoutMs" | "connectTimeoutMs" | "closeTimeoutMs", fallback: number) => {
     const value = options[name] ?? fallback
     if (typeof value !== "number" || !(value > 0)) throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS")
-    return Math.min(value, 2 ** 31 - 1) // a longer timer would fire at once
+    return Math.min(value, MAX_TIMER_MS)
   }
   const idleTimeoutMs = limit("idleTimeoutMs", 45_000)
   const connectTimeoutMs = limit("connectTimeoutMs", 15_000)
@@ -431,7 +434,7 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
     try {
       await pending(retry.wait
         ? retry.wait(delayMs, stop.signal)
-        : new Promise<void>(resolve => { timer = setTimeout(resolve, delayMs) }))
+        : new Promise<void>(resolve => { timer = setTimeout(resolve, Math.min(delayMs, MAX_TIMER_MS)) }))
     } finally {
       clearTimeout(timer)
       stop.abort()

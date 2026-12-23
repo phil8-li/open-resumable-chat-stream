@@ -36,7 +36,8 @@ export function createRetry(options = {}) {
                 planned = Math.max(planned, after + random() * firstLimit);
             }
             // Timers drop the fraction, so 0.5 and 1.5 both wait 1 ms and that millisecond gets twice the clients.
-            planned = Math.ceil(planned);
+            // A longer timer than this fires at once, and "Retry-After" can ask for it.
+            planned = Math.min(Math.ceil(planned), 2 ** 31 - 1);
             return planned;
         },
         progress(newFrame) {

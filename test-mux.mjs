@@ -1041,6 +1041,18 @@ test('session: retry gives up, protocol errors do not retry, and a later stream 
   await assert.rejects(wrong.open({ stream: 'a', afterSequence: 0 }).next(), { code: 'INVALID_OPTIONS' })
 })
 
+test('session: a delay longer than a timer can hold waits, and does not become a storm of connects', timed, async () => {
+  let connects = 0
+  const session = createStreamSession({
+    connect() { connects++; throw new Error('down') }, parse: v => v, retry: { next: () => 2 ** 31 + 5, progress() {} },
+  })
+  const pull = session.open({ stream: 'a', afterSequence: 0 }).next()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(connects, 1)
+  session.close()
+  assert.equal((await pull).done, true)
+})
+
 test('session: silence, a hanging connect, a hanging close and a failed send all lead to a new connection', timed, async () => {
   const lines = numbered('a', 3)
   const never = new Promise(() => {})

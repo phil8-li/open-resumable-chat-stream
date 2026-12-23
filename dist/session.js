@@ -2,6 +2,8 @@ import { ChatProtocolError } from "./decoder.js";
 import { createStreamMultiplexer, } from "./multiplexer.js";
 import { classifyStreamError, StreamInterruptedError } from "./sequence.js";
 import { checkpointCursor } from "./wire.js";
+/** A longer timer would fire at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const PRIORITIES = new Set(["interactive", "normal", "background"]);
 /**
  * Many independent iterators over one connection. The session owns the connection: it opens it for the first
@@ -16,7 +18,7 @@ export function createStreamSession(options) {
         const value = options[name] ?? fallback;
         if (typeof value !== "number" || !(value > 0))
             throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS");
-        return Math.min(value, 2 ** 31 - 1); // a longer timer would fire at once
+        return Math.min(value, MAX_TIMER_MS);
     };
     const idleTimeoutMs = limit("idleTimeoutMs", 45_000);
     const connectTimeoutMs = limit("connectTimeoutMs", 15_000);
@@ -403,7 +405,7 @@ export function createStreamSession(options) {
         try {
             await pending(retry.wait
                 ? retry.wait(delayMs, stop.signal)
-                : new Promise(resolve => { timer = setTimeout(resolve, delayMs); }));
+                : new Promise(resolve => { timer = setTimeout(resolve, Math.min(delayMs, MAX_TIMER_MS)); }));
         }
         finally {
             clearTimeout(timer);

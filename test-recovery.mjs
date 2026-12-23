@@ -405,6 +405,7 @@ test("createRetry: growing full jitter, Retry-After, progress and a clock that i
   retry.progress(true)
   assert.deepEqual(steps(2), [20, 500])
   assert.equal(retry.next({ retryAfterMs: 90_000 }), 90_020)
+  assert.equal(createRetry({ random: () => 1 }).next({ retryAfterMs: 2 ** 31 - 1 }), 2 ** 31 - 1, "a longer timer fires at once")
   assert.deepEqual([-1, NaN, Infinity, "5"].map(retryAfterMs => retry.next({ retryAfterMs })), [2000, 4000, 8000, 16_000])
 
   retry.progress(true)
