@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { getEventListeners } from 'node:events'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -508,6 +509,31 @@ test('acknowledged events do not survive a minor collection', () => {
   }
   // Each event needs about 400 bytes. The lowest round ignores what the engine itself allocates.
   assert.ok(Math.min(...retained) < 100, `${retained.map(Math.round)} bytes for each event`)
+})
+
+test('a full collection between two events does not throw away the compiled code of the multiplexer or a reader', { timeout: 120_000 }, () => {
+  // V8 drops the code when no object of a known shape is alive. Point shows that this engine still does it and says so.
+  const script = `
+    import { createStreamMultiplexer, readFrames } from ${JSON.stringify(new URL('./dist/index.js', import.meta.url).href)}
+    const text = new TextEncoder()
+    class Point { constructor(x) { this.x = x; this.y = x } }
+    function control() { let sum = 0; for (let i = 0; i < 200_000; i++) sum += new Point(i).y; return sum }
+    const collect = () => { for (let i = 0; i < 4; i++) gc() }
+    const block = (b, n) => text.encode(Array.from({ length: n }, (_, i) =>
+      '{"stream":"s","sequence":' + (b * n + i + 1) + ',"data":"some words"}\\n').join(''))
+    const mux = createStreamMultiplexer({ parse: v => v })
+    for (let b = 0; b < 12; b++) { mux.push(block(b, 20_000), d => { d.ack() }); control(); collect() }
+    async function* source() { for (let b = 0; b < 12; b++) { yield block(b, 20_000); collect() } }
+    let count = 0
+    for await (const { ack } of readFrames(source(), { cursor: { stream: 's', afterSequence: 0 }, parse: v => v })) { ack(); count++ }
+    console.log('frames ' + count)`
+  const child = spawnSync(process.execPath, ['--expose-gc', '--trace-deopt', '--input-type=module', '-e', script], { encoding: 'utf8', maxBuffer: 2 ** 28 })
+  assert.equal(child.status, 0, child.stderr)
+  assert.match(child.stdout, /frames 240000/)
+  const dropped = {}
+  for (const [, name] of child.stdout.matchAll(/SharedFunctionInfo ([^>]+)>.*weak objects/g)) dropped[name] = (dropped[name] ?? 0) + 1
+  assert.ok(dropped.Point > 0, 'the control lost no code, so this test shows nothing')
+  for (const name of ['processLines', 'Entry', 'Delivery', 'take']) assert.ok((dropped[name] ?? 0) <= 1, JSON.stringify(dropped))
 })
 
 test('model: 3,000 schedules of 20 streams lose, repeat and reorder nothing within the memory limit', () => {

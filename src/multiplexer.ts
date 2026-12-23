@@ -169,6 +169,11 @@ const WAITING = 0, DELIVERED = 1, ACKED = 2
 
 /** One delivery and its place in the queue. The bookkeeping is private, so a host never sees it. */
 class Entry<T> implements MultiplexedDelivery<T> {
+  // V8 throws away compiled code when the last object of a shape that it knows is collected. Between two events
+  // every entry can be gone, so this one stays. Without it, each full collection cost several times the CPU after it.
+  static readonly #shape = new Entry("", makeFrame("", 1, undefined, undefined, undefined, ""), () => { throw new Error() },
+    createLane({ stream: "shape", afterSequence: 0 }), 0, 0)
+
   #sequence: number
   #cursor: number | undefined
   #epoch: string | undefined

@@ -162,6 +162,11 @@ const WAIT = Symbol("wait");
 class Delivery {
     frame;
     ack;
+    // V8 throws away compiled code when the last object of a shape that it knows is collected. When a reader ends,
+    // or all its frames are used, that is the case for these. So one of each stays alive, without any data.
+    static #shapes = [
+        [undefined, undefined], [1, undefined], [undefined, "e"], [1, "e"],
+    ].map(([cursor, epoch]) => new Delivery(frameOf({ sequence: 1, cursor, epoch, end: undefined }, "", ""), () => { throw new Error(); })).concat([createLane({ stream: "shape", afterSequence: 0 }), new FrameScanner()]);
     constructor(frame, ack) {
         this.frame = frame;
         this.ack = ack;

@@ -300,6 +300,14 @@ const PEEK = Symbol("peek")
 const WAIT = Symbol("wait")
 
 class Delivery<T> implements Required<FrameDelivery<T>> {
+  // V8 throws away compiled code when the last object of a shape that it knows is collected. When a reader ends,
+  // or all its frames are used, that is the case for these. So one of each stays alive, without any data.
+  static readonly #shapes = [
+    [undefined, undefined], [1, undefined], [undefined, "e"], [1, "e"],
+  ].map(([cursor, epoch]) => new Delivery(
+    frameOf({ sequence: 1, cursor, epoch, end: undefined } as FrameScanner, "", ""), () => { throw new Error() },
+  )).concat([createLane({ stream: "shape", afterSequence: 0 }), new FrameScanner()] as never[])
+
   constructor(public frame: Frame<T>, public ack: (peek?: unknown) => Cursor) {}
 
   // A getter that asks the closure of `ack`, so a host that does not use it pays nothing.

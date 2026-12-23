@@ -29,6 +29,9 @@ class Entry {
     stream;
     frame;
     ack;
+    // V8 throws away compiled code when the last object of a shape that it knows is collected. Between two events
+    // every entry can be gone, so this one stays. Without it, each full collection cost several times the CPU after it.
+    static #shape = new Entry("", makeFrame("", 1, undefined, undefined, undefined, ""), () => { throw new Error(); }, createLane({ stream: "shape", afterSequence: 0 }), 0, 0);
     #sequence;
     #cursor;
     #epoch;
