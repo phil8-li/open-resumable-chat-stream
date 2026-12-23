@@ -16,7 +16,29 @@ export declare class FrameScanner {
     data: unknown;
     /** UTF-8 length of the current line, excluding LF. */
     bytes: number;
-    private readonly decoder;
+    private readonly maxFrameBytes;
+    private readonly maxPendingBytes;
+    private buffer;
+    private partialBytes;
+    private headChunk;
+    private headOffset;
+    private headDetached;
+    private nextChunk;
+    private nextDetached;
+    private pendingBytes;
+    private winText;
+    private winPos;
+    private winIsAscii;
+    private winPlain;
+    private winByteStart;
+    private winByteEnd;
+    private badBatchEnd;
+    private readonly names;
+    private lastEntry;
+    private lastEpoch;
+    private hasOptional;
+    private failed;
+    private _decodedBytes;
     constructor(maxFrameBytes?: number, maxPendingBytes?: number);
     get decodedBytes(): number;
     get bufferedBytes(): number;
@@ -26,6 +48,20 @@ export declare class FrameScanner {
      * the name on the bad line, or "", and the next call continues with the line after it.
      */
     next(final?: boolean): boolean;
+    private clearOptional;
+    private nextSlow;
     /** Copy unread input, so that the caller may reuse its buffer. */
     detach(): void;
+    private tryStartWindow;
+    private isWindowPlain;
+    private scanSingleLine;
+    private scanFastLine;
+    private decodeFallback;
+    private internStream;
+    private internEpoch;
+    private advanceHeadToNext;
+    private fail;
+    private appendSlice;
+    private decodeView;
+    private takePartial;
 }
