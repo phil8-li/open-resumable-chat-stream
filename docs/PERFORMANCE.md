@@ -63,7 +63,7 @@ Values of two runs are their mean. In all these runs, 0 events were missing and 
 | | 0.1.0 | 0.2.0 | n |
 | --- | --- | --- | --- |
 | 1,000 clients reconnect and each reads 1,024 events, CPU time | 669 ms with `replayAfter()` | 27 ms with `page()`, p95 40 ms | 30 |
-| One page of 10,000 events | 7.4 ms | 0.52 ms, p95 1.2 ms | 30 |
+| One page of 10,000 events, CPU time | 7.4 ms | 0.52 ms, p95 1.2 ms | 30 |
 | Bytes in front of a chat event that is ready, next to a 5.8 MB value | the whole value | 32,768 | 30 |
 | Memory of one idle stream in a sender | | 626 bytes | 1 |
 

@@ -14,7 +14,7 @@ Three states: **tested** by the test suite or a repeated check, **checked once**
 | Phones, background tabs, device sleep | not tested | |
 | Windows, Bun, Deno, edge runtimes | not tested | |
 | TypeScript 5.9 with `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `module: nodenext` | tested | The installed package |
-| CommonJS `require()` | not tested | The package has ES modules only |
+| CommonJS `require()` | checked once | Works in Node.js 22.24 and 24.24, which can load ES modules this way. The package has ES modules only. |
 
 ## Transports
 

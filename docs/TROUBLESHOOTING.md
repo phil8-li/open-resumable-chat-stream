@@ -31,6 +31,6 @@ const stream = readResumableFrames(connect, {
 | `INVALID_CHUNK` | The source gives strings, `ArrayBuffer` or SSE objects | `fromMessages`, `fromSse`, or encode the text. |
 | `INVALID_ACK` after a break | The event belongs to an old connection | Use `keepDeliveries`, and store `delivery.cursor`, not the result of a late `ack()`. |
 | `cursor` is missing in a copied delivery | It is a getter, and `{ ...delivery }` does not copy it | Read `delivery.cursor`. |
-| Installation works, but an import fails | `require()` of an old Node.js version, or an internal path | The package has ES modules only. Use a name from [API.md](API.md). |
+| Installation works, but an import fails | An old Node.js version, or an internal path | The package has ES modules only. Use an entry from [API.md](API.md). |
 
 Cannot find it? [All error codes](LIMITS.md#errors). For a bug report, `node stress.mjs --emit-repro <file>` shows how a small case with raw bytes looks; a failing test with [`createMemoryTransport`](API.md#transport) is even better.

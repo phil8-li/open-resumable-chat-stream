@@ -237,7 +237,8 @@ test("docs: links, headings, commands and files exist", () => {
 
 test("docs: the counts in site/entity.json are those of the package", () => {
   // The number of tests is what `npm test` prints; it is written by hand.
-  const { counts, softwareVersion } = JSON.parse(read("site/entity.json")), manifest = JSON.parse(read("package.json"))
+  const { counts, softwareVersion, installCommand } = JSON.parse(read("site/entity.json")), manifest = JSON.parse(read("package.json"))
+  assert.ok(read("README.md").includes(`\n${installCommand}\n`), "README.md and site/entity.json install the same commit")
   const [pack] = JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], { cwd: root, encoding: "utf8" }))
   assert.deepEqual(
     { version: softwareVersion, entryPoints: counts.entryPoints, runtimeExports: counts.runtimeExports, packedFiles: counts.packedFiles },

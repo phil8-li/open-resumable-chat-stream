@@ -34,6 +34,8 @@ node site/stage.mjs --out .site
 node site/serve.mjs --root .site --subpath /open-resumable-chat-stream/
 ```
 
+It prints the address. If port 4321 is in use, add `--port <number>`.
+
 ## Rules
 
 - A bug fix starts with a test that fails. Put it into the file for its subject: [which file tests what](docs/TESTING.md#which-file-tests-what). Do not change `test.mjs` and `test-robustness.mjs`.
