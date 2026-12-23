@@ -170,14 +170,17 @@ const WAITING = 0, DELIVERED = 1, ACKED = 2
 
 /** One delivery and its place in the queue. The bookkeeping is private, so a host never sees it. */
 class Entry<T> implements MultiplexedDelivery<T> {
-  declare ack: () => Cursor
   #sequence: number
   #cursor: number | undefined
   #epoch: string | undefined
   #bytes: number
   #state: number
 
-  constructor(readonly stream: string, readonly frame: Frame<T>, lane: Lane, bytes: number, state: number) {
+  // `ack` comes in as an argument on purpose. When a closure is stored into an entry that exists already, V8
+  // keeps every entry alive until the next full collection, which tripled the peak heap.
+  constructor(
+    readonly stream: string, readonly frame: Frame<T>, readonly ack: () => Cursor, lane: Lane, bytes: number, state: number,
+  ) {
     this.#sequence = lane.sequence
     this.#cursor = lane.cursor
     this.#epoch = lane.epoch
@@ -1069,11 +1072,11 @@ export function createStreamMultiplexer<T>(
         // A stream with undelivered events stays in order: its next events wait for drain() too.
         const direct = onFrame !== undefined && (!isolate || slot.unreadOffset === slot.qCount)
         const entryBytes = heldBefore + lineBytes
-        const entry = new Entry(
-          stream, makeFrame(stream, sequence, rawCursor, lane.epoch, end, parsed as T), lane, entryBytes, direct ? DELIVERED : WAITING,
-        )
         const target = slot
-        entry.ack = () => ackEntry(target, entry)
+        const entry: Entry<T> = new Entry(
+          stream, makeFrame(stream, sequence, rawCursor, lane.epoch, end, parsed as T), () => ackEntry(target, entry),
+          lane, entryBytes, direct ? DELIVERED : WAITING,
+        )
         enqueueSlot(slot, entry, entryBytes)
         slot.framesDelivered++
         totalFramesDelivered++

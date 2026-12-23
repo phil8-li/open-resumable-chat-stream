@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { getEventListeners } from 'node:events'
 import { test } from 'node:test'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 import { ChatProtocolError, createStreamMultiplexer, ReplayWindowExpiredError, StreamInterruptedError } from './dist/index.js'
 import * as laneRules from './dist/lane.js'
 import { FrameScanner } from './dist/scanner.js'
@@ -473,6 +475,25 @@ test('delivery.cursor is the checkpoint that ack() returns, and internals stay o
   })
   assert.equal(checked, 3)
   assert.deepEqual(mux.cursor('a'), { stream: 'a', afterSequence: 3, cursor: 7 })
+})
+
+test('acknowledged events do not survive a minor collection', () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc'), events = 20_000
+  const mux = createStreamMultiplexer({ parse: v => v })
+  const retained = []
+  for (let round = 0, sequence = 0; round < 5; round++) {
+    gc()
+    const before = process.memoryUsage().heapUsed
+    for (let i = 0; i < events; i += 1000) {
+      mux.push(join(Array.from({ length: 1000 }, () => line('a', ++sequence, 'some words of an answer'))), d => { d.ack() })
+      gc({ type: 'minor' })
+    }
+    gc({ type: 'minor' })
+    retained.push((process.memoryUsage().heapUsed - before) / events)
+  }
+  // Each event needs about 400 bytes. The lowest round ignores what the engine itself allocates.
+  assert.ok(Math.min(...retained) < 100, `${retained.map(Math.round)} bytes for each event`)
 })
 
 test('model: 3,000 schedules of 20 streams lose, repeat and reorder nothing within the memory limit', needsLane, () => {

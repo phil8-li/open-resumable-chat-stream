@@ -28,14 +28,18 @@ const WAITING = 0, DELIVERED = 1, ACKED = 2;
 class Entry {
     stream;
     frame;
+    ack;
     #sequence;
     #cursor;
     #epoch;
     #bytes;
     #state;
-    constructor(stream, frame, lane, bytes, state) {
+    // `ack` comes in as an argument on purpose. When a closure is stored into an entry that exists already, V8
+    // keeps every entry alive until the next full collection, which tripled the peak heap.
+    constructor(stream, frame, ack, lane, bytes, state) {
         this.stream = stream;
         this.frame = frame;
+        this.ack = ack;
         this.#sequence = lane.sequence;
         this.#cursor = lane.cursor;
         this.#epoch = lane.epoch;
@@ -838,9 +842,8 @@ export function createStreamMultiplexer(options) {
                 // A stream with undelivered events stays in order: its next events wait for drain() too.
                 const direct = onFrame !== undefined && (!isolate || slot.unreadOffset === slot.qCount);
                 const entryBytes = heldBefore + lineBytes;
-                const entry = new Entry(stream, makeFrame(stream, sequence, rawCursor, lane.epoch, end, parsed), lane, entryBytes, direct ? DELIVERED : WAITING);
                 const target = slot;
-                entry.ack = () => ackEntry(target, entry);
+                const entry = new Entry(stream, makeFrame(stream, sequence, rawCursor, lane.epoch, end, parsed), () => ackEntry(target, entry), lane, entryBytes, direct ? DELIVERED : WAITING);
                 enqueueSlot(slot, entry, entryBytes);
                 slot.framesDelivered++;
                 totalFramesDelivered++;
