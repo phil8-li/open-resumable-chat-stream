@@ -20,6 +20,21 @@ export class ReplayWindowExpiredError extends IncompleteChatStreamError {
         this.requestedAfterSequence = info.requestedAfterSequence;
         this.earliestSequence = info.earliestSequence;
         this.latestSequence = info.latestSequence;
+        if (info.reason !== undefined)
+            this.reason = info.reason;
+        if (info.epoch !== undefined)
+            this.epoch = info.epoch;
+    }
+}
+/** The connection ended early. Not a protocol error, so readers classify it as recoverable. */
+export class StreamInterruptedError extends Error {
+    code;
+    retryAfterMs;
+    constructor(message, code, retryAfterMs) {
+        super(message);
+        this.code = code;
+        this.retryAfterMs = retryAfterMs;
+        this.name = "StreamInterruptedError";
     }
 }
 /** Classify transport failures; application parser/consumer failures are never retried. */

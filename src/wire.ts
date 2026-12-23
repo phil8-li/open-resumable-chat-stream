@@ -1,4 +1,5 @@
 import { ChatProtocolError } from "./decoder.js"
+import type { StreamNotice } from "./protocol.js"
 import { createSequenceState } from "./sequence.js"
 
 const UTF8_ENCODER = new TextEncoder()
@@ -134,8 +135,32 @@ function tryDecodeCanonicalStringFrame(line: string, len: number): Frame<unknown
   return cursor === undefined ? { stream, sequence, data } : { stream, sequence, cursor, data }
 }
 
-export type Frame<T> = { stream: string; sequence: number; cursor?: number; data: T }
-export type Cursor = { stream: string; afterSequence: number; cursor?: number }
+export type StreamEnd = "completed" | "failed" | "cancelled"
+
+export type Frame<T> = {
+  stream: string
+  sequence: number
+  cursor?: number
+  /** Identity of the run that numbered this frame. Compared for equality only. */
+  epoch?: string
+  /** Present on the last frame of a stream. */
+  end?: StreamEnd
+  data: T
+}
+export type Cursor = { stream: string; afterSequence: number; cursor?: number; epoch?: string }
+
+/** Any line of the wire: an event, one part of a large event (`data` is JSON text), or a notice. */
+export type RawFrame = Frame<unknown> & { part?: number; parts?: number; notice?: StreamNotice }
+
+const EPOCH_RE = /^[A-Za-z0-9._:-]{1,64}$/
+
+export function isEpoch(value: unknown): value is string {
+  return typeof value === "string" && EPOCH_RE.test(value)
+}
+
+export function isStreamEnd(value: unknown): value is StreamEnd {
+  return value === "completed" || value === "failed" || value === "cancelled"
+}
 
 function hasPrototypeEnumerableKeys(): boolean {
   for (const _ in Object.prototype) return true
@@ -556,6 +581,49 @@ export function decodeFrameLine(line: string): Frame<unknown> {
   return value
 }
 
+/**
+ * Decode any line of the wire. A line with `data` follows `decodeFrameLine` exactly; an `epoch` or
+ * `end` of another shape is an unknown field and is ignored, as it always was.
+ */
+export function decodeWireLine(line: string): RawFrame {
+  try {
+    const { stream, sequence, cursor, epoch, end, data } = decodeFrameLine(line)
+    return {
+      stream, sequence, data,
+      ...(cursor !== undefined && { cursor }),
+      ...(isEpoch(epoch) && { epoch }),
+      ...(isStreamEnd(end) && { end }),
+    }
+  } catch (error) {
+    if (!(error instanceof ChatProtocolError) || error.code !== "INVALID_FRAME") throw error
+    const value = JSON.parse(line)
+    if (value && typeof value.stream === "string" && value.stream && !Object.hasOwn(value, "data")) {
+      const { stream, sequence, cursor, epoch, end, part, parts, text, notice, reason, requested, earliest, latest } = value
+      const position = (n: unknown, min: number) => Number.isSafeInteger(n) && (n as number) >= min
+      if (position(sequence, 1) && position(part, 1) && position(parts, 2) && part <= parts && typeof text === "string" &&
+          (part === parts || (cursor === undefined && end === undefined)) && (cursor === undefined || position(cursor, 1))) {
+        return {
+          stream, sequence, data: text, part, parts,
+          ...(cursor !== undefined && { cursor }),
+          ...(isEpoch(epoch) && { epoch }),
+          ...(isStreamEnd(end) && { end }),
+        }
+      }
+      if ((notice === "expired" || notice === "refused") && [requested, earliest, latest].every(n => position(n, 0))) {
+        return {
+          stream, sequence: 0, data: undefined,
+          notice: {
+            kind: notice, requested, earliest, latest,
+            ...((reason === "evicted" || reason === "ahead" || reason === "epoch") && { reason }),
+            ...(isEpoch(epoch) && { epoch }),
+          },
+        }
+      }
+    }
+    throw error
+  }
+}
+
 export function isBlankLine(line: string): boolean {
   const len = line.length
   if (len === 0) return true
@@ -571,13 +639,18 @@ export function checkpointCursor(initial: Cursor): Cursor {
     typeof initial.stream !== "string" ||
     !initial.stream ||
     !Number.isSafeInteger(initial.afterSequence) ||
-    initial.afterSequence < 0
+    initial.afterSequence < 0 ||
+    (initial.epoch !== undefined && !isEpoch(initial.epoch))
   ) {
     throw new ChatProtocolError("Invalid cursor", "INVALID_CURSOR")
   }
-  const { stream, afterSequence, cursor } = initial
+  const { stream, afterSequence, cursor, epoch } = initial
   createSequenceState({ lastSequence: afterSequence, lastCursor: cursor })
-  return cursor === undefined ? { stream, afterSequence } : { stream, afterSequence, cursor }
+  return {
+    stream, afterSequence,
+    ...(cursor !== undefined && { cursor }),
+    ...(epoch !== undefined && { epoch }),
+  }
 }
 
 export function serializeFrameLine<T>(frame: Frame<T>): string {
