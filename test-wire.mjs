@@ -236,6 +236,7 @@ function assertSameStep(a, b, label) {
   if (a.data !== b.data) assert.deepEqual(a.data, b.data, `${label}: data`)
 }
 
+/** An array inside `chunks` holds two chunks that both wait before the first read. */
 function compareLockstep(chunks, label, maxBytes) {
   const oracle = new OracleScanner(maxBytes)
   const dec = new DecoderScanner(maxBytes)
@@ -284,16 +285,18 @@ function compareLockstep(chunks, label, maxBytes) {
       assertSameStep(fast, oracle, `${label} (scanner)`)
     }
   }
-  for (const ch of chunks) {
-    oracle.enqueue(ch)
-    dec.enqueue(ch)
-    fast.enqueue(ch)
+  for (const group of chunks) {
+    for (const ch of Array.isArray(group) ? group : [group]) {
+      oracle.enqueue(ch)
+      dec.enqueue(ch)
+      fast.enqueue(ch)
+    }
     if (drain(false)) return
   }
   drain(true)
 }
 
-function runScannerSequence(ScannerCtor, chunks, maxBytes) {
+function runScannerSequence(ScannerCtor, chunks, maxBytes, pairs = false) {
   const sc = new ScannerCtor(maxBytes)
   const out = []
   const drain = (final) => {
@@ -322,7 +325,7 @@ function runScannerSequence(ScannerCtor, chunks, maxBytes) {
     }
     return false
   }
-  for (const ch of chunks) {
+  for (const [i, ch] of chunks.entries()) {
     try {
       sc.enqueue(ch)
     } catch (err) {
@@ -334,6 +337,7 @@ function runScannerSequence(ScannerCtor, chunks, maxBytes) {
       })
       return out
     }
+    if (pairs && i % 2 === 0) continue
     if (drain(false)) return out
   }
   drain(true)
@@ -533,9 +537,11 @@ test("scanner oracle: 20,000 seeded mutations match OracleScanner", () => {
       chunks.push(bytes.subarray(off, off + size))
       off += size
     }
-    const oracleOut = runScannerSequence(OracleScanner, chunks)
-    const fastOut = runScannerSequence(FrameScanner, chunks)
-    assert.deepEqual(fastOut, oracleOut, `mutation mismatch in block starting at ${start}`)
+    for (const pairs of [false, true]) {
+      const oracleOut = runScannerSequence(OracleScanner, chunks, undefined, pairs)
+      const fastOut = runScannerSequence(FrameScanner, chunks, undefined, pairs)
+      assert.deepEqual(fastOut, oracleOut, `mutation mismatch in block starting at ${start}, pairs ${pairs}`)
+    }
   }
 })
 
@@ -857,6 +863,19 @@ test("R20 detach() isolates unread bytes when the caller reuses a pooled read bu
 })
 
 // --- 4. Typed events (src/events.ts) ---
+
+test("scanner: the last line of a window is checked in its own chunk while another chunk waits", () => {
+  const object = (sequence) => `{"stream":"s","sequence":${sequence},"data":{"n":${sequence}}}\n`
+  // Another name on the last line: a predicted name would check the window one line earlier.
+  const text = (sequence, value) => `{"stream":"t","sequence":${sequence},"data":"${value}"}\n`
+  const next = [text(4, "short"), text(4, "tab\there"), text(4, "a longer line after it ".repeat(40))]
+  for (const last of [text(3, "plain"), text(3, "tab\there"), text(3, "back\\\\slash")]) {
+    for (const waiting of next) {
+      const first = object(1) + object(2) + last
+      compareLockstep([[ENC.encode(first), ENC.encode(waiting)]], JSON.stringify([last, waiting.slice(0, 60)]))
+    }
+  }
+})
 
 test("events: all 12 built-in types validate, reject missing/bad fields without leaking values, and pass unknown types through", () => {
   const validEvents = [

@@ -176,6 +176,8 @@ export class FrameScanner {
 
   // Active 8 KiB decoded window.
   private winText: string | undefined
+  /** The chunk that `winByteStart` counts in. The head moves on before the last line of a window is checked. */
+  private winChunk: Uint8Array | undefined
   private winPos = 0
   private winIsAscii = false
   // Lazy plain check per window: 0 = unchecked, 1 = plain (no backslash/ctrl), -1 = has escape/ctrl.
@@ -481,6 +483,7 @@ export class FrameScanner {
 
     this.data = undefined
     this.notice = undefined
+    this.winChunk = undefined
     return false
   }
 
@@ -506,6 +509,7 @@ export class FrameScanner {
       if (this.winText !== undefined) {
         this.winByteStart -= off
         this.winByteEnd -= off
+        this.winChunk = this.headChunk
       }
       if (this.badBatchEnd >= 0) {
         this.badBatchEnd = this.badBatchEnd > off ? this.badBatchEnd - off : -1
@@ -534,6 +538,7 @@ export class FrameScanner {
       return false
     }
     this.winText = text
+    this.winChunk = chunk
     this.winPos = 0
     this.winIsAscii = text.length === span
     this.winPlain = 0
@@ -545,7 +550,7 @@ export class FrameScanner {
   private isWindowPlain(text: string): boolean {
     let p = this.winPlain
     if (p !== 0) return p === 1
-    const chunk = this.headChunk
+    const chunk = this.winChunk
     if (chunk !== undefined) {
       p = text.indexOf("\\") < 0 && !hasCtrlBytes(chunk, this.winByteStart, this.winByteEnd) ? 1 : -1
     } else {

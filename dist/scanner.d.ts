@@ -27,6 +27,8 @@ export declare class FrameScanner {
     private nextDetached;
     private pendingBytes;
     private winText;
+    /** The chunk that `winByteStart` counts in. The head moves on before the last line of a window is checked. */
+    private winChunk;
     private winPos;
     private winIsAscii;
     private winPlain;
