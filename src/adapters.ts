@@ -1049,8 +1049,12 @@ export function fromSse(
               if (lineLen > 0) {
                 const len = lineLen
                 lineLen = 0
-                // Validate trailing bytes are well-formed UTF-8 before reporting truncation.
-                decodeLine(lineBuf.subarray(0, len))
+                // Bad bytes keep their own error. A cut inside a character is only a cut.
+                try {
+                  new TextDecoder("utf-8", { fatal: true }).decode(lineBuf.subarray(0, len), { stream: true })
+                } catch {
+                  throw new ChatProtocolError("The SSE stream returned invalid UTF-8.", "INVALID_UTF8")
+                }
                 throw new StreamInterruptedError("SSE stream ended mid-line.", "STREAM_INCOMPLETE")
               }
               if (dataLines.length > 0) {
@@ -1097,6 +1101,7 @@ function extractSequenceId(line: string): number | undefined {
  * Convert an NDJSON byte stream into Server-Sent Events bytes.
  * Each frame becomes one SSE event with `id:` set to its `sequence` when present.
  * Blank heartbeat lines become SSE comment lines (`:\n\n`).
+ * A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`).
  */
 export function toSse(
   source: AsyncIterable<Uint8Array>,
@@ -1171,9 +1176,16 @@ export function toSse(
             try {
               if (step.done) {
                 innerDone = true
-                decoder.finishEach((line) => {
-                  outQueue.push(formatLine(line))
-                })
+                // Only a line without its LF is left. If it is cut, it must not become a whole event: the
+                // reader would take it for a protocol error and not reconnect.
+                try {
+                  decoder.finishEach((line) => {
+                    if (!isBlankLine(line)) JSON.parse(line)
+                    outQueue.push(formatLine(line))
+                  })
+                } catch {
+                  throw new StreamInterruptedError("The source ended inside a frame.", "STREAM_INCOMPLETE")
+                }
                 if (outHead < outQueue.length) continue
                 closed = true
                 return { value: undefined, done: true }

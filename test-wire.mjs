@@ -1636,6 +1636,42 @@ test("adapters regression: fromSse rejects truncated events at EOF, preserves CR
   assert.deepEqual(crGot, [1])
 })
 
+test("adapters regression: a cut at any byte, also inside a character, is an interruption for toSse and fromSse", async () => {
+  const wire = Buffer.concat([1, 2].map((n) => encode({ stream: "s", sequence: n, data: `雨🌍${n}` })))
+  const first = wire.indexOf(10)
+  async function* cutAt(bytes, end) { yield bytes.subarray(0, end) }
+  const read = async (source) => {
+    const got = []
+    try {
+      for await (const { frame, ack } of readFrames(source, { cursor: { stream: "s", afterSequence: 0 }, parse: (v) => v })) {
+        got.push(frame.sequence)
+        ack()
+      }
+    } catch (error) {
+      return { got, code: error.code }
+    }
+    return { got }
+  }
+  for (let cut = 0; cut <= wire.length; cut++) {
+    // A whole last frame without its LF counts, as it does for the readers.
+    const whole = cut === 0 || cut === first || cut === first + 1 || cut >= wire.length - 1
+    const expected = { got: cut < first ? [] : cut < wire.length - 1 ? [1] : [1, 2], ...(!whole && { code: "STREAM_INCOMPLETE" }) }
+    assert.deepEqual(await read(fromSse(toSse(cutAt(wire, cut)))), expected, `NDJSON cut at ${cut}`)
+  }
+  const sse = Buffer.concat(await Array.fromAsync(toSse(cutAt(wire, wire.length))))
+  const event = sse.indexOf("\n\n") + 2
+  for (let cut = 0; cut <= sse.length; cut++) {
+    const whole = cut === 0 || cut === event || cut === sse.length
+    const expected = { got: cut < event ? [] : cut < sse.length ? [1] : [1, 2], ...(!whole && { code: "STREAM_INCOMPLETE" }) }
+    const { got, code } = await read(fromSse(cutAt(sse, cut)))
+    // A cut after "id: 1\n" leaves no data, so nothing of the event was there yet.
+    const idOnly = sse.subarray(cut < event ? 0 : event, cut).toString().match(/^id: \d\n$/)
+    assert.deepEqual({ got, ...(code && { code }) }, idOnly ? { got: expected.got } : expected, `SSE cut at ${cut}`)
+  }
+  const bad = Buffer.concat([Buffer.from('data: {"a":"'), Buffer.of(0xff)])
+  assert.equal((await read(fromSse(cutAt(bad, bad.length)))).code, "INVALID_UTF8")
+})
+
 test("adapters regression: fetchFrames bounds 410 notice reads, forwards abort without AbortSignal.any, and caps Retry-After", async () => {
   const wait = (ms, val) => new Promise((r) => setTimeout(r, ms, val))
   let mode = "410-open"
