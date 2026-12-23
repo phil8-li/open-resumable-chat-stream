@@ -18,7 +18,7 @@
 - Runtime dependencies: 0
 - Tests: 77/77 passing (`npm test`)
 - Subpath exports: 6 (`.`, `/decoder`, `/sequence`, `/replay`, `/multiplexer`) exposing 22 runtime symbols
-- Tarball size: 34 kB (17 files)
+- Tarball size: 34.7 kB (17 files)
 - Throughput (Node 24 in-memory fixture): 4.24M frames/s (5.79M frames/s in bench.mjs) decoder (16 KiB chunks), 1.66M frames/s (+55.6% throughput, -6.6% peak heap; 100 streams x 1,000 frames)
 
 ## Repository source docs

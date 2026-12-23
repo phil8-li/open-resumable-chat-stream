@@ -54,10 +54,22 @@ export type StreamMultiplexerOptions<T> = {
   /** Optional initial cursors to register upfront (e.g. when reconnecting). */
   cursors?: Iterable<Cursor>
   /**
-   * Optional per-stream error hook. When omitted (default), stream sequence/parse/queue
-   * errors fail the push call atomically. When provided, per-stream errors are isolated
-   * to that callback while other streams continue unaffected. Wire framing/JSON errors
-   * always fail closed.
+   * Optional per-stream error hook. When omitted (default):
+   * - Transient queue backpressure (`QUEUE_FRAME_LIMIT`, or `QUEUE_BYTE_LIMIT` where
+   *   `lineBytes <= maxQueuedBytesPerStream`) retains the blocked frame in a bounded
+   *   1-line stash ahead of unread decoder bytes; drain/ack (or cancel) the full stream
+   *   and call `push(new Uint8Array(0), onFrame)` (or push the next bytes / `finish()`)
+   *   to resume in wire order.
+   * - `PENDING_BYTE_LIMIT` / `PENDING_CHUNK_LIMIT` reject the chunk without modifying
+   *   buffered decoder state.
+   * - Non-backpressure per-stream errors (`STREAM_LIMIT`, `UNKNOWN_STREAM`, oversized
+   *   `QUEUE_BYTE_LIMIT`, sequence/parse errors) consume the offending line without
+   *   closing the multiplexer; reconnect/replay from committed `cursors()` if a multi-frame
+   *   batch failed mid-chunk, or supply `onStreamError` to isolate per-stream errors while
+   *   sibling streams continue unaffected.
+   * - Wire framing/JSON errors (`INVALID_UTF8`, `FRAME_BYTE_LIMIT`, `DECODER_FAILED`,
+   *   `INVALID_JSON`, `INVALID_FRAME`), `close()`, and mux-level `AbortSignal` aborts
+   *   always fail closed and release buffered decoder bytes immediately.
    */
   onStreamError?: (stream: string, error: Error) => void
   signal?: AbortSignal
@@ -187,6 +199,8 @@ export function createStreamMultiplexer<T>(
   }
 
   let decoder: ChatNdjsonDecoder | undefined = new ChatNdjsonDecoder(maxBytes, maxPendingBytes)
+  let deferredLine: string | undefined
+  let deferredLineBytes = 0
   let closedBytesDecoded = 0
   const slots = new Map<string, StreamSlot<T>>()
   let finished = false
@@ -203,6 +217,7 @@ export function createStreamMultiplexer<T>(
   let cancelledFramesDropped = 0
   let slotMutationEpoch = 0
   const cancelled = new Set<string>()
+  let detachMuxSignal: (() => void) | undefined
 
   function emit(type: MultiplexerDiagnosticEvent["type"], stream: string) {
     try { onDiagnostic?.({ type, stream }) } catch { /* observer only */ }
@@ -214,16 +229,33 @@ export function createStreamMultiplexer<T>(
   }
 
   function releaseDecoder(): void {
+    deferredLine = undefined
+    deferredLineBytes = 0
+    detachMuxSignal?.()
     if (decoder !== undefined) {
       closedBytesDecoded = decoder.decodedBytes
       decoder = undefined
     }
   }
 
+  function onMuxAbort(): void {
+    finished = true
+    slotMutationEpoch++
+    releaseDecoder()
+    for (const slot of slots.values()) releaseSlot(slot)
+  }
+
+  if (signal) {
+    signal.addEventListener("abort", onMuxAbort, { once: true })
+    detachMuxSignal = () => {
+      signal.removeEventListener("abort", onMuxAbort)
+      detachMuxSignal = undefined
+    }
+  }
+
   function checkSignal(): void {
     if (signal?.aborted) {
-      finished = true
-      releaseDecoder()
+      onMuxAbort()
       signal.throwIfAborted()
     }
   }
@@ -400,12 +432,22 @@ export function createStreamMultiplexer<T>(
 
     try {
       if (!final) activeDecoder.enqueue(bytes!)
-      let line: string | undefined
-      while (!closed && (line = activeDecoder.nextLine(final)) !== undefined) {
+      while (!closed && !finished && decoder === activeDecoder) {
+        let line: string | undefined
+        let lineBytes: number
+        if (deferredLine !== undefined) {
+          line = deferredLine
+          lineBytes = deferredLineBytes
+          deferredLine = undefined
+          deferredLineBytes = 0
+        } else {
+          line = activeDecoder.nextLine(final)
+          if (line === undefined) break
+          lineBytes = activeDecoder.lastLineBytes
+        }
         if (isBlankLine(line)) continue
         if (signal !== undefined) checkSignal()
         if (closed) break
-        const lineBytes = activeDecoder.lastLineBytes
         const raw = decodeFrameLine(line)
         const { stream, sequence, cursor: rawCursor, data } = raw
 
@@ -450,12 +492,20 @@ export function createStreamMultiplexer<T>(
           }
           if (slot) {
             if (slot.qCount >= maxQueuedFramesPerStream) {
+              if (!onStreamError) {
+                deferredLine = line
+                deferredLineBytes = lineBytes
+              }
               throw new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT")
             }
             if (
               maxQueuedBytesPerStream !== undefined &&
               slot.queuedBytes + lineBytes > maxQueuedBytesPerStream
             ) {
+              if (!onStreamError && lineBytes <= maxQueuedBytesPerStream) {
+                deferredLine = line
+                deferredLineBytes = lineBytes
+              }
               throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
             }
           } else if (maxQueuedBytesPerStream !== undefined && lineBytes > maxQueuedBytesPerStream) {
@@ -522,6 +572,8 @@ export function createStreamMultiplexer<T>(
                 onStreamError(stream, err)
                 continue
               }
+              deferredLine = line
+              deferredLineBytes = lineBytes
               throw err
             }
             if (
@@ -532,6 +584,10 @@ export function createStreamMultiplexer<T>(
               if (onStreamError) {
                 onStreamError(stream, err)
                 continue
+              }
+              if (lineBytes <= maxQueuedBytesPerStream) {
+                deferredLine = line
+                deferredLineBytes = lineBytes
               }
               throw err
             }
@@ -571,9 +627,11 @@ export function createStreamMultiplexer<T>(
           if (target.unreadOffset === target.qCount - 1) target.unreadOffset = target.qCount
           if (signal !== undefined) checkSignal()
           onFrame(delivery)
+          if (signal !== undefined) checkSignal()
         }
       }
 
+      if (signal !== undefined) checkSignal()
       if (final) {
         finished = true
         releaseDecoder()
@@ -686,7 +744,7 @@ export function createStreamMultiplexer<T>(
       framesDelivered: totalFramesDelivered,
       duplicatesSuppressed: totalDuplicatesSuppressed,
       bytesDecoded: decoder ? decoder.decodedBytes : closedBytesDecoded,
-      bufferedBytes: decoder ? decoder.bufferedBytes : 0,
+      bufferedBytes: (decoder ? decoder.bufferedBytes : 0) + deferredLineBytes,
       peakActiveStreams,
       queuedBytes,
       peakQueuedBytes,

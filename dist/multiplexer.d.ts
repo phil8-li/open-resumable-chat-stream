@@ -28,10 +28,22 @@ export type StreamMultiplexerOptions<T> = {
     /** Optional initial cursors to register upfront (e.g. when reconnecting). */
     cursors?: Iterable<Cursor>;
     /**
-     * Optional per-stream error hook. When omitted (default), stream sequence/parse/queue
-     * errors fail the push call atomically. When provided, per-stream errors are isolated
-     * to that callback while other streams continue unaffected. Wire framing/JSON errors
-     * always fail closed.
+     * Optional per-stream error hook. When omitted (default):
+     * - Transient queue backpressure (`QUEUE_FRAME_LIMIT`, or `QUEUE_BYTE_LIMIT` where
+     *   `lineBytes <= maxQueuedBytesPerStream`) retains the blocked frame in a bounded
+     *   1-line stash ahead of unread decoder bytes; drain/ack (or cancel) the full stream
+     *   and call `push(new Uint8Array(0), onFrame)` (or push the next bytes / `finish()`)
+     *   to resume in wire order.
+     * - `PENDING_BYTE_LIMIT` / `PENDING_CHUNK_LIMIT` reject the chunk without modifying
+     *   buffered decoder state.
+     * - Non-backpressure per-stream errors (`STREAM_LIMIT`, `UNKNOWN_STREAM`, oversized
+     *   `QUEUE_BYTE_LIMIT`, sequence/parse errors) consume the offending line without
+     *   closing the multiplexer; reconnect/replay from committed `cursors()` if a multi-frame
+     *   batch failed mid-chunk, or supply `onStreamError` to isolate per-stream errors while
+     *   sibling streams continue unaffected.
+     * - Wire framing/JSON errors (`INVALID_UTF8`, `FRAME_BYTE_LIMIT`, `DECODER_FAILED`,
+     *   `INVALID_JSON`, `INVALID_FRAME`), `close()`, and mux-level `AbortSignal` aborts
+     *   always fail closed and release buffered decoder bytes immediately.
      */
     onStreamError?: (stream: string, error: Error) => void;
     signal?: AbortSignal;

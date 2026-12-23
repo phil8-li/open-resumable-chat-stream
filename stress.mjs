@@ -2062,7 +2062,8 @@ export async function runScenario1M(seed = DEFAULT_SEED, mod = chatStream) {
 
 /**
  * Scenario E (`--challenge`): 100 concurrent resumable streams x 10,000 frames = 1,000,000 frames
- * with 10,000 concurrent reconnects (100 reconnects/stream, mid-frame UTF-8 cuts, overlap replays).
+ * with 10,000 total reconnects (100 serial reconnects per stream across 100 concurrent streams,
+ * mid-frame UTF-8 cuts, and overlap replays).
  */
 export async function runScenarioConcurrent1M(seed = DEFAULT_SEED, mod = chatStream) {
   maybeGc()
@@ -2172,8 +2173,10 @@ export async function runScenarioConcurrent1M(seed = DEFAULT_SEED, mod = chatStr
 }
 
 /**
- * Scenario F (`--challenge`): Local 100ms RTT catch-up benchmark (100-frame backlog
- * over loopback HTTP at fixed 100ms RTT, target p95 <= 1000ms).
+ * Scenario F (`--challenge`): Local 100 ms RTT catch-up benchmark (100-frame backlog
+ * over loopback HTTP, target p95 <= 1,000 ms):
+ * - `singleWindowHttp`: single HTTP request with 100 ms injected server-side delay before streaming the backlog.
+ * - `pacedThreeChunkHttp`: single HTTP request with three 100 ms server-injected chunk delays (300 ms paced transfer, not 3 independent round trips).
  */
 export async function runScenarioRtt100ms(
   { singleRounds = 100, multiRounds = 20, warmup = 2 } = {},
@@ -2281,11 +2284,13 @@ export async function runScenarioRtt100ms(
       targetP95Ms: 1000,
       warmup,
       singleWindowHttp: {
+        description: "Single loopback HTTP request with 100 ms injected server-side RTT delay before streaming the 100-frame backlog",
         catchupMs: singleSummary,
         firstFrameRecoveryMs: summarizeLatency(singleFirst),
         meetsTarget: singleSummary.p95Ms <= 1000,
       },
-      multiWindow3RttHttp: {
+      pacedThreeChunkHttp: {
+        description: "Single loopback HTTP request with three 100 ms server-injected chunk delays (300 ms paced delivery, not 3 measured round trips)",
         catchupMs: multiSummary,
         meetsTarget: multiSummary.p95Ms <= 1000,
       },
@@ -2387,10 +2392,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         `  Scenario D (1M): ${d.totalFrames.toLocaleString()} frames in ${d.elapsedMs}ms (${d.framesPerSec.toLocaleString()} f/s) | reconnects=${d.reconnects} dupSup=${d.duplicatesSuppressed} | replayCaps=${d.replayFrameCap.peakFrames}/${d.replayFrameCap.maxFrames} frames, ${d.replayByteCap.peakBytes}/${d.replayByteCap.maxBytes}B | heapGrowth=${d.memory.heapGrowthAfterGcMiB}MiB maxRSS=${d.memory.maxRssMiB}MiB`,
       )
       console.log(
-        `  Scenario E (100 concurrent x 10k): ${e.totalFrames.toLocaleString()} frames / ${e.totalReconnects.toLocaleString()} reconnects in ${e.totalWallMs}ms (${e.framesPerSec.toLocaleString()} f/s) | missing=0 dup=0 | heapGrowth=${e.memory.heapGrowthAfterGcMiB}MiB`,
+        `  Scenario E (100 concurrent x 10k): ${e.totalFrames.toLocaleString()} frames / ${e.totalReconnects.toLocaleString()} total reconnects (100/stream) in ${e.totalWallMs}ms (${e.framesPerSec.toLocaleString()} f/s) | missing=0 dup=0 | heapGrowth=${e.memory.heapGrowthAfterGcMiB}MiB`,
       )
       console.log(
-        `  Scenario F (100ms RTT catch-up): single-window n=${f.singleWindowHttp.catchupMs.n} p50=${f.singleWindowHttp.catchupMs.p50Ms}ms p95=${f.singleWindowHttp.catchupMs.p95Ms}ms p99=${f.singleWindowHttp.catchupMs.p99Ms}ms max=${f.singleWindowHttp.catchupMs.maxMs}ms | 3-RTT n=${f.multiWindow3RttHttp.catchupMs.n} p50=${f.multiWindow3RttHttp.catchupMs.p50Ms}ms p95=${f.multiWindow3RttHttp.catchupMs.p95Ms}ms max=${f.multiWindow3RttHttp.catchupMs.maxMs}ms`,
+        `  Scenario F (100ms RTT catch-up): single-window n=${f.singleWindowHttp.catchupMs.n} p50=${f.singleWindowHttp.catchupMs.p50Ms}ms p95=${f.singleWindowHttp.catchupMs.p95Ms}ms p99=${f.singleWindowHttp.catchupMs.p99Ms}ms max=${f.singleWindowHttp.catchupMs.maxMs}ms | 3x100ms paced chunks n=${f.pacedThreeChunkHttp.catchupMs.n} p50=${f.pacedThreeChunkHttp.catchupMs.p50Ms}ms p95=${f.pacedThreeChunkHttp.catchupMs.p95Ms}ms max=${f.pacedThreeChunkHttp.catchupMs.maxMs}ms`,
       )
     }
   }

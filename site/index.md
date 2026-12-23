@@ -12,7 +12,7 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 
 ## Verified facts
 
-- **Runtime dependencies**: 0 (TypeScript dev-only; 34 kB packed tarball across 17 files)
+- **Runtime dependencies**: 0 (TypeScript dev-only; 34.7 kB packed tarball across 17 files)
 - **Automated tests**: 77/77 passing in `test.mjs` (split UTF-8, ordered replay, crash-before-ack, backpressure, abort, live HTTP replay, 50,000-frame eviction, 100-stream multiplexing, 200,000-frame reconnect stress)
 - **Measured throughput** (Linux x86_64, Node v24.23.0 isolated ABBA alternating suite (bench-compare.mjs, n=11, warmup=2)):
   - `ChatNdjsonDecoder` (16 KiB chunks): 4.24M frames/s (5.79M frames/s in bench.mjs)

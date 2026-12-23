@@ -43,6 +43,8 @@ export function createStreamMultiplexer(options) {
         throw new ChatProtocolError("Invalid per-stream byte queue limit", "INVALID_OPTIONS");
     }
     let decoder = new ChatNdjsonDecoder(maxBytes, maxPendingBytes);
+    let deferredLine;
+    let deferredLineBytes = 0;
     let closedBytesDecoded = 0;
     const slots = new Map();
     let finished = false;
@@ -59,6 +61,7 @@ export function createStreamMultiplexer(options) {
     let cancelledFramesDropped = 0;
     let slotMutationEpoch = 0;
     const cancelled = new Set();
+    let detachMuxSignal;
     function emit(type, stream) {
         try {
             onDiagnostic?.({ type, stream });
@@ -70,15 +73,31 @@ export function createStreamMultiplexer(options) {
         emit("cancelled_frame_dropped", stream);
     }
     function releaseDecoder() {
+        deferredLine = undefined;
+        deferredLineBytes = 0;
+        detachMuxSignal?.();
         if (decoder !== undefined) {
             closedBytesDecoded = decoder.decodedBytes;
             decoder = undefined;
         }
     }
+    function onMuxAbort() {
+        finished = true;
+        slotMutationEpoch++;
+        releaseDecoder();
+        for (const slot of slots.values())
+            releaseSlot(slot);
+    }
+    if (signal) {
+        signal.addEventListener("abort", onMuxAbort, { once: true });
+        detachMuxSignal = () => {
+            signal.removeEventListener("abort", onMuxAbort);
+            detachMuxSignal = undefined;
+        };
+    }
     function checkSignal() {
         if (signal?.aborted) {
-            finished = true;
-            releaseDecoder();
+            onMuxAbort();
             signal.throwIfAborted();
         }
     }
@@ -252,15 +271,27 @@ export function createStreamMultiplexer(options) {
         try {
             if (!final)
                 activeDecoder.enqueue(bytes);
-            let line;
-            while (!closed && (line = activeDecoder.nextLine(final)) !== undefined) {
+            while (!closed && !finished && decoder === activeDecoder) {
+                let line;
+                let lineBytes;
+                if (deferredLine !== undefined) {
+                    line = deferredLine;
+                    lineBytes = deferredLineBytes;
+                    deferredLine = undefined;
+                    deferredLineBytes = 0;
+                }
+                else {
+                    line = activeDecoder.nextLine(final);
+                    if (line === undefined)
+                        break;
+                    lineBytes = activeDecoder.lastLineBytes;
+                }
                 if (isBlankLine(line))
                     continue;
                 if (signal !== undefined)
                     checkSignal();
                 if (closed)
                     break;
-                const lineBytes = activeDecoder.lastLineBytes;
                 const raw = decodeFrameLine(line);
                 const { stream, sequence, cursor: rawCursor, data } = raw;
                 let slot = slots.get(stream);
@@ -303,10 +334,18 @@ export function createStreamMultiplexer(options) {
                     }
                     if (slot) {
                         if (slot.qCount >= maxQueuedFramesPerStream) {
+                            if (!onStreamError) {
+                                deferredLine = line;
+                                deferredLineBytes = lineBytes;
+                            }
                             throw new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT");
                         }
                         if (maxQueuedBytesPerStream !== undefined &&
                             slot.queuedBytes + lineBytes > maxQueuedBytesPerStream) {
+                            if (!onStreamError && lineBytes <= maxQueuedBytesPerStream) {
+                                deferredLine = line;
+                                deferredLineBytes = lineBytes;
+                            }
                             throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT");
                         }
                     }
@@ -378,6 +417,8 @@ export function createStreamMultiplexer(options) {
                                 onStreamError(stream, err);
                                 continue;
                             }
+                            deferredLine = line;
+                            deferredLineBytes = lineBytes;
                             throw err;
                         }
                         if (maxQueuedBytesPerStream !== undefined &&
@@ -386,6 +427,10 @@ export function createStreamMultiplexer(options) {
                             if (onStreamError) {
                                 onStreamError(stream, err);
                                 continue;
+                            }
+                            if (lineBytes <= maxQueuedBytesPerStream) {
+                                deferredLine = line;
+                                deferredLineBytes = lineBytes;
                             }
                             throw err;
                         }
@@ -422,8 +467,12 @@ export function createStreamMultiplexer(options) {
                     if (signal !== undefined)
                         checkSignal();
                     onFrame(delivery);
+                    if (signal !== undefined)
+                        checkSignal();
                 }
             }
+            if (signal !== undefined)
+                checkSignal();
             if (final) {
                 finished = true;
                 releaseDecoder();
@@ -537,7 +586,7 @@ export function createStreamMultiplexer(options) {
             framesDelivered: totalFramesDelivered,
             duplicatesSuppressed: totalDuplicatesSuppressed,
             bytesDecoded: decoder ? decoder.decodedBytes : closedBytesDecoded,
-            bufferedBytes: decoder ? decoder.bufferedBytes : 0,
+            bufferedBytes: (decoder ? decoder.bufferedBytes : 0) + deferredLineBytes,
             peakActiveStreams,
             queuedBytes,
             peakQueuedBytes,

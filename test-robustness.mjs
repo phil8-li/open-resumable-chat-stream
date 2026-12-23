@@ -480,7 +480,7 @@ test('multiplexer recovers cleanly after recoverable queue/pending/stream limit 
   assert.equal(mux1.finish(), 0)
   assert.throws(() => mux1.push(encode(line(3))), { code: 'READER_CLOSED' })
 
-  // 2. QUEUE_BYTE_LIMIT recovery (both queue full -> drain/ack and oversized frame rejection)
+  // 2. QUEUE_BYTE_LIMIT recovery (both transient queue full -> drain/ack+flush and oversized single-frame rejection)
   const mux2 = createStreamMultiplexer({
     parse: String,
     maxQueuedFramesPerStream: 4,
@@ -489,13 +489,16 @@ test('multiplexer recovers cleanly after recoverable queue/pending/stream limit 
   assert.equal(mux2.push(encode(line(1))), 1)
   assert.throws(() => mux2.push(encode(line(2))), { code: 'QUEUE_BYTE_LIMIT' })
   mux2.drain('a')[0].ack()
-  // Oversized single frame rejected without bricking subsequent valid frame
+  assert.equal(mux2.push(new Uint8Array(0)), 1) // flushes stashed line(2)
+  assert.equal(mux2.drain('a')[0].ack().afterSequence, 2)
+  // Oversized single frame (> maxQueuedBytesPerStream) is rejected and NOT stashed, so valid line(3) succeeds
   assert.throws(
-    () => mux2.push(encode({ stream: 'a', sequence: 2, cursor: 20, data: 'x'.repeat(300) })),
+    () => mux2.push(encode({ stream: 'a', sequence: 3, cursor: 30, data: 'x'.repeat(300) })),
     { code: 'QUEUE_BYTE_LIMIT' },
   )
-  assert.equal(mux2.push(encode(line(2))), 1)
-  assert.equal(mux2.drain('a')[0].ack().afterSequence, 2)
+  assert.equal(mux2.stats().bufferedBytes, 0)
+  assert.equal(mux2.push(encode(line(3))), 1)
+  assert.equal(mux2.drain('a')[0].ack().afterSequence, 3)
 
   // 3. PENDING_BYTE_LIMIT recovery on oversized chunk without corrupting decoder
   const mux3 = createStreamMultiplexer({ parse: String, maxPendingBytes: lineBytes + 16 })
@@ -722,41 +725,158 @@ test('createReplayBuffer default 1024 cap, dual frame/byte caps, caught-up vs ga
   assert.equal(tipResumed.stats().duplicatesSuppressed, 2)
 })
 
-test('multiplexer recovers after PENDING_CHUNK_LIMIT and mux-level abort is not swallowed by onStreamError', () => {
-  // 1. PENDING_CHUNK_LIMIT recovery via empty push flush after draining/acking full stream
-  const mux = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
-  // Chunk 1 has 3 lines: a1 delivered (fills a), a2 throws QUEUE_FRAME_LIMIT, leaving b1 unread in headChunk
+test('multiplexer recovers deterministically from multi-frame backpressure, split trailing frames, and idle/in-callback abort', () => {
+  // 1A. Complete-line batch [a#1, a#2, a#3]: drain+ack #1 then re-push #2 -> delivers #2, stashes #3, NO SEQUENCE_GAP!
+  const muxRepro = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
   assert.throws(
-    () => mux.push(encodeBatch([line(1, 'a'), line(2, 'a'), line(1, 'b')])),
+    () => muxRepro.push(encodeBatch([line(1, 'a'), line(2, 'a'), line(3, 'a')])),
     { code: 'QUEUE_FRAME_LIMIT' },
   )
-  assert.ok(mux.stats().bufferedBytes > 0)
-  // Chunk 2 occupies nextChunk while headChunk still has unread lines if we push another full-a line first
+  assert.ok(muxRepro.stats().bufferedBytes > 0)
+  assert.equal(muxRepro.drain('a')[0].ack().afterSequence, 1)
+  assert.throws(() => muxRepro.push(encode(line(2, 'a'))), { code: 'QUEUE_FRAME_LIMIT' })
+  assert.equal(muxRepro.drain('a')[0].ack().afterSequence, 2)
+  assert.equal(muxRepro.push(new Uint8Array(0)), 1) // delivers #3, suppresses re-pushed #2
+  assert.equal(muxRepro.drain('a')[0].ack().afterSequence, 3)
+  assert.equal(muxRepro.finish(), 0)
+  assert.equal(muxRepro.stats().bufferedBytes, 0)
+  assert.equal(muxRepro.stats().duplicatesSuppressed, 1)
+  assert.equal(muxRepro.cursor('a').afterSequence, 3)
+
+  // 1B. Multi-frame batch with split trailing frame [a#1, a#2, a#3, a#4_head] + a#4_tail -> 0 gaps, 0 dupes
+  const muxSplit = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
+  const f4Bytes = encode(line(4, 'a'))
+  const f4Split = Math.floor(f4Bytes.byteLength / 2)
+  assert.throws(
+    () => muxSplit.push(Buffer.concat([encodeBatch([line(1, 'a'), line(2, 'a'), line(3, 'a')]), f4Bytes.subarray(0, f4Split)])),
+    { code: 'QUEUE_FRAME_LIMIT' },
+  )
+  assert.equal(muxSplit.drain('a')[0].ack().afterSequence, 1)
+  assert.throws(() => muxSplit.push(new Uint8Array(0)), { code: 'QUEUE_FRAME_LIMIT' }) // delivers #2, stashes #3
+  assert.equal(muxSplit.drain('a')[0].ack().afterSequence, 2)
+  assert.throws(() => muxSplit.push(f4Bytes.subarray(f4Split)), { code: 'QUEUE_FRAME_LIMIT' }) // delivers #3, reassembles & stashes #4
+  assert.equal(muxSplit.drain('a')[0].ack().afterSequence, 3)
+  assert.equal(muxSplit.finish(), 1) // delivers #4 and releases decoder
+  assert.equal(muxSplit.drain('a')[0].ack().afterSequence, 4)
+  assert.equal(muxSplit.stats().bufferedBytes, 0)
+  assert.equal(muxSplit.stats().duplicatesSuppressed, 0)
+  assert.equal(muxSplit.cursor('a').afterSequence, 4)
+
+  // 1C. Multi-frame batch QUEUE_BYTE_LIMIT transient recovery + cancel-while-deferred drops stashed frame
+  const muxBytes = createStreamMultiplexer({
+    parse: String,
+    maxQueuedFramesPerStream: 4,
+    maxQueuedBytesPerStream: lineBytes + 10,
+  })
+  assert.throws(
+    () => muxBytes.push(encodeBatch([line(1, 'a'), line(2, 'a'), line(1, 'b')])),
+    { code: 'QUEUE_BYTE_LIMIT' },
+  )
+  assert.ok(muxBytes.stats().bufferedBytes > 0)
+  assert.equal(muxBytes.drain('a')[0].ack().afterSequence, 1)
+  assert.equal(muxBytes.push(new Uint8Array(0)), 2) // delivers a#2 and b#1 in exact wire order
+  assert.equal(muxBytes.drain('a')[0].ack().afterSequence, 2)
+  assert.equal(muxBytes.drain('b')[0].ack().afterSequence, 1)
+  assert.equal(muxBytes.stats().bufferedBytes, 0)
+
+  // Cancel stream while its frame is stashed in deferredLine -> drops stashed frame cleanly without stalling sibling
+  const muxCancelDeferred = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
+  assert.throws(
+    () => muxCancelDeferred.push(encodeBatch([line(1, 'a'), line(2, 'a'), line(1, 'b')])),
+    { code: 'QUEUE_FRAME_LIMIT' },
+  )
+  assert.equal(muxCancelDeferred.cancel('a'), true)
+  assert.equal(muxCancelDeferred.push(new Uint8Array(0)), 1)
+  assert.equal(muxCancelDeferred.drain('b')[0].ack().afterSequence, 1)
+  assert.equal(muxCancelDeferred.stats().cancelledFramesDropped, 1)
+  assert.equal(muxCancelDeferred.stats().bufferedBytes, 0)
+
+  // 2. PENDING_CHUNK_LIMIT recovery via empty push flush after draining/acking full stream
   const mux2 = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
+  // Chunk 1: a#1 delivered, a#2 stashed in deferredLine, a#3 & b#1 remain in headChunk
   assert.throws(
-    () => mux2.push(encodeBatch([line(1, 'a'), line(2, 'a'), line(2, 'a'), line(1, 'b')])),
+    () => mux2.push(encodeBatch([line(1, 'a'), line(2, 'a'), line(3, 'a'), line(1, 'b')])),
     { code: 'QUEUE_FRAME_LIMIT' },
   )
-  // Push chunk 2 -> fills nextChunk, then nextLine reads second line(2,'a') from headChunk -> throws QUEUE_FRAME_LIMIT while both slots are occupied!
+  // Push chunk 2 -> fills nextChunk, then deferred a#2 hits QUEUE_FRAME_LIMIT again while both chunk slots stay occupied!
   assert.throws(
     () => mux2.push(encode(line(1, 'c'))),
     { code: 'QUEUE_FRAME_LIMIT' },
   )
-  // Now both headChunk and nextChunk are occupied -> pushing chunk 3 hits PENDING_CHUNK_LIMIT without bricking mux2!
+  // Both headChunk and nextChunk are occupied -> chunk 3 hits PENDING_CHUNK_LIMIT without bricking mux2!
   assert.throws(
     () => mux2.push(encode(line(1, 'd'))),
     { code: 'PENDING_CHUNK_LIMIT' },
   )
-  // Drain/ack 'a', flush pending decoder chunks with empty Uint8Array, then push chunk 3!
+  // Drain/ack 'a' and step through deferred a#2 -> a#3 -> b#1 & c#1 cleanly with 0 gaps!
   mux2.drain('a')[0].ack()
-  assert.equal(mux2.push(new Uint8Array(0)), 2) // delivers b#1 and c#1!
+  assert.throws(() => mux2.push(new Uint8Array(0)), { code: 'QUEUE_FRAME_LIMIT' }) // delivers a#2, stashes a#3
+  assert.equal(mux2.drain('a')[0].ack().afterSequence, 2)
+  assert.equal(mux2.push(new Uint8Array(0)), 3) // delivers a#3, b#1, c#1!
+  assert.equal(mux2.drain('a')[0].ack().afterSequence, 3)
   assert.equal(mux2.drain('b')[0].ack().afterSequence, 1)
   assert.equal(mux2.drain('c')[0].ack().afterSequence, 1)
   assert.equal(mux2.push(encode(line(1, 'd'))), 1)
   assert.equal(mux2.drain('d')[0].ack().afterSequence, 1)
   assert.equal(mux2.stats().bufferedBytes, 0)
 
-  // 2. Mux-level abort inside parse() is NEVER swallowed by onStreamError and releases buffered bytes
+  // 3. Idle abort immediately releases buffered bytes and detaches listener without needing another push()
+  const acIdle = new AbortController()
+  const idleReason = new Error('mux aborted while idle')
+  const muxIdle = createStreamMultiplexer({ parse: String, signal: acIdle.signal })
+  assert.equal(getEventListeners(acIdle.signal, 'abort').length, 1)
+  assert.equal(muxIdle.push(encode(line(1, 'a')).subarray(0, 15)), 0)
+  assert.equal(muxIdle.stats().bufferedBytes, 15)
+  acIdle.abort(idleReason)
+  assert.equal(muxIdle.stats().bufferedBytes, 0)
+  assert.equal(muxIdle.stats().queuedBytes, 0)
+  assert.equal(getEventListeners(acIdle.signal, 'abort').length, 0)
+  assert.throws(() => muxIdle.push(encode(line(1, 'a'))), e => e === idleReason)
+
+  // 4A. In-callback (onFrame) abort after ack with trailing partial bytes throws signal.reason and leaves 0 buffered bytes
+  const acCb = new AbortController()
+  const cbReason = new Error('mux aborted inside onFrame')
+  const muxCb = createStreamMultiplexer({ parse: String, signal: acCb.signal })
+  const partial16 = encode(line(2, 'a')).subarray(0, 16)
+  assert.throws(
+    () => muxCb.push(Buffer.concat([encode(line(1, 'a')), partial16]), d => {
+      d.ack()
+      acCb.abort(cbReason)
+    }),
+    e => e === cbReason,
+  )
+  assert.equal(muxCb.cursor('a').afterSequence, 1)
+  assert.equal(muxCb.stats().bufferedBytes, 0)
+  assert.equal(muxCb.stats().queuedBytes, 0)
+  assert.equal(getEventListeners(acCb.signal, 'abort').length, 0)
+
+  // 4B. In-callback (onFrame) abort WITHOUT ack with trailing partial bytes releases queued & buffered bytes and invalidates delivery.ack()
+  const acUnacked = new AbortController()
+  const unackedReason = new Error('mux aborted before ack')
+  const muxUnacked = createStreamMultiplexer({ parse: String, signal: acUnacked.signal })
+  let staleDelivery
+  assert.throws(
+    () => muxUnacked.push(Buffer.concat([encode(line(1, 'a')), partial16]), d => {
+      staleDelivery = d
+      acUnacked.abort(unackedReason)
+    }),
+    e => e === unackedReason,
+  )
+  assert.equal(muxUnacked.cursor('a').afterSequence, 0)
+  assert.equal(muxUnacked.stats().bufferedBytes, 0)
+  assert.equal(muxUnacked.stats().queuedBytes, 0)
+  assert.throws(() => staleDelivery.ack(), e => e === unackedReason)
+
+  // 5. close() and finish() detach mux-level AbortSignal listener cleanly (0 leaks)
+  for (const op of ['close', 'finish']) {
+    const acClean = new AbortController()
+    const muxClean = createStreamMultiplexer({ parse: String, signal: acClean.signal })
+    assert.equal(getEventListeners(acClean.signal, 'abort').length, 1)
+    muxClean[op]()
+    assert.equal(getEventListeners(acClean.signal, 'abort').length, 0)
+  }
+
+  // 6. Mux-level abort inside parse() is NEVER swallowed by onStreamError and releases buffered bytes
   const ac = new AbortController()
   const abortReason = new Error('mux abort during parse')
   const streamErrors = []
@@ -774,6 +894,7 @@ test('multiplexer recovers after PENDING_CHUNK_LIMIT and mux-level abort is not 
   )
   assert.equal(streamErrors.length, 0)
   assert.equal(muxAbort.stats().bufferedBytes, 0)
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0)
 })
 
 test('wait mode exact maxQueuedBytes boundary waits and delivers while maxQueuedBytes + 1 fails immediately', timed, async () => {
