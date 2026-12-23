@@ -61,7 +61,7 @@
     "test:regression": "npm test",
     "test:integration": "npm run build && node example.mjs && node examples/browser-readable-stream.mjs && node examples/node-async-consumer.mjs && node examples/task-server.mjs --self-test && node examples/multi-agent.mjs && sh test-pack.sh",
     "test:compatibility": "npm run build && node --test --test-name-pattern=compat test-wire.mjs",
-    "test:performance": "npm run build && node bench.mjs",
+    "test:performance": "npm run build && node bench.mjs && node bench-isolation.mjs",
     "test:stress": "npm run stress",
     "test:soak": "npm run build && node --expose-gc stress.mjs --challenge",
     "stress": "npm run build && node stress.mjs",
@@ -71,7 +71,7 @@
   "devDependencies": {
     "typescript": "5.9.3"
   },
-  "description": "Resume NDJSON chat streams after a disconnect. A dependency-free TypeScript reader handles split UTF-8, skips replayed frames, and detects gaps.",
+  "description": "Carry the events of long AI tasks over any byte stream and continue after every break. Dependency-free TypeScript for servers and browsers.",
   "keywords": [
     "ndjson",
     "typescript",
