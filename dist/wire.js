@@ -123,9 +123,33 @@ function tryDecodeCanonicalStringFrame(line, len) {
         return undefined;
     return cursor === undefined ? { stream, sequence, data } : { stream, sequence, cursor, data };
 }
-const EPOCH_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+const EPOCH_CHAR = new Uint8Array(128);
+for (let c = 48; c <= 57; c++)
+    EPOCH_CHAR[c] = 1; // 0-9
+for (let c = 65; c <= 90; c++)
+    EPOCH_CHAR[c] = 1; // A-Z
+for (let c = 97; c <= 122; c++)
+    EPOCH_CHAR[c] = 1; // a-z
+EPOCH_CHAR[45] = 1; // -
+EPOCH_CHAR[46] = 1; // .
+EPOCH_CHAR[58] = 1; // :
+EPOCH_CHAR[95] = 1; // _
+let cachedValidEpoch = "";
 export function isEpoch(value) {
-    return typeof value === "string" && EPOCH_RE.test(value);
+    if (typeof value !== "string")
+        return false;
+    const len = value.length;
+    if (len === 0 || len > 64)
+        return false;
+    if (value === cachedValidEpoch)
+        return true;
+    for (let i = 0; i < len; i++) {
+        const c = value.charCodeAt(i);
+        if (c >= 128 || EPOCH_CHAR[c] === 0)
+            return false;
+    }
+    cachedValidEpoch = len < 13 ? value : JSON.parse(`"${value}"`);
+    return true;
 }
 export function isStreamEnd(value) {
     return value === "completed" || value === "failed" || value === "cancelled";
@@ -340,7 +364,7 @@ function getStreamPrefixBytes(stream) {
     }
     return exact;
 }
-function writePrimitiveFrameInto(buf, pos, prefixBytes, sequence, cursor, data) {
+function writePrimitiveFrameInto(buf, pos, prefixBytes, sequence, cursor, data, epoch, end) {
     buf.set(prefixBytes, pos);
     pos += prefixBytes.byteLength;
     pos = writeUintAscii(buf, pos, sequence);
@@ -357,6 +381,34 @@ function writePrimitiveFrameInto(buf, pos, prefixBytes, sequence, cursor, data) 
         buf[pos++] = 34;
         buf[pos++] = 58;
         pos = writeUintAscii(buf, pos, cursor);
+    }
+    if (epoch !== undefined) {
+        // ,"epoch":"
+        buf[pos++] = 44;
+        buf[pos++] = 34;
+        buf[pos++] = 101;
+        buf[pos++] = 112;
+        buf[pos++] = 111;
+        buf[pos++] = 99;
+        buf[pos++] = 104;
+        buf[pos++] = 34;
+        buf[pos++] = 58;
+        buf[pos++] = 34;
+        pos = writeAsciiString(buf, pos, epoch);
+        buf[pos++] = 34;
+    }
+    if (end !== undefined) {
+        // ,"end":"
+        buf[pos++] = 44;
+        buf[pos++] = 34;
+        buf[pos++] = 101;
+        buf[pos++] = 110;
+        buf[pos++] = 100;
+        buf[pos++] = 34;
+        buf[pos++] = 58;
+        buf[pos++] = 34;
+        pos = writeAsciiString(buf, pos, end);
+        buf[pos++] = 34;
     }
     // ,"data":
     buf[pos++] = 44;
@@ -418,9 +470,10 @@ function writePrimitiveFrameInto(buf, pos, prefixBytes, sequence, cursor, data) 
     return pos;
 }
 /**
- * Inspect whether `frame` is a plain object with only own enumerable keys
- * `{ stream, sequence, data }` (returns 3) or `{ stream, sequence, cursor, data }` (returns 4),
- * or 0 when fallback to JSON.stringify is required. Never invokes getters.
+ * Inspect whether `frame` is a plain object with only own enumerable keys from
+ * `{ stream, sequence, data, cursor?, epoch?, end? }`. Returns a bitmask with bits
+ * 1=stream, 2=sequence, 4=data, 8=cursor, 16=epoch, 32=end, or 0 when fallback to
+ * JSON.stringify is required. Never invokes getters.
  */
 function inspectPlainFrameShape(frame) {
     const proto = Object.getPrototypeOf(frame);
@@ -439,6 +492,10 @@ function inspectPlainFrameShape(frame) {
             mask |= 4;
         else if (k === "cursor")
             mask |= 8;
+        else if (k === "epoch")
+            mask |= 16;
+        else if (k === "end")
+            mask |= 32;
         else
             return 0;
     }
@@ -448,13 +505,15 @@ function inspectPlainFrameShape(frame) {
         if (!Object.hasOwn(frame, "stream") ||
             !Object.hasOwn(frame, "sequence") ||
             !Object.hasOwn(frame, "data") ||
-            ((mask & 8) !== 0 && !Object.hasOwn(frame, "cursor"))) {
+            ((mask & 8) !== 0 && !Object.hasOwn(frame, "cursor")) ||
+            ((mask & 16) !== 0 && !Object.hasOwn(frame, "epoch")) ||
+            ((mask & 32) !== 0 && !Object.hasOwn(frame, "end"))) {
             return 0;
         }
     }
-    return (mask & 8) !== 0 ? 4 : 3;
+    return mask;
 }
-function serializePrimitiveFields(stream, sequence, cursor, data) {
+function serializePrimitiveFields(stream, sequence, cursor, data, epoch, end) {
     const streamPrefix = getStreamPrefixStr(stream);
     const dataJson = typeof data === "string"
         ? quoteJsonString(data)
@@ -469,15 +528,37 @@ function serializePrimitiveFields(stream, sequence, cursor, data) {
                 : data === false
                     ? "false"
                     : "null";
-    return cursor === undefined
-        ? `${streamPrefix}${sequence},"data":${dataJson}}`
-        : `${streamPrefix}${sequence},"cursor":${cursor},"data":${dataJson}}`;
+    if (epoch === undefined && end === undefined) {
+        return cursor === undefined
+            ? `${streamPrefix}${sequence},"data":${dataJson}}`
+            : `${streamPrefix}${sequence},"cursor":${cursor},"data":${dataJson}}`;
+    }
+    const curPart = cursor === undefined ? "" : `,"cursor":${cursor}`;
+    const epPart = epoch === undefined ? "" : `,"epoch":"${epoch}"`;
+    const endPart = end === undefined ? "" : `,"end":"${end}"`;
+    return `${streamPrefix}${sequence}${curPart}${epPart}${endPart},"data":${dataJson}}`;
 }
-function serializeObjectDataEnvelope(stream, sequence, cursor, data) {
+function serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end) {
     const prefixLen = getStreamPrefixStr(stream).length +
         countPositiveIntDigits(sequence) +
-        (cursor !== undefined ? 10 + countPositiveIntDigits(cursor) : 0);
-    const envelope = cursor === undefined ? { stream, sequence, data } : { stream, sequence, cursor, data };
+        (cursor !== undefined ? 10 + countPositiveIntDigits(cursor) : 0) +
+        (epoch !== undefined ? 11 + epoch.length : 0) +
+        (end !== undefined ? 9 + end.length : 0);
+    let envelope;
+    if (epoch === undefined && end === undefined) {
+        envelope = cursor === undefined ? { stream, sequence, data } : { stream, sequence, cursor, data };
+    }
+    else {
+        const obj = { stream, sequence };
+        if (cursor !== undefined)
+            obj.cursor = cursor;
+        if (epoch !== undefined)
+            obj.epoch = epoch;
+        if (end !== undefined)
+            obj.end = end;
+        obj.data = data;
+        envelope = obj;
+    }
     let json;
     try {
         json = JSON.stringify(envelope);
@@ -494,8 +575,8 @@ function serializeObjectDataEnvelope(stream, sequence, cursor, data) {
  * Internal fast path for pre-validated plain frames with object payloads
  * (used by `createReplayBuffer` to skip shape inspection while preserving `data.toJSON('data')`).
  */
-export function serializeValidatedObjectFrame(stream, sequence, cursor, data) {
-    return serializeObjectDataEnvelope(stream, sequence, cursor, data);
+export function serializeValidatedObjectFrame(stream, sequence, cursor, data, epoch, end) {
+    return serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end);
 }
 function serializeFallbackFrame(frame) {
     let json;
@@ -507,7 +588,11 @@ function serializeFallbackFrame(frame) {
     }
     if (typeof json !== "string")
         throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME");
-    decodeFrameLine(json);
+    const decoded = decodeFrameLine(json);
+    if ((decoded.epoch !== undefined && !isEpoch(decoded.epoch)) ||
+        (decoded.end !== undefined && !isStreamEnd(decoded.end))) {
+        throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME");
+    }
     return json;
 }
 export function decodeFrameLine(line) {
@@ -622,13 +707,17 @@ export function serializeFrameLine(frame) {
         // Read each property exactly once so mutating getters cannot bypass validation.
         const stream = frame.stream;
         const sequence = frame.sequence;
-        const cursor = shape === 4 ? frame.cursor : undefined;
+        const cursor = (shape & 8) !== 0 ? frame.cursor : undefined;
+        const epoch = (shape & 16) !== 0 ? frame.epoch : undefined;
+        const end = (shape & 32) !== 0 ? frame.end : undefined;
         const data = frame.data;
         if (typeof stream !== "string" ||
             !stream ||
             !Number.isSafeInteger(sequence) ||
             sequence < 1 ||
             (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) ||
+            (epoch !== undefined && !isEpoch(epoch)) ||
+            (end !== undefined && !isStreamEnd(end)) ||
             data === undefined ||
             typeof data === "function" ||
             typeof data === "symbol" ||
@@ -636,10 +725,10 @@ export function serializeFrameLine(frame) {
             throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME");
         }
         if (data === null || typeof data !== "object") {
-            return serializePrimitiveFields(stream, sequence, cursor, data);
+            return serializePrimitiveFields(stream, sequence, cursor, data, epoch, end);
         }
         // Object data may define toJSON(key) expecting key === "data".
-        return serializeObjectDataEnvelope(stream, sequence, cursor, data);
+        return serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end);
     }
     return serializeFallbackFrame(frame);
 }
@@ -668,17 +757,18 @@ export function encodeLineUtf8(json) {
  * Internal fast path for pre-validated plain frames with JSON primitive payloads
  * (used by `createReplayBuffer` to avoid temporary frame objects and shape inspection).
  */
-export function encodeValidatedPrimitiveFrame(stream, sequence, cursor, data) {
+export function encodeValidatedPrimitiveFrame(stream, sequence, cursor, data, epoch, end) {
     if (stream.length <= DIRECT_STRING_MAX_CHARS &&
         (typeof data !== "string" || data.length <= DIRECT_STRING_MAX_CHARS)) {
         const prefixBytes = getStreamPrefixBytes(stream);
-        const worst = prefixBytes.byteLength + 64 + (typeof data === "string" ? data.length * 6 : 32);
+        const extra = (epoch !== undefined ? 11 + epoch.length : 0) + (end !== undefined ? 9 + end.length : 0);
+        const worst = prefixBytes.byteLength + 64 + extra + (typeof data === "string" ? data.length * 6 : 32);
         if (worst <= ENCODE_SCRATCH.byteLength) {
-            const pos = writePrimitiveFrameInto(ENCODE_SCRATCH, 0, prefixBytes, sequence, cursor, data);
+            const pos = writePrimitiveFrameInto(ENCODE_SCRATCH, 0, prefixBytes, sequence, cursor, data, epoch, end);
             return ENCODE_SCRATCH.slice(0, pos);
         }
     }
-    return encodeLineUtf8(serializePrimitiveFields(stream, sequence, cursor, data));
+    return encodeLineUtf8(serializePrimitiveFields(stream, sequence, cursor, data, epoch, end));
 }
 export function encode(frame) {
     if (!frame || typeof frame !== "object" || Array.isArray(frame)) {
@@ -689,13 +779,17 @@ export function encode(frame) {
         // Read each property exactly once so mutating getters cannot bypass validation.
         const stream = frame.stream;
         const sequence = frame.sequence;
-        const cursor = shape === 4 ? frame.cursor : undefined;
+        const cursor = (shape & 8) !== 0 ? frame.cursor : undefined;
+        const epoch = (shape & 16) !== 0 ? frame.epoch : undefined;
+        const end = (shape & 32) !== 0 ? frame.end : undefined;
         const data = frame.data;
         if (typeof stream !== "string" ||
             !stream ||
             !Number.isSafeInteger(sequence) ||
             sequence < 1 ||
             (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) ||
+            (epoch !== undefined && !isEpoch(epoch)) ||
+            (end !== undefined && !isStreamEnd(end)) ||
             data === undefined ||
             typeof data === "function" ||
             typeof data === "symbol" ||
@@ -703,9 +797,9 @@ export function encode(frame) {
             throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME");
         }
         if (data === null || typeof data !== "object") {
-            return encodeValidatedPrimitiveFrame(stream, sequence, cursor, data);
+            return encodeValidatedPrimitiveFrame(stream, sequence, cursor, data, epoch, end);
         }
-        return encodeLineUtf8(serializeObjectDataEnvelope(stream, sequence, cursor, data));
+        return encodeLineUtf8(serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end));
     }
     return encodeLineUtf8(serializeFallbackFrame(frame));
 }
@@ -772,13 +866,17 @@ export function encodeBatch(frames) {
         if (shape !== 0) {
             const stream = frame.stream;
             const sequence = frame.sequence;
-            const cursor = shape === 4 ? frame.cursor : undefined;
+            const cursor = (shape & 8) !== 0 ? frame.cursor : undefined;
+            const epoch = (shape & 16) !== 0 ? frame.epoch : undefined;
+            const end = (shape & 32) !== 0 ? frame.end : undefined;
             const data = frame.data;
             if (typeof stream !== "string" ||
                 !stream ||
                 !Number.isSafeInteger(sequence) ||
                 sequence < 1 ||
                 (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) ||
+                (epoch !== undefined && !isEpoch(epoch)) ||
+                (end !== undefined && !isStreamEnd(end)) ||
                 data === undefined ||
                 typeof data === "function" ||
                 typeof data === "symbol" ||
@@ -789,15 +887,17 @@ export function encodeBatch(frames) {
                 if (stream.length <= DIRECT_STRING_MAX_CHARS &&
                     (typeof data !== "string" || data.length <= DIRECT_STRING_MAX_CHARS)) {
                     const prefixBytes = getStreamPrefixBytes(stream);
-                    const worst = prefixBytes.byteLength + 64 + (typeof data === "string" ? data.length * 6 : 32);
+                    const extra = (epoch !== undefined ? 11 + epoch.length : 0) +
+                        (end !== undefined ? 9 + end.length : 0);
+                    const worst = prefixBytes.byteLength + 64 + extra + (typeof data === "string" ? data.length * 6 : 32);
                     ensureCapacity(worst);
-                    pos = writePrimitiveFrameInto(buf, pos, prefixBytes, sequence, cursor, data);
+                    pos = writePrimitiveFrameInto(buf, pos, prefixBytes, sequence, cursor, data, epoch, end);
                     return;
                 }
-                writeJsonLine(serializePrimitiveFields(stream, sequence, cursor, data));
+                writeJsonLine(serializePrimitiveFields(stream, sequence, cursor, data, epoch, end));
                 return;
             }
-            writeJsonLine(serializeObjectDataEnvelope(stream, sequence, cursor, data));
+            writeJsonLine(serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end));
             return;
         }
         writeJsonLine(serializeFallbackFrame(frame));
