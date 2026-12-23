@@ -14,6 +14,7 @@ const ENTITY = JSON.parse(fs.readFileSync(path.join(SITE, "entity.json"), "utf8"
 const CHECK_ONLY = process.argv.includes("--check");
 
 const BASE = ENTITY.url.replace(/\/+$/, "") + "/";
+const BLOB = `${ENTITY.codeRepository}/blob/main`;
 
 function escapeHtml(s) {
   return String(s)
@@ -233,11 +234,11 @@ ${rows}
         <div class="arch-grid">
           <article class="arch-card">
             <h3>Use ${escapeHtml(ENTITY.name)} when</h3>
-            <p>You stream LLM tokens, tool events, or chat messages over HTTP fetch or custom byte transports, want zero runtime dependencies, need strict split UTF-8 safety, explicit crash-before-ack cursor commits, O(1) bounded replay windows, or N-stream demultiplexing without surrendering auth or storage ownership.</p>
+            <p>You stream answers, tool events or the progress of long tasks, connections break or servers restart, several tasks share one connection, and you want to keep authorization, storage and transport in your own code.</p>
           </article>
           <article class="arch-card">
             <h3>Use another tool when</h3>
-            <p>You only need browser GET notifications with opaque Last-Event-ID (use built-in EventSource), need bidirectional low-latency binary RPC (use WebSockets or WebTransport), or need distributed durable message storage and consumer groups across servers (use Kafka, NATS, or Redis Streams).</p>
+            <p>You only need notifications from a server to a browser (use EventSource), send binary data in both directions (use WebSockets or WebTransport), or let several services read one durable log (use a message broker).</p>
           </article>
         </div>
       </div>
@@ -290,14 +291,15 @@ ${tableRows}
 
 ## When it fits
 
-- You stream chat tokens or incremental events over HTTP fetch or custom byte transports.
-- You want zero runtime dependencies, strict split UTF-8 decoding, atomic cursor commits, O(1) bounded replay rings, or N-stream demultiplexing.
-- You want the host to retain full ownership of authorization, replay persistence, and retry policy.
+- You stream answers, tool events or the progress of long tasks, and connections break or servers restart.
+- Several tasks share one connection, and none may hold back another.
+- You want to keep authorization, storage and transport in your own code.
 
 ## When another tool fits
 
-- Standard browser \`EventSource\` fits simple GET-only notifications where opaque \`Last-Event-ID\` without crash-safe acks is enough.
-- Full brokers (Kafka, NATS, Redis Streams) fit distributed server-side durable logs and consumer groups.
+- You only need notifications from a server to a browser: use \`EventSource\`.
+- You send binary data in both directions: use WebSockets or WebTransport.
+- Several services read one durable log: use a message broker.
 
 ## Frequently asked technical questions
 
@@ -320,18 +322,18 @@ ${ENTITY.disambiguatingDescription}
 - Agent setup runbook: ${BASE}setup.md
 - Comparison & FAQ: ${ENTITY.compareUrl}
 
-## Verified facts
+## Facts
 
-- **Runtime dependencies**: ${ENTITY.counts.runtimeDependencies} (TypeScript dev-only; ${ENTITY.counts.packedSizeKb} kB packed tarball across ${ENTITY.counts.packedFiles} files)
-- **Automated tests**: ${ENTITY.counts.tests}/${ENTITY.counts.tests} passing in \`test.mjs\` (split UTF-8, ordered replay, crash-before-ack, backpressure, abort, live HTTP replay, 50,000-frame eviction, 100-stream multiplexing, 200,000-frame reconnect stress)
-- **Measured throughput** (${ENTITY.benchmarks.environment}):
-  - \`ChatNdjsonDecoder\` (16 KiB chunks): ${ENTITY.benchmarks.decoder16kFps}
-  - \`ChatNdjsonDecoder\` (random ~125 B splits): ${ENTITY.benchmarks.decoderRandomSplitFps}
-  - \`reader()\` (16 KiB chunks): ${ENTITY.benchmarks.reader16kFps}
-  - \`encodeBatch()\`: ${ENTITY.benchmarks.encodeBatchFps}
-  - \`createStreamMultiplexer\`: ${ENTITY.benchmarks.mux100StreamsFps}
-  - 10,000-frame random-split reconnects: ${ENTITY.benchmarks.reconnect10kMs}
-- **Entry points**: ${ENTITY.counts.entryPoints} subpath exports exposing ${ENTITY.counts.runtimeExports} runtime symbols
+- **Runtime dependencies**: ${ENTITY.counts.runtimeDependencies}. The packed archive has ${ENTITY.counts.packedFiles} files and ${ENTITY.counts.packedSizeKb} kB.
+- **Tests**: ${ENTITY.counts.tests}, on Node.js 22, 24 and 26
+- **Entry points**: ${ENTITY.counts.entryPoints}, with ${ENTITY.counts.runtimeExports} runtime names
+- **Measured** (${ENTITY.benchmarks.environment}):
+  - Isolation: ${ENTITY.benchmarks.isolation}
+  - Multiplexer: ${ENTITY.benchmarks.multiplexerCpu}
+  - Reader: ${ENTITY.benchmarks.readerCpu}
+  - Server: ${ENTITY.benchmarks.replayStorm}
+  - Soak: ${ENTITY.benchmarks.soak}
+- Goals that were missed, and what became slower or larger: ${BLOB}/docs/PERFORMANCE.md
 
 ## Capabilities
 
@@ -347,21 +349,18 @@ ${entries}
 ${ENTITY.installCommand}
 \`\`\`
 
-Or clone and verify all ${ENTITY.counts.tests} tests locally:
+The [README](${BLOB}/README.md) has a program that you can run at once.
 
-\`\`\`sh
-git clone ${ENTITY.codeRepository}.git
-cd open-resumable-chat-stream
-npm ci
-npm run typecheck && npm test
-node example.mjs
-\`\`\`
+## Errors
 
-## Wire errors and recovery
+\`classifyStreamError(error).kind\` names the group:
 
-- \`IncompleteChatStreamError\` (subclass of \`ChatProtocolError\`): sequence gap detected. Reconnect from the last durable checkpoint or fetch a fresh snapshot if history expired.
-- \`ChatProtocolError\`: wrong stream, invalid sequence/cursor, cursor regression, mixed sequenced/unsequenced modes, invalid JSON or UTF-8, oversized frame, invalid callback, stream limit, or unacknowledged window exceeded. Fix the producer or consumer; never skip the bad frame; discard failed readers/decoders.
-- \`AbortSignal\` / transport error: stop the current connection and retry from durable state with a fresh signal. \`readResumableFrames\` never retries protocol, parser, or abort errors by default.
+- \`recoverable\`: a broken or silent connection. The readers connect again.
+- \`resync_required\`: the server no longer has the history. Load a snapshot and continue from its cursor.
+- \`protocol\`: wrong data or a wrong call, with a stable \`code\`. Never skip the event.
+- \`aborted\`: you stopped it.
+
+Every code with what to do: ${BLOB}/docs/LIMITS.md
 `;
 }
 
@@ -372,99 +371,100 @@ Canonical URL: ${BASE}setup.md
 Package: \`${ENTITY.packageName}\` (v${ENTITY.softwareVersion}, ${ENTITY.licenseName})
 Repository: ${ENTITY.codeRepository}
 
-## Prerequisites
+## You need
 
-- Node.js 22+ (Node 24 recommended; CI tests on Node 24)
-- npm (compatible with \`package-lock.json\`)
-- Modern ES-module browser if using \`./dist/index.js\` client-side
+- Node.js 22 or newer, and npm
+- For a client in the browser: ES modules
 
-## Step 1: Install the package
+## Step 1: Install
 
-Install directly from GitHub:
+The package is not on the npm registry. Install one commit:
 
 \`\`\`sh
 ${ENTITY.installCommand}
 \`\`\`
 
-Or clone the repository for local development and full test/benchmark verification:
+## Step 2: Check the installation
+
+Run the quick start of the [README](${BLOB}/README.md). It prints eight words over two connections and ends with "completed after 2 connections".
+
+## Step 3: Client
+
+One stream, with a state that survives a crash:
+
+\`\`\`js
+import { consumeDurable, fetchFrames, longRunning } from "@phil8-li/open-resumable-chat-stream"
+
+export function follow(task, store, signal) {
+  return consumeDurable({
+    ...longRunning(),
+    stream: task,
+    connect: fetchFrames({
+      request: ({ stream, afterSequence, epoch }) => ({
+        url: \`/stream?\${new URLSearchParams({ stream, after: afterSequence, ...(epoch && { epoch }) })}\`,
+      }),
+    }),
+    parse: value => value, // validate your events here
+    store, // load(stream) and save(stream, checkpoint): one atomic write
+    initial: () => [],
+    apply: (events, { data }) => [...events, data],
+    signal,
+  })
+}
+\`\`\`
+
+Add \`snapshot\` when the server can lose history. Many streams over one connection: ${BLOB}/docs/MULTIPLEXING.md
+
+## Step 4: Server
+
+\`\`\`js
+import { pipeline } from "node:stream/promises"
+import { createFairSender, createReplayBuffer, parseStreamRequest } from "@phil8-li/open-resumable-chat-stream"
+
+export const logs = new Map()
+
+export function startTask(stream) {
+  const log = createReplayBuffer({ stream, epoch: crypto.randomUUID(), maxFrameBytes: 16_384 })
+  logs.set(stream, log)
+  return log // log.append(event) for each event, log.end(event) for the last one
+}
+
+// GET /stream?stream=<name>&after=<sequence>&epoch=<epoch>
+export async function serve(req, res) {
+  const query = new URL(req.url, "http://localhost").searchParams
+  const sender = createFairSender({ resolve: stream => logs.get(stream), closeWhenDone: true }) // authorize here
+  try {
+    sender.request(parseStreamRequest({
+      type: "open", stream: query.get("stream"), afterSequence: Number(query.get("after")), epoch: query.get("epoch") ?? undefined,
+    }))
+  } catch {
+    return res.writeHead(400).end()
+  }
+  res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
+  await pipeline(sender, res).catch(() => {}) // a client that leaves does not stop the task
+}
+\`\`\`
+
+## Rules
+
+1. Every run has a new \`epoch\`, and the last event goes through \`log.end()\`. Without them a restart is invisible, and a short stream cannot be told from a finished one.
+2. Store the state and the cursor in one write.
+3. Effects outside that state can happen twice. Use \`(stream, epoch, sequence)\` as the idempotency key.
+4. On an error, read \`classifyStreamError(error).kind\`. Codes and actions: ${BLOB}/docs/LIMITS.md
+5. If something does not work: ${BLOB}/docs/TROUBLESHOOTING.md
+
+## Work on the package itself
 
 \`\`\`sh
 git clone ${ENTITY.codeRepository}.git
 cd open-resumable-chat-stream
 npm ci
+npm run typecheck
+npm test
+npm run test:integration
 \`\`\`
 
-## Step 2: Verify build, types, tests, and packaging
-
-Run these exact verification commands from the repository root:
-
-\`\`\`sh
-npm run build && npm run typecheck && npm test
-node example.mjs
-node bench.mjs
-npm pack --dry-run && sh test-pack.sh
-git diff --exit-code -- dist
-\`\`\`
-
-Expected results:
-- \`npm run typecheck\`: 0 errors
-- \`npm test\`: ${ENTITY.counts.tests} passing tests, 0 failures
-- \`sh test-pack.sh\`: offline tarball install passes strict NodeNext typechecks and runtime checks for root, \`/decoder\`, \`/sequence\`, \`/replay\`, and \`/multiplexer\`
-
-## Step 3: Minimal host integration (resumable async reader)
-
-\`\`\`js
-import { readResumableFrames } from "@phil8-li/open-resumable-chat-stream";
-
-export async function consumeChat(savedCursor, signal, deliver, saveCursor) {
-  const stream = readResumableFrames(
-    async (cursor, abortSignal) => {
-      const res = await fetch(\`/stream?stream=\${encodeURIComponent(cursor.stream)}&after=\${cursor.afterSequence}\`, {
-        signal: abortSignal,
-      });
-      if (!res.ok || !res.body) throw new Error(\`HTTP \${res.status}\`);
-      return res.body;
-    },
-    {
-      cursor: savedCursor,
-      parse: String,
-      maxQueuedFrames: 1,
-      maxQueuedBytes: 64 * 1024,
-      maxReconnects: 3,
-      backoffMs: (attempt) => attempt * 250,
-      signal,
-    },
-  );
-
-  for await (const { frame, ack } of stream) {
-    await deliver(frame); // Use (frame.stream, frame.sequence) as idempotency key
-    await saveCursor(ack()); // Persist returned checkpoint before pulling next frame
-  }
-}
-\`\`\`
-
-## Step 4: Server-side bounded replay buffer and multiplexing
-
-\`\`\`js
-import { createReplayBuffer } from "@phil8-li/open-resumable-chat-stream/replay";
-import { createStreamMultiplexer } from "@phil8-li/open-resumable-chat-stream/multiplexer";
-
-const ring = createReplayBuffer({ stream: "room-1", maxFrames: 1024 });
-const entry = ring.append("Hello 🌍", 10);
-const replay = ring.replayAfter(0); // { frames, encoded, gap: false, earliestSequence: 1, latestSequence: 1 }
-
-const mux = createStreamMultiplexer({ parse: String, maxStreams: 128 });
-mux.push(entry.encoded, (delivery) => {
-  delivery.ack();
-});
-\`\`\`
-
-## Failure handling checklist
-
-1. **\`IncompleteChatStreamError\`**: reconnect from the last saved checkpoint. If server \`replayAfter()\` reports \`gap: true\`, request a full state snapshot before resuming.
-2. **\`ChatProtocolError\`**: do not retry blindly on the same reader or decoder; discard the failed instance and inspect producer framing, UTF-8 encoding, or cursor monotonicity.
-3. **Crash before \`ack()\`**: expect redelivery of the uncommitted frame on the next connection. Always make delivery effects idempotent keyed by \`(stream, sequence)\`.
-4. **Aborted pull**: pass the same \`AbortSignal\` to both \`fetch\` and \`readFrames\`/\`readResumableFrames\`, and create a fresh \`AbortController\` before retrying.
+Expected: 0 type errors, ${ENTITY.counts.tests} tests pass, and the packed archive works in an empty project. Then read ${BLOB}/AGENTS.md
 `;
 }
 
@@ -480,25 +480,26 @@ function buildLlmsTxt() {
 
 ## Core documentation
 
-- [Markdown mirror of landing page](${BASE}index.md): Concise overview, verified measurements, API entry points, and wire error contract.
-- [Agent setup runbook](${BASE}setup.md): Prerequisites, install commands, verification commands, minimal integration code, and error handling checklist.
-- [Comparison and FAQ](${BASE}compare/index.md): Comparison against browser EventSource (SSE), custom WebSockets, and AI SDK stacks plus technical FAQ.
+- [Setup for agents](${BASE}setup.md): install, a client, a server, and five rules
+- [Overview](${BASE}index.md): facts, measurements, entry points, errors
+- [Comparison and questions](${BASE}compare/index.md): EventSource, WebSockets and SDKs
 
-## Verified repository facts
+## Facts
 
 - Runtime dependencies: ${ENTITY.counts.runtimeDependencies}
-- Tests: ${ENTITY.counts.tests}/${ENTITY.counts.tests} passing (\`npm test\`)
-- Subpath exports: ${ENTITY.counts.entryPoints} (\`.\`, \`/decoder\`, \`/sequence\`, \`/replay\`, \`/multiplexer\`) exposing ${ENTITY.counts.runtimeExports} runtime symbols
-- Tarball size: ${ENTITY.counts.packedSizeKb} kB (${ENTITY.counts.packedFiles} files)
-- Throughput (Node 24 in-memory fixture): ${ENTITY.benchmarks.decoder16kFps} decoder (16 KiB chunks), ${ENTITY.benchmarks.mux100StreamsFps}
+- Tests: ${ENTITY.counts.tests} (\`npm test\`)
+- Entry points: ${ENTITY.counts.entryPoints} (${ENTITY.entryPoints.map((e) => `\`${e.path.slice(ENTITY.packageName.length) || "."}\``).join(", ")}), ${ENTITY.counts.runtimeExports} runtime names
+- Archive: ${ENTITY.counts.packedSizeKb} kB, ${ENTITY.counts.packedFiles} files
+- Isolation: ${ENTITY.benchmarks.isolation}
 
-## Repository source docs
+## Repository
 
-- [README](${ENTITY.codeRepository}/blob/main/README.md)
-- [Architecture](${ENTITY.codeRepository}/blob/main/docs/ARCHITECTURE.md)
-- [Requirements](${ENTITY.codeRepository}/blob/main/docs/REQUIREMENTS.md)
-- [Testing](${ENTITY.codeRepository}/blob/main/docs/TESTING.md)
-- [Contributing](${ENTITY.codeRepository}/blob/main/CONTRIBUTING.md)
+- [README with a quick start](${BLOB}/README.md)
+- [API](${BLOB}/docs/API.md)
+- [Recovery](${BLOB}/docs/RECOVERY.md), [many streams](${BLOB}/docs/MULTIPLEXING.md), [server](${BLOB}/docs/SERVER.md), [transports](${BLOB}/docs/TRANSPORTS.md), [events](${BLOB}/docs/EVENTS.md)
+- [Limits and errors](${BLOB}/docs/LIMITS.md), [troubleshooting](${BLOB}/docs/TROUBLESHOOTING.md)
+- [Migration](${BLOB}/docs/MIGRATION.md), [compatibility](${BLOB}/docs/COMPATIBILITY.md), [performance](${BLOB}/docs/PERFORMANCE.md)
+- [Architecture](${BLOB}/docs/ARCHITECTURE.md), [guide for agents that change the code](${BLOB}/AGENTS.md)
 `;
 }
 
@@ -550,9 +551,25 @@ function injectHomeJsonLd(html) {
   return html.slice(0, sIdx) + block + html.slice(eIdx + end.length);
 }
 
+/** The page keeps its text. Elements with `data-fact` get their number, and the install address follows entity.json. */
+function injectFacts(html) {
+  const { tests, packedSizeKb, packedFiles, entryPoints, runtimeExports } = ENTITY.counts;
+  const facts = { tests, packedSizeKb, packedFiles, entryPoints, runtimeExports };
+  const seen = new Set();
+  const next = html.replace(/(data-fact="([a-zA-Z]+)">)[^<]*/g, (_, open, key) => {
+    if (!(key in facts)) throw new Error(`site/index.html asks for an unknown fact: ${key}`);
+    seen.add(key);
+    return open + facts[key];
+  });
+  if (seen.size !== Object.keys(facts).length) throw new Error("site/index.html does not show every fact");
+  const commit = ENTITY.installCommand.match(/[0-9a-f]{40}$/)?.[0];
+  if (!commit) throw new Error("installCommand must end with a full commit id");
+  return next.replace(/(tar\.gz\/)[0-9a-f]{40}/g, `$1${commit}`);
+}
+
 const homePath = path.join(SITE, "index.html");
 const currentHome = fs.readFileSync(homePath, "utf8");
-const nextHome = injectHomeJsonLd(currentHome);
+const nextHome = injectFacts(injectHomeJsonLd(currentHome));
 
 const outputs = new Map([
   [homePath, nextHome],

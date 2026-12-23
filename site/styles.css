@@ -1588,6 +1588,7 @@ h3 {
 
 .cmd-line {
   display: block;
+  overflow-wrap: anywhere;
 }
 
 .cmd-line::before {

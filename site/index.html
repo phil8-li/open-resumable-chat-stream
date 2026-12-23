@@ -70,11 +70,11 @@
       "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software",
       "name": "Open Resumable Chat Stream",
       "alternateName": "@phil8-li/open-resumable-chat-stream",
-      "description": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON chat streams after disconnects. Ships six entry points (root, /decoder, /sequence, /replay, /multiplexer, /transport) with strict split UTF-8 decoding, duplicate suppression, gap and replay-window expiry checks, opt-in pull-based backpressure and payload-free diagnostics, bounded O(1) replay buffers, and N-stream demultiplexing with isolated cancellation while keeping transport, auth, and durable storage in the host.",
+      "description": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.",
       "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
       "codeRepository": "https://github.com/phil8-li/open-resumable-chat-stream",
       "license": "https://opensource.org/licenses/MIT",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "programmingLanguage": [
         "TypeScript",
         "JavaScript"
@@ -98,16 +98,17 @@
       "applicationSubCategory": "Streaming protocol library",
       "operatingSystem": "Web, Node.js",
       "softwareRequirements": "Node.js 22+ or ES-module browser",
-      "softwareVersion": "0.1.0",
+      "softwareVersion": "0.2.0",
       "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
       "license": "https://opensource.org/licenses/MIT",
       "featureList": [
-        "Strict UTF-8 NDJSON framing across arbitrary byte cuts (down to 1-byte chunks) with per-line BOM parity and an 8 MiB default frame cap",
-        "Atomic sequence and cursor checks that skip replayed frames, throw IncompleteChatStreamError on gaps, and reject cursor regressions with ChatProtocolError",
-        "Crash-safe async delivery via readFrames and readResumableFrames where checkpoints commit only on ordered ack() calls",
-        "O(1) bounded circular ring-buffer replay log (createReplayBuffer) with exact gap and evictedBefore() boundary reporting",
-        "O(1) N-stream demultiplexer (createStreamMultiplexer) with isolated cursors, allowlisting, and bounded per-stream queues",
-        "Zero runtime dependencies and payload-free numeric stats() telemetry targeting Node.js 22+ and ES-module browsers"
+        "Strict UTF-8 NDJSON framing across arbitrary byte cuts, with an 8 MiB default limit for one event",
+        "Order checks that drop repeated events, report gaps, and never move the cursor after a failure",
+        "Recovery for long tasks: growing random delays, limits for silence, an explicit end, run identity, and snapshots when the history is gone",
+        "Durable consumer that stores state and cursor in one write",
+        "Many streams over one connection, where a stopped consumer or a large result does not delay the others",
+        "Bounded replay log and fair sender for the server, with priorities, windows and large values in parts",
+        "Zero runtime dependencies, no telemetry, and no payload in errors and statistics"
       ],
       "author": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
@@ -133,7 +134,7 @@
       "mainEntity": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
       },
-      "dateModified": "2026-12-23",
+      "dateModified": "2026-12-24",
       "inLanguage": "en"
     }
   ]
@@ -411,7 +412,7 @@
     <section class="section" id="guarantees" aria-labelledby="guarantees-heading">
       <div class="wrap">
         <div class="section-head reveal">
-          <h2 id="guarantees-heading">Five entry points with strict wire invariants</h2>
+          <h2 id="guarantees-heading"><span data-fact="entryPoints">11</span> entry points with strict wire invariants</h2>
           <p class="section-sub">Import the complete package from the root entry or tree-shake individual protocol primitives while keeping transport, auth, and durable storage in your host.</p>
         </div>
 
@@ -448,19 +449,19 @@
         <dl class="facts reveal">
           <div class="facts-cell">
             <dt>0</dt>
-            <dd>Runtime dependencies. Pure TypeScript targeting Node.js 22+ and ES-module browsers (20.9 kB packed across 15 files).</dd>
+            <dd>Runtime dependencies. Pure TypeScript targeting Node.js 22+ and ES-module browsers (<span data-fact="packedSizeKb">90.9</span> kB packed across <span data-fact="packedFiles">39</span> files).</dd>
           </div>
           <div class="facts-cell">
-            <dt>36 / 36</dt>
-            <dd>Passing tests in <code>test.mjs</code> covering split UTF-8, crash-before-ack, live HTTP replay, and 200,000-frame reconnect stress.</dd>
+            <dt><span data-fact="tests">211</span></dt>
+            <dd>Tests on Node.js 22, 24 and 26 covering split UTF-8, killed processes, server restarts, live HTTP replay, and 3,000 random schedules of 20 streams.</dd>
           </div>
           <div class="facts-cell">
-            <dt>5.60M/s</dt>
-            <dd><code>ChatNdjsonDecoder</code> frames/s on 16 KiB chunks in <code>bench.mjs</code> (1.06M/s across 100 concurrent multiplexed streams, Node 24).</dd>
+            <dt>100 %</dt>
+            <dd>Events of 98 working streams that arrive while one consumer is stopped, with 0 events lost, in <code>bench-isolation.mjs</code>.</dd>
           </div>
           <div class="facts-cell">
-            <dt>5</dt>
-            <dd>Exported entry points (<code>.</code>, <code>/decoder</code>, <code>/sequence</code>, <code>/replay</code>, <code>/multiplexer</code>) exposing 17 verified runtime symbols.</dd>
+            <dt><span data-fact="entryPoints">11</span></dt>
+            <dd>Exported entry points for readers, sessions, logs, senders, adapters and events, exposing <span data-fact="runtimeExports">38</span> runtime symbols.</dd>
           </div>
         </dl>
       </div>
@@ -474,18 +475,18 @@
         <div class="paths reveal">
           <article class="path-card">
             <h3>Add to a Node.js or web project</h3>
-            <p>Install the dependency-free MIT package directly from GitHub with strict TypeScript declarations for all five entry points.</p>
+            <p>Install the dependency-free MIT package directly from GitHub with strict TypeScript declarations for all entry points.</p>
             <div class="path-cmd">
-              <button class="copy-btn" type="button" data-copy="npm install github:phil8-li/open-resumable-chat-stream" aria-label="Copy npm install command">
+              <button class="copy-btn" type="button" data-copy="npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/0000000000000000000000000000000000000000" aria-label="Copy npm install command">
                 <svg class="ic-copy" width="16" height="16" aria-hidden="true"><use href="#ic-copy"/></svg>
                 <svg class="ic-check" width="16" height="16" aria-hidden="true"><use href="#ic-check"/></svg>
               </button>
-              <code><span class="cmd-line">npm install github:phil8-li/<wbr>open-resumable-chat-stream</span></code>
+              <code><span class="cmd-line">npm install https://codeload.github.com/<wbr>phil8-li/open-resumable-chat-stream/<wbr>tar.gz/0000000000000000000000000000000000000000</span></code>
             </div>
           </article>
           <article class="path-card">
-            <h3>Clone and run all 36 tests</h3>
-            <p>Requires Node.js 22+ (Node 24 in CI). Builds <code>dist/</code>, runs the full test suite, and executes the loopback example.</p>
+            <h3>Clone and run all <span data-fact="tests">211</span> tests</h3>
+            <p>Requires Node.js 22+. Builds <code>dist/</code>, runs the full test suite, and executes the loopback example.</p>
             <div class="path-cmd">
               <button class="copy-btn" type="button" data-copy="git clone https://github.com/phil8-li/open-resumable-chat-stream.git&#10;cd open-resumable-chat-stream&#10;npm ci &amp;&amp; npm test &amp;&amp; node example.mjs" aria-label="Copy clone and test commands">
                 <svg class="ic-copy" width="16" height="16" aria-hidden="true"><use href="#ic-copy"/></svg>
@@ -518,7 +519,7 @@
             <a class="way-card" href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">
               <span class="way-num" aria-hidden="true">2</span>
               <h3>Send a tested pull request</h3>
-              <p>Read CONTRIBUTING.md, keep runtime dependencies at zero, and run all 36 tests plus offline tarball checks.</p>
+              <p>Read CONTRIBUTING.md, keep runtime dependencies at zero, and run all <span data-fact="tests">211</span> tests plus offline tarball checks.</p>
               <span class="way-cta">Read CONTRIBUTING.md <svg width="15" height="15" aria-hidden="true"><use href="#ic-arrow"/></svg></span>
             </a>
           </li>

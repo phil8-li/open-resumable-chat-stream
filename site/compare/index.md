@@ -8,46 +8,48 @@ License: MIT · Author: Haoyang (Phil) Li (phil8-li)
 
 | Capability | Open Resumable Chat Stream | Browser EventSource (SSE) | Custom WebSockets | Full AI SDK stack |
 | --- | --- | --- | --- | --- |
-| Runtime dependencies | 0 (pure TypeScript / Web Standards) | 0 (EventSource built-in, GET-only in browsers) | Protocol + framing library / server state | Multi-package framework stack |
-| Split multi-byte UTF-8 + arbitrary chunk cuts | Built-in strict fatal UTF-8 decoder with fail-closed recovery | Browser decodes SSE lines; custom POST streams need manual decoder | Message-framed by WebSocket protocol | Varies by adapter |
-| Atomic sequence gap & cursor regression detection | Built-in (IncompleteChatStreamError & ChatProtocolError) | Last-Event-ID is an opaque string with no gap/order check | Application must design & implement | Optional or provider-specific |
-| Crash-before-ack redelivery boundary | Explicit in-order ack() returning immutable checkpoint | Browser advances Last-Event-ID on receipt, not durable commit | Application must build ack protocol | Typically fire-and-forget UI stream |
-| Bounded O(1) replay ring & N-stream multiplexing | Included (/replay and /multiplexer subpaths) | Not included (one stream per HTTP connection) | Application must build routing & replay log | Not included as standalone primitives |
-| Host ownership of auth, storage & transport | 100% host-owned (works over fetch, HTTP/2, sockets, tests) | Coupled to HTTP GET EventSource unless polyfilled | Coupled to WebSocket upgrade lifecycle | Coupled to framework route/provider abstractions |
+| Runtime dependencies | 0 | 0 (EventSource is built in, GET only) | 0 in browsers, a library on most servers | The SDK and its packages |
+| Characters cut between network chunks | Joined, and bad bytes stop with an error | The browser decodes the text | Each message arrives whole | Depends on the SDK |
+| Missing or repeated events | Every event has a number. Repeats are dropped, a gap is an error | Last-Event-ID is a text without an order check | Your application must design it | Depends on the SDK |
+| Position after a crash | You store the cursor with your state, before or after any event | The browser moves Last-Event-ID when the event arrives | Your application must build it | Depends on the SDK |
+| Server started again | Another run identity asks for a snapshot | Not visible to the browser | Your application must build it | Depends on the SDK |
+| Many streams on one connection | Included, with priorities and separate limits | One stream for each EventSource | Your application must build the routing | Depends on the SDK |
+| Authorization, storage and transport | Yours. Works over fetch, SSE, WebSocket and message ports | HTTP GET with cookies | WebSocket only | Depends on the SDK |
 
 ## When it fits
 
-- You stream chat tokens or incremental events over HTTP fetch or custom byte transports.
-- You want zero runtime dependencies, strict split UTF-8 decoding, atomic cursor commits, O(1) bounded replay rings, or N-stream demultiplexing.
-- You want the host to retain full ownership of authorization, replay persistence, and retry policy.
+- You stream answers, tool events or the progress of long tasks, and connections break or servers restart.
+- Several tasks share one connection, and none may hold back another.
+- You want to keep authorization, storage and transport in your own code.
 
 ## When another tool fits
 
-- Standard browser `EventSource` fits simple GET-only notifications where opaque `Last-Event-ID` without crash-safe acks is enough.
-- Full brokers (Kafka, NATS, Redis Streams) fit distributed server-side durable logs and consumer groups.
+- You only need notifications from a server to a browser: use `EventSource`.
+- You send binary data in both directions: use WebSockets or WebTransport.
+- Several services read one durable log: use a message broker.
 
 ## Frequently asked technical questions
 
-### Does Open Resumable Chat Stream provide exactly-once side effects across process crashes?
+### Can a side effect happen twice after a crash?
 
-No. Delivery is at least once across crashes. Breaking before ack() or crashing before persisting the returned cursor causes redelivery from the last durable checkpoint. Make host side effects idempotent using (stream, sequence) as the key, or store effects and the cursor in the same database transaction.
+Yes, if it is outside the state that you store. Delivery is at least once. If you store your state and the cursor in one write, for example with consumeDurable, that state has each event once. For an e-mail or a call to another service, use (stream, epoch, sequence) as the idempotency key.
 
-### How does it handle multi-byte UTF-8 characters split across network chunks?
+### What must the server do so that clients can continue?
 
-ChatNdjsonDecoder buffers incomplete line bytes and decodes complete lines using strict fatal UTF-8 validation. Multi-byte characters such as emoji split across 1-byte chunks reassemble intact, while invalid UTF-8 byte sequences fail closed with ChatProtocolError without advancing the cursor.
+Keep a log for each stream with createReplayBuffer, give each run its own epoch, mark the last event with end(), and send pages after the position that the client names. createFairSender does the last part for many streams.
 
-### What is the difference between sequence and cursor fields?
+### What happens when the server restarts?
 
-sequence starts at 1 and must advance by exactly 1 for every delivered frame; a skipped sequence throws IncompleteChatStreamError. cursor is an optional strictly increasing log position that may skip numbers when non-chat events share the underlying log. Omitting cursor preserves monotonic progress using the greater of the prior cursor and the new sequence.
+The new run has another epoch, so the client gets ReplayWindowExpiredError with the reason epoch, loads a snapshot and continues from there. If you stored the lines before you sent them, restore() continues the same run and the client notices only a short break.
+
+### What is the difference between sequence and cursor?
+
+sequence starts at 1 and grows by 1 for each event of a stream. The checkpoint that you store is called a cursor and holds the stream, the last sequence and the epoch. It can also hold a number of your own log, which may skip.
 
 ### Can I use it in the browser as well as Node.js?
 
-Yes. The compiled ES modules in dist/ rely only on standard Web APIs (Uint8Array, TextEncoder, TextDecoder, AbortSignal, AsyncIterable) with an optional globalThis.Buffer fast path when running in Node.js or Bun. The interactive labs on the landing page import ./dist/index.js directly in the browser.
-
-### Does readResumableFrames own authentication, storage, or HTTP retries for protocol errors?
-
-No. The host supplies a connect(cursor, signal) function and retains full ownership of authorization, replay storage, and durable checkpoints. By default, readResumableFrames retries transient transport failures up to maxReconnects and never retries ChatProtocolError, parser errors, or AbortSignal cancellations.
+Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A session and a durable consumer with IndexedDB were checked in headless Chromium 153. Firefox, Safari and phones were not tested.
 
 ### When should I use another tool instead?
 
-Use standard EventSource if you only need browser GET notifications with opaque Last-Event-ID and no crash-safe acks, or use a full messaging broker (Kafka, NATS, Redis Streams) when you need distributed server-side durable persistence and consumer groups. Open Resumable Chat Stream focuses strictly on the wire framing, sequence/cursor invariants, bounded in-memory replay, and demultiplexing layer.
+Use EventSource if you only need notifications from a server to a browser. Use a message broker if several services read one durable log. This package covers the way between one server process and its clients.
