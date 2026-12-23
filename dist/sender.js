@@ -303,9 +303,27 @@ export function createFairSender(options) {
             fn(reason);
         }
     }
+    function expireSlot(slot, reason, earliest, latest) {
+        const notice = {
+            stream: slot.stream,
+            kind: "expired",
+            requested: slot.pos,
+            earliest,
+            latest,
+            reason,
+            ...(slot.log.epoch !== undefined && { epoch: slot.log.epoch }),
+        };
+        removeSlot(slot);
+        pushNotice(notice);
+    }
     function onLogUpdate(slot) {
         if (closed)
             return;
+        const { latest, evicted } = readLogBounds(slot.log, slot.meta);
+        if (evicted > 0 && slot.pos < evicted) {
+            expireSlot(slot, "evicted", slot.log.size === 0 ? 0 : evicted + 1, latest);
+            return;
+        }
         if (slot.state === STATE_READY && slot.inReady)
             return;
         syncSlot(slot);

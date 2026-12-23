@@ -395,8 +395,27 @@ export function createFairSender(options: FairSenderOptions): FairSender {
     }
   }
 
+  function expireSlot(slot: StreamSlot, reason: ReplayExpiryReason, earliest: number, latest: number): void {
+    const notice: PendingNotice = {
+      stream: slot.stream,
+      kind: "expired",
+      requested: slot.pos,
+      earliest,
+      latest,
+      reason,
+      ...(slot.log.epoch !== undefined && { epoch: slot.log.epoch }),
+    }
+    removeSlot(slot)
+    pushNotice(notice)
+  }
+
   function onLogUpdate(slot: StreamSlot): void {
     if (closed) return
+    const { latest, evicted } = readLogBounds(slot.log, slot.meta)
+    if (evicted > 0 && slot.pos < evicted) {
+      expireSlot(slot, "evicted", slot.log.size === 0 ? 0 : evicted + 1, latest)
+      return
+    }
     if (slot.state === STATE_READY && slot.inReady) return
     syncSlot(slot)
     if (slot.state === STATE_READY) {
