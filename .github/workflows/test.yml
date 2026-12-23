@@ -4,19 +4,25 @@ permissions:
   contents: read
 jobs:
   typescript:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 22 }
+          - { os: ubuntu-latest, node: 24 }
+          - { os: ubuntu-latest, node: 26 }
+          - { os: macos-latest, node: 24 }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
-      - run: node example.mjs
-      - run: node examples/browser-readable-stream.mjs
-      - run: node examples/node-async-consumer.mjs
-      - run: npm pack --dry-run
-      - run: sh test-pack.sh
+      - run: npm run test:integration
+      - run: npm run stress
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
       - name: Check the compiled files shipped in Git archives
         run: test -z "$(git status --porcelain -- dist)"
