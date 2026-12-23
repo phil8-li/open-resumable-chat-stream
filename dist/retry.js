@@ -14,6 +14,7 @@ export function createRetry(options = {}) {
     if (typeof now !== "function" || typeof random !== "function" || (wait !== undefined && typeof wait !== "function")) {
         throw new ChatProtocolError("Invalid retry hooks", "INVALID_OPTIONS");
     }
+    const firstLimit = Math.min(firstDelayMs, maxDelayMs);
     let attempt = 0;
     let awakeMs = 0;
     let last;
@@ -24,15 +25,15 @@ export function createRetry(options = {}) {
             if (last !== undefined) {
                 // A device that slept through the outage must not wake up and give up at once.
                 awakeMs += Math.min(Math.max(0, time - last), planned + maxDelayMs);
-                if (awakeMs >= giveUpAfterMs)
-                    return undefined;
             }
+            if (awakeMs >= giveUpAfterMs)
+                return undefined;
             last = time;
             attempt++;
-            planned = random() * (attempt === 1 ? firstDelayMs : Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(attempt - 2, 50)));
+            planned = random() * (attempt === 1 ? firstLimit : Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(attempt - 2, 50)));
             const after = error?.retryAfterMs;
             if (typeof after === "number" && after >= 0 && after < Infinity) {
-                planned = Math.max(planned, after + random() * firstDelayMs);
+                planned = Math.max(planned, after + random() * firstLimit);
             }
             // Timers drop the fraction, so 0.5 and 1.5 both wait 1 ms and that millisecond gets twice the clients.
             planned = Math.ceil(planned);

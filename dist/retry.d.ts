@@ -6,7 +6,7 @@ export type RetryOptions = {
     baseDelayMs?: number;
     /** Longest wait before any attempt (default 30,000). */
     maxDelayMs?: number;
-    /** Give up after this much time awake without one byte (default 3,600,000). Infinity never gives up. */
+    /** Give up after this much time awake without one byte (default 3,600,000). 0 never retries, Infinity never gives up. */
     giveUpAfterMs?: number;
     now?: () => number;
     random?: () => number;

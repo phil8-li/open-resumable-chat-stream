@@ -356,7 +356,8 @@ test("R02 1,000 drops with progress between them do not use up the retries", tim
   }, { ...options, maxReconnects: Infinity }))
 })
 
-test("R03 1,000 clients spread their reconnects over an outage", timed, async t => {
+// 4,000 clock steps with 1,000 timers. It takes 8 s alone on Node 22, and longer beside the other test files.
+test("R03 1,000 clients spread their reconnects over an outage", { timeout: 120_000 }, async t => {
   const tick = virtualClock(t)
   const arrivals = new Map(), random = seeded(3)
   let recovered = 0
@@ -388,7 +389,7 @@ test("createRetry: growing full jitter, Retry-After, progress and a clock that i
   retry.progress(true)
   assert.deepEqual(steps(2), [20, 500])
   assert.equal(retry.next({ retryAfterMs: 90_000 }), 90_020)
-  for (const retryAfterMs of [-1, NaN, Infinity, "5"]) assert.equal(typeof retry.next({ retryAfterMs }), "number")
+  assert.deepEqual([-1, NaN, Infinity, "5"].map(retryAfterMs => retry.next({ retryAfterMs })), [2000, 4000, 8000, 16_000])
 
   retry.progress(true)
   let awake = 0
@@ -417,6 +418,9 @@ test("retry replaces the numeric options, reports progress and may wait on its o
       error => code("INVALID_OPTIONS")(error) && message.test(error.message))
   }
   const calls = [], waits = []
+  assert.equal(createRetry({ giveUpAfterMs: 0 }).next(new Error("down")), undefined)
+  const short = createRetry({ firstDelayMs: 5000, maxDelayMs: 1000, random: () => 1 })
+  assert.deepEqual([short.next(), short.next(), short.next(), short.next({ retryAfterMs: 3000 })], [1000, 500, 1000, 4000])
   let connections = 0
   const stream = readResumableFrames(async function* ({ afterSequence }) {
     if (++connections === 2) throw new Error("refused")
