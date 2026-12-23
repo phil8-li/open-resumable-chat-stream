@@ -8,6 +8,7 @@ export type ChatErrorCode =
   | "FRAME_BYTE_LIMIT"
   | "INVALID_ACK"
   | "INVALID_CALLBACK"
+  | "INVALID_CHUNK"
   | "INVALID_CURSOR"
   | "INVALID_FRAME"
   | "INVALID_JSON"
@@ -24,13 +25,40 @@ export type ChatErrorCode =
   | "QUEUE_FRAME_LIMIT"
   | "READER_CLOSED"
   | "REPLAY_WINDOW_EXPIRED"
+  | "REQUEST_REJECTED"
   | "SEQUENCE_GAP"
   | "STREAM_CANCELLED"
+  | "STREAM_ENDED"
   | "STREAM_LIMIT"
   | "UNKNOWN_STREAM"
   | "WRONG_STREAM"
 
 const INITIAL_PARTIAL_BUFFER_BYTES = 512
+const BATCH_WINDOW_BYTES = 16384
+
+function copyBytes(chunk: Uint8Array, offset = 0): Uint8Array {
+  const view = offset === 0 ? chunk : chunk.subarray(offset)
+  const copy = new Uint8Array(view.byteLength)
+  copy.set(view)
+  return copy
+}
+
+function describeValueType(value: unknown): string {
+  if (value === null) return "null"
+  if (value === undefined) return "undefined"
+  const t = typeof value
+  if (t !== "object") return t
+  if (Array.isArray(value)) return "Array"
+  const tag = Object.prototype.toString.call(value).slice(8, -1)
+  return tag === "Object" ? "object" : tag
+}
+
+function isByteChunk(value: unknown): value is Uint8Array {
+  return (
+    value instanceof Uint8Array ||
+    (ArrayBuffer.isView(value) && (value as { BYTES_PER_ELEMENT?: unknown }).BYTES_PER_ELEMENT === 1)
+  )
+}
 
 export class ChatProtocolError extends Error {
   constructor(message: string, readonly code: ChatErrorCode = "PROTOCOL_ERROR") {
@@ -48,14 +76,18 @@ export class ChatNdjsonDecoder {
   // Two-slot unread queue with an offset cursor avoids subarray() and shift() per line.
   private headChunk: Uint8Array | undefined
   private headOffset = 0
+  private headDetached = false
   private nextChunk: Uint8Array | undefined
+  private nextDetached = false
   private pendingBytes = 0
 
-  // Optimistic batch-decoded slice of complete lines within headChunk.
+  // Optimistic batch-decoded slice of complete lines within headChunk (capped at 16 KiB).
   private batchText: string | undefined
   private batchCharPos = 0
   private batchIsAscii = false
   private batchByteEnd = 0
+  // End offset of a window that failed UTF-8 batch decoding, to avoid quadratic retries.
+  private badBatchEnd = -1
 
   private failed = false
   private _decodedBytes = 0
@@ -90,6 +122,12 @@ export class ChatNdjsonDecoder {
   /** Enqueue one chunk while enforcing chunk-count and opt-in pending byte budgets. */
   enqueue(chunk: Uint8Array): void {
     if (this.failed) throw new ChatProtocolError("Decoder failed; start a new connection.", "DECODER_FAILED")
+    if (!isByteChunk(chunk)) {
+      throw new ChatProtocolError(
+        `Expected Uint8Array chunks but got ${describeValueType(chunk)}. Convert the source with fromMessages() or fromSse().`,
+        "INVALID_CHUNK",
+      )
+    }
     const len = chunk.byteLength
     if (len === 0) return
     // Allow a previous unread tail and one new chunk, never an unbounded queue.
@@ -102,10 +140,34 @@ export class ChatNdjsonDecoder {
     if (this.headChunk === undefined) {
       this.headChunk = chunk
       this.headOffset = 0
+      this.headDetached = false
+      this.badBatchEnd = -1
     } else {
       this.nextChunk = chunk
+      this.nextDetached = false
     }
     this.pendingBytes += len
+  }
+
+  /** Copy unread input of queued chunks into standalone memory so callers may reuse read buffers. */
+  detach(): void {
+    if (this.headChunk === undefined) return
+    if (!this.headDetached) {
+      const off = this.headOffset
+      this.headChunk = copyBytes(this.headChunk, off)
+      this.headOffset = 0
+      if (this.batchText !== undefined) {
+        this.batchByteEnd -= off
+      }
+      if (this.badBatchEnd >= 0) {
+        this.badBatchEnd = this.badBatchEnd > off ? this.badBatchEnd - off : -1
+      }
+      this.headDetached = true
+    }
+    if (this.nextChunk !== undefined && !this.nextDetached) {
+      this.nextChunk = copyBytes(this.nextChunk)
+      this.nextDetached = true
+    }
   }
 
   push(chunk: Uint8Array): Generator<string> {
@@ -152,7 +214,12 @@ export class ChatNdjsonDecoder {
         continue
       }
       // Optimistic batch UTF-8 decode only when bytes remain after the first newline.
-      if (this.bytes === 0 && newline + 1 < len && this.tryStartBatch(chunk, offset, len, newline)) {
+      if (
+        this.bytes === 0 &&
+        offset >= this.badBatchEnd &&
+        newline + 1 < len &&
+        this.tryStartBatch(chunk, offset, len, newline)
+      ) {
         return this.consumeBatchLine()
       }
       const lineLen = newline - offset
@@ -214,7 +281,12 @@ export class ChatNdjsonDecoder {
         this.appendSlice(chunk, offset, len)
         continue
       }
-      if (this.bytes === 0 && newline + 1 < len && this.tryStartBatch(chunk, offset, len, newline)) {
+      if (
+        this.bytes === 0 &&
+        offset >= this.badBatchEnd &&
+        newline + 1 < len &&
+        this.tryStartBatch(chunk, offset, len, newline)
+      ) {
         continue
       }
       const lineLen = newline - offset
@@ -252,19 +324,23 @@ export class ChatNdjsonDecoder {
   }
 
   /**
-   * When >= 2 complete lines reside inside `chunk` within a window of `maxFrameBytes`,
-   * decode the entire slice in a single TextDecoder call. On invalid UTF-8 anywhere in
-   * the slice, return false to fall back to exact line-by-line decoding.
+   * When >= 2 complete lines reside inside `chunk` within a window of `min(16 KiB, maxFrameBytes)`,
+   * decode the slice in a single TextDecoder call. On invalid UTF-8 anywhere in the window,
+   * remember `windowEnd + 1` and fall back to linear line-by-line decoding up to that boundary.
    */
   private tryStartBatch(chunk: Uint8Array, offset: number, len: number, firstNewline: number): boolean {
-    const searchLimit = offset + this.maxFrameBytes
-    const windowEnd = chunk.lastIndexOf(10, searchLimit < len ? searchLimit : len - 1)
+    const windowLimit = this.maxFrameBytes < BATCH_WINDOW_BYTES ? this.maxFrameBytes : BATCH_WINDOW_BYTES
+    const searchLimit = offset + windowLimit
+    if (firstNewline >= searchLimit) return false
+    const end = searchLimit < len ? searchLimit : len - 1
+    const windowEnd = chunk[end] === 10 ? end : chunk.lastIndexOf(10, end)
     if (windowEnd <= firstNewline) return false
     const span = windowEnd - offset
     let text: string
     try {
       text = UTF8_DECODER.decode(chunk.subarray(offset, windowEnd))
     } catch {
+      this.badBatchEnd = windowEnd + 1
       return false
     }
     this.batchText = text
@@ -323,20 +399,26 @@ export class ChatNdjsonDecoder {
 
   private advanceHeadToNext(): void {
     this.batchText = undefined
+    this.badBatchEnd = -1
     if (this.headChunk !== undefined) {
       this.pendingBytes -= this.headChunk.byteLength - this.headOffset
     }
     this.headChunk = this.nextChunk
     this.headOffset = 0
+    this.headDetached = this.nextDetached
     this.nextChunk = undefined
+    this.nextDetached = false
   }
 
   private fail(message: string, code: ChatErrorCode): never {
     this.failed = true
     this.batchText = undefined
+    this.badBatchEnd = -1
     this.headChunk = undefined
     this.headOffset = 0
+    this.headDetached = false
     this.nextChunk = undefined
+    this.nextDetached = false
     this.pendingBytes = 0
     this.bytes = 0
     this.buffer = undefined

@@ -1,5 +1,5 @@
 export declare const CHAT_STREAM_MAX_FRAME_BYTES: number;
-export type ChatErrorCode = "DECODER_FAILED" | "FRAME_BYTE_LIMIT" | "INVALID_ACK" | "INVALID_CALLBACK" | "INVALID_CURSOR" | "INVALID_FRAME" | "INVALID_JSON" | "INVALID_OPTIONS" | "INVALID_SEQUENCE" | "INVALID_SEQUENCE_STATE" | "INVALID_UTF8" | "MIXED_SEQUENCE_MODE" | "PARSE_ERROR" | "PENDING_BYTE_LIMIT" | "PENDING_CHUNK_LIMIT" | "PROTOCOL_ERROR" | "QUEUE_BYTE_LIMIT" | "QUEUE_FRAME_LIMIT" | "READER_CLOSED" | "REPLAY_WINDOW_EXPIRED" | "SEQUENCE_GAP" | "STREAM_CANCELLED" | "STREAM_LIMIT" | "UNKNOWN_STREAM" | "WRONG_STREAM";
+export type ChatErrorCode = "DECODER_FAILED" | "FRAME_BYTE_LIMIT" | "INVALID_ACK" | "INVALID_CALLBACK" | "INVALID_CHUNK" | "INVALID_CURSOR" | "INVALID_FRAME" | "INVALID_JSON" | "INVALID_OPTIONS" | "INVALID_SEQUENCE" | "INVALID_SEQUENCE_STATE" | "INVALID_UTF8" | "MIXED_SEQUENCE_MODE" | "PARSE_ERROR" | "PENDING_BYTE_LIMIT" | "PENDING_CHUNK_LIMIT" | "PROTOCOL_ERROR" | "QUEUE_BYTE_LIMIT" | "QUEUE_FRAME_LIMIT" | "READER_CLOSED" | "REPLAY_WINDOW_EXPIRED" | "REQUEST_REJECTED" | "SEQUENCE_GAP" | "STREAM_CANCELLED" | "STREAM_ENDED" | "STREAM_LIMIT" | "UNKNOWN_STREAM" | "WRONG_STREAM";
 export declare class ChatProtocolError extends Error {
     readonly code: ChatErrorCode;
     constructor(message: string, code?: ChatErrorCode);
@@ -11,12 +11,15 @@ export declare class ChatNdjsonDecoder {
     private readonly maxPendingBytes;
     private headChunk;
     private headOffset;
+    private headDetached;
     private nextChunk;
+    private nextDetached;
     private pendingBytes;
     private batchText;
     private batchCharPos;
     private batchIsAscii;
     private batchByteEnd;
+    private badBatchEnd;
     private failed;
     private _decodedBytes;
     private _lastLineBytes;
@@ -29,6 +32,8 @@ export declare class ChatNdjsonDecoder {
     get lastLineBytes(): number;
     /** Enqueue one chunk while enforcing chunk-count and opt-in pending byte budgets. */
     enqueue(chunk: Uint8Array): void;
+    /** Copy unread input of queued chunks into standalone memory so callers may reuse read buffers. */
+    detach(): void;
     push(chunk: Uint8Array): Generator<string>;
     finish(): Generator<string>;
     /**
@@ -46,9 +51,9 @@ export declare class ChatNdjsonDecoder {
     private drain;
     private drainEach;
     /**
-     * When >= 2 complete lines reside inside `chunk` within a window of `maxFrameBytes`,
-     * decode the entire slice in a single TextDecoder call. On invalid UTF-8 anywhere in
-     * the slice, return false to fall back to exact line-by-line decoding.
+     * When >= 2 complete lines reside inside `chunk` within a window of `min(16 KiB, maxFrameBytes)`,
+     * decode the slice in a single TextDecoder call. On invalid UTF-8 anywhere in the window,
+     * remember `windowEnd + 1` and fall back to linear line-by-line decoding up to that boundary.
      */
     private tryStartBatch;
     private consumeBatchLine;
