@@ -5,13 +5,9 @@ import { fileURLToPath } from 'node:url'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { ChatProtocolError, createStreamMultiplexer, ReplayWindowExpiredError, StreamInterruptedError } from './dist/index.js'
-import * as laneRules from './dist/lane.js'
 import { FrameScanner } from './dist/scanner.js'
 import { createStreamSession } from './dist/session.js'
 
-// The rules for epoch, end and parts live in lane.js. Its first version was an empty seam without them.
-const seam = /\{\s*\}$/.test(String(laneRules.dropHeld))
-const needsLane = { skip: seam && 'lane.js has no rules for epoch, end and parts yet' }
 const timed = { timeout: 20_000 }
 
 const text = new TextEncoder()
@@ -74,7 +70,7 @@ function sender(logs) {
   }
 }
 
-test('R08 a full stream parks and opens again; today it stops its siblings or loses its own events', () => {
+test('R08 a full stream parks and opens again; before 0.2.0 it stops its siblings or loses its own events', () => {
   const siblings = 99, rounds = 300
   const round = s => join(line('slow', s), Array.from({ length: siblings }, (_, i) => line(`live${i}`, s)))
   for (const onStreamError of [undefined, () => {}]) {
@@ -128,7 +124,7 @@ test('R08 a full stream parks and opens again; today it stops its siblings or lo
   assert.deepEqual(counts(), [0, 0, 0])
 })
 
-test('R09 one multiplexer crosses reconnects with its queues, open acks and cancels; today a half line stops it', () => {
+test('R09 one multiplexer crosses reconnects with its queues, open acks and cancels; before 0.2.0 a half line stops it', () => {
   const old = createStreamMultiplexer({ parse: String })
   old.push(line('a', 1).subarray(0, 15))
   assert.throws(() => old.push(line('a', 1)), { code: 'INVALID_JSON' })
@@ -165,7 +161,7 @@ test('R09 one multiplexer crosses reconnects with its queues, open acks and canc
   assert.throws(() => mux.reconnect(), { code: 'READER_CLOSED' })
 })
 
-test('R10 finished streams free their place and stay finished; today the 1,025th task is refused', needsLane, () => {
+test('R10 finished streams free their place and stay finished; before 0.2.0 the 1,025th task is refused', () => {
   const old = createStreamMultiplexer({ parse: String, maxStreams: 8 })
   for (let i = 0; i < 8; i++) old.push(line(`t${i}`, 1), d => { d.ack() })
   assert.throws(() => old.push(line('t8', 1)), { code: 'STREAM_LIMIT' })
@@ -193,7 +189,7 @@ test('R10 finished streams free their place and stay finished; today the 1,025th
   }
 })
 
-test('R10 the memory of finished streams is bounded, and an ended stream waits for its last ack', needsLane, () => {
+test('R10 the memory of finished streams is bounded, and an ended stream waits for its last ack', () => {
   const { mux, take } = isolated({ maxCancelledStreams: 2 })
   mux.register({ stream: 'a', afterSequence: 0 })
   const open = []
@@ -217,7 +213,7 @@ test('R10 the memory of finished streams is bounded, and an ended stream waits f
   assert.deepEqual(mux.cursor('z'), { stream: 'z', afterSequence: 7, cursor: 9, epoch: 'r1' })
 })
 
-test('R13 maxQueuedBytes limits the total; today 128 streams queue without a limit', () => {
+test('R13 maxQueuedBytes limits the total; before 0.2.0 128 streams queue without a limit', () => {
   const data = 'x'.repeat(1000)
   const fill = mux => { for (let s = 1; s <= 32; s++) for (let i = 0; i < 128; i++) mux.push(line(`s${i}`, s, data)) }
   const old = createStreamMultiplexer({ parse: String })
@@ -246,7 +242,7 @@ test('R13 maxQueuedBytes limits the total; today 128 streams queue without a lim
   assert.equal(createStreamMultiplexer({ parse: String, isolate: true, onStreamError() {} }).stats().parkedStreams, 0)
 })
 
-test('R20 the caller may reuse its buffer after an error', { skip: /\{\s*\}$/.test(String(FrameScanner.prototype.detach)) && 'scanner.detach() does nothing yet' }, () => {
+test('R20 the caller may reuse its buffer after an error', () => {
   const mux = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
   const pool = new Uint8Array(4096)
   const read = bytes => { pool.fill(0); pool.set(bytes); return pool.subarray(0, bytes.length) }
@@ -259,7 +255,7 @@ test('R20 the caller may reuse its buffer after an error', { skip: /\{\s*\}$/.te
   assert.deepEqual(got, ['a1', 'a2', 'b1', 'b2', 'b3', 'b4', 'b5'])
 })
 
-test('R21 a bad envelope or a throwing callback fails or repeats one stream; today it ends all or wedges one', () => {
+test('R21 a bad envelope or a throwing callback fails or repeats one stream; before 0.2.0 it ends all or wedges one', () => {
   const bad = text.encode('{"stream":"bad","sequence":1}\n')
   const old = createStreamMultiplexer({ parse: String, onStreamError() {} })
   assert.throws(() => old.push(bad), { code: 'INVALID_FRAME' })
@@ -293,7 +289,7 @@ test('R21 a bad envelope or a throwing callback fails or repeats one stream; tod
   assert.equal(failing.mux.cursor('s').afterSequence, 3)
 })
 
-test('one failed stream reports once; resync() and a new run start it again', needsLane, () => {
+test('one failed stream reports once; resync() and a new run start it again', () => {
   const { mux, errors, take } = isolated({ parse: v => { if (v === 'boom') throw new TypeError('no'); return v } })
   mux.register({ stream: 'a', afterSequence: 3, epoch: 'r1' })
   mux.register({ stream: 'b', afterSequence: 0 })
@@ -336,7 +332,7 @@ test('a bad line fails a rejoining stream, because the line that it waits for ma
   assert.deepEqual(errors, [['a', 'INVALID_FRAME']])
 })
 
-test('R18 a value in 360 parts passes a window of 64 and commits once', needsLane, () => {
+test('R18 a value in 360 parts passes a window of 64 and commits once', () => {
   const value = Array.from({ length: 2000 }, (_, i) => ({ id: i, note: `row "${i}" 🌍` }))
   const lines = [line('t', 1, 'first'), ...cut('t', 2, value, 360, { cursor: 900, end: 'completed' })]
   const logs = new Map([['t', lines]]), server = sender(logs)
@@ -368,7 +364,7 @@ test('R18 a value in 360 parts passes a window of 64 and commits once', needsLan
   assert.equal(mux.stats().queuedBytes + mux.stats().heldBytes, 0)
 })
 
-test('two half received values that fill the memory finish one after the other', needsLane, () => {
+test('two half received values that fill the memory finish one after the other', () => {
   const value = 'v'.repeat(4000)
   const logs = new Map([['a', cut('a', 1, value + 'a', 20, { end: 'completed' })], ['b', cut('b', 1, value + 'b', 20, { end: 'completed' })]])
   const server = sender(logs)
@@ -387,7 +383,7 @@ test('two half received values that fill the memory finish one after the other',
   assert.ok(sent > 40, 'one of them parked')
 })
 
-test('large values that compete with busy streams are sent about twice, not ten times', needsLane, () => {
+test('large values that compete with busy streams are sent about twice, not ten times', () => {
   const logs = new Map()
   for (let i = 0; i < 20; i++) logs.set(`big${i}`, cut(`big${i}`, 1, 'v'.repeat(8000), 40, { end: 'completed' }))
   for (let i = 0; i < 30; i++) logs.set(`small${i}`, Array.from({ length: 200 }, (_, k) => line(`small${i}`, k + 1, 'x', k === 199 ? { end: 'completed' } : {})))
@@ -406,7 +402,7 @@ test('large values that compete with busy streams are sent about twice, not ten 
   assert.ok(sent <= 20 * 40 * 2.5, `${sent} lines for ${20 * 40}`)
 })
 
-test('a value that can never fit fails its stream once, whole or in parts', needsLane, () => {
+test('a value that can never fit fails its stream once, whole or in parts', () => {
   for (const lines of [[line('big', 1, 'v'.repeat(4000))], cut('big', 1, 'v'.repeat(4000), 10)]) {
     const logs = new Map([['big', lines], ['small', [line('small', 1, 's'.repeat(900))]]]), server = sender(logs)
     const { mux, errors } = isolated({ maxQueuedBytes: 3000, onRequest: r => server.request(r) })
@@ -514,7 +510,7 @@ test('acknowledged events do not survive a minor collection', () => {
   assert.ok(Math.min(...retained) < 100, `${retained.map(Math.round)} bytes for each event`)
 })
 
-test('model: 3,000 schedules of 20 streams lose, repeat and reorder nothing within the memory limit', needsLane, () => {
+test('model: 3,000 schedules of 20 streams lose, repeat and reorder nothing within the memory limit', () => {
   const totals = { parked: 0, cuts: 0, resyncs: 0, cancels: 0, ended: 0 }
   for (let seed = 1; seed <= 3000; seed++) {
     try { schedule(seed, totals) } catch (error) { error.message = `seed ${seed}: ${error.message}`; throw error }
@@ -628,7 +624,7 @@ function schedule(seed, totals) {
   }
 }
 
-test('requests that arrive 50 steps late or twice only delay a stream; a lost one needs a reconnect', needsLane, () => {
+test('requests that arrive 50 steps late or twice only delay a stream; a lost one needs a reconnect', () => {
   const lines = Array.from({ length: 500 }, (_, i) => line('a', i + 1, i, i === 499 ? { end: 'completed' } : {}))
   for (const late of [0, 50]) {
     const server = sender(new Map([['a', lines]])), up = []
@@ -652,7 +648,7 @@ test('requests that arrive 50 steps late or twice only delay a stream; a lost on
   assert.equal(seen, 500)
 })
 
-test('resync() without a reconnect never mixes two runs, and it continues or reports', needsLane, () => {
+test('resync() without a reconnect never mixes two runs, and it continues or reports', () => {
   const totals = { none: 0, right: 0, wrong: 0, asked: 0, failed: 0 }
   for (let seed = 1; seed <= 3000; seed++) {
     try { restart(seed, totals) } catch (error) { error.message = `seed ${seed}: ${error.message}`; throw error }
@@ -660,7 +656,7 @@ test('resync() without a reconnect never mixes two runs, and it continues or rep
   for (const [name, count] of Object.entries(totals)) assert.ok(count > 300, `${name}: ${count}`)
 })
 
-test('a part without its first part and a notice for another run are old lines after resync()', needsLane, () => {
+test('a part without its first part and a notice for another run are old lines after resync()', () => {
   const { mux, errors, take } = isolated()
   mux.register({ stream: 'a', afterSequence: 0 })
   mux.resync({ stream: 'a', afterSequence: 1 })
@@ -749,7 +745,7 @@ function restart(seed, totals) {
   assert.equal(mux.ended('a'), 'completed')
 }
 
-test('without isolate, a value in parts that fails gives its bytes back and can be sent again', needsLane, () => {
+test('without isolate, a value in parts that fails gives its bytes back and can be sent again', () => {
   const cases = {
     'invalid JSON': [{}, cut('a', 1, 'x'.repeat(50), 2)[0], part('a', 2, 2, 2, 'oops')],
     'parse throws': [{}, ...cut('a', 1, 'boom', 2)],
@@ -830,7 +826,7 @@ test('a host callback that throws or closes keeps the state of the others', () =
   assert.deepEqual([mux.stats('b').state, mux.stats('c').state], ['rejoining', 'rejoining'])
 })
 
-test('a stream that fails with a throwing hook still gives its room to a parked one', needsLane, () => {
+test('a stream that fails with a throwing hook still gives its room to a parked one', () => {
   let strict = false
   const { mux, take } = isolated({ maxQueuedBytes: 1000, onStreamError: (_, e) => { if (strict) throw e } })
   for (const stream of ['a', 'b']) mux.register({ stream, afterSequence: 0 })
@@ -996,7 +992,7 @@ test('session: return() ends a waiting next(); cancel() reaches the producer aft
   session.close()
 })
 
-test('session: an error of one stream rejects its next() once, and the name can start again from a snapshot', { ...timed, ...needsLane }, async () => {
+test('session: an error of one stream rejects its next() once, and the name can start again from a snapshot', timed, async () => {
   const logs = new Map([['a', [line('a', 1, 1, { epoch: 'r1' }), line('a', 2, 2, { epoch: 'r2' })]], ['b', numbered('b', 300)]])
   const net = network(logs), events = []
   const session = createStreamSession({ connect: net.connect, parse: v => v, retry: eager(), onDiagnostic: e => events.push(e) })
@@ -1230,7 +1226,7 @@ test('session: wrong options for open() leave the last use of the name alone', t
   session.close()
 })
 
-test('session: a stream that is opened at its end finishes without an event, also before a broken line', { ...timed, ...needsLane }, async () => {
+test('session: a stream that is opened at its end finishes without an event, also before a broken line', timed, async () => {
   for (const tail of [[], [text.encode('{"broken\n')]]) {
     const link = wire(), events = []
     const session = createStreamSession({ connect: () => link, parse: v => v, retry: eager(), onDiagnostic: e => events.push(e.type) })
@@ -1245,7 +1241,7 @@ test('session: a stream that is opened at its end finishes without an event, als
   }
 })
 
-test('session: a name that is opened again without its epoch goes on over the same connection', { ...timed, ...needsLane }, async () => {
+test('session: a name that is opened again without its epoch goes on over the same connection', timed, async () => {
   const net = network(new Map([['a', numbered('a', 30, { epoch: 'r1' })], ['open', [line('open', 1)]]]))
   const session = createStreamSession({ connect: net.connect, parse: v => v, retry: eager() })
   session.open({ stream: 'open', afterSequence: 0 }) // keeps the connection
