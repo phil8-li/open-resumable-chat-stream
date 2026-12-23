@@ -7,3 +7,4 @@ export * from "./multiplexer.js";
 export * from "./transport.js";
 export * from "./reader.js";
 export * from "./retry.js";
+export * from "./durable.js";
