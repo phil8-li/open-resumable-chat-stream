@@ -1,8 +1,10 @@
 import type { StreamRequest } from "./protocol.js";
 import type { ReplayBuffer } from "./replay.js";
+/** The part of a `ReplayBuffer` that a sender reads. A log of any event type fits, because nothing is written here. */
+export type SenderLog = Pick<ReplayBuffer<unknown>, "size" | "epoch" | "ended" | "page" | "subscribe" | "stats">;
 export type FairSenderOptions = {
     /** Authorize and find the log. Returning undefined refuses the stream. */
-    resolve: (stream: string) => ReplayBuffer<unknown> | undefined;
+    resolve: (stream: string) => SenderLog | undefined;
     /** Called once when a client sends a cancel request for an authorized stream. */
     onCancel?: (stream: string) => void;
     /** Maximum concurrent streams per sender (default 1024). */

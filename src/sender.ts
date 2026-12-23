@@ -20,9 +20,12 @@ const STATE_BLOCKED = 2 as const
 type SlotState = typeof STATE_IDLE | typeof STATE_READY | typeof STATE_BLOCKED
 type TierIndex = 0 | 1 | 2
 
+/** The part of a `ReplayBuffer` that a sender reads. A log of any event type fits, because nothing is written here. */
+export type SenderLog = Pick<ReplayBuffer<unknown>, "size" | "epoch" | "ended" | "page" | "subscribe" | "stats">
+
 export type FairSenderOptions = {
   /** Authorize and find the log. Returning undefined refuses the stream. */
-  resolve: (stream: string) => ReplayBuffer<unknown> | undefined
+  resolve: (stream: string) => SenderLog | undefined
   /** Called once when a client sends a cancel request for an authorized stream. */
   onCancel?: (stream: string) => void
   /** Maximum concurrent streams per sender (default 1024). */
@@ -66,7 +69,7 @@ type PendingNotice = {
 
 type StreamSlot = {
   stream: string
-  log: ReplayBuffer<unknown>
+  log: SenderLog
   meta: ReplayMeta | undefined
   pos: number
   epoch: string | undefined
@@ -180,7 +183,7 @@ function encodeNotice(notice: PendingNotice): Uint8Array {
   return encodeLineUtf8(line)
 }
 
-function readLogBounds(log: ReplayBuffer<unknown>, meta: ReplayMeta | undefined): { latest: number; evicted: number } {
+function readLogBounds(log: SenderLog, meta: ReplayMeta | undefined): { latest: number; evicted: number } {
   if (meta !== undefined) {
     return { latest: meta.latest, evicted: meta.evicted }
   }
