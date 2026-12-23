@@ -1,4 +1,4 @@
-import type { StreamDiagnosticEvent } from "./index.js";
+import type { StreamDiagnosticEvent } from "./reader.js";
 import { type MultiplexedDelivery, type MultiplexerDiagnosticEvent, type MultiplexerStats } from "./multiplexer.js";
 import type { Priority, Retry, StreamRequest } from "./protocol.js";
 import { type Cursor, type StreamEnd } from "./wire.js";

@@ -1,5 +1,5 @@
 import { ChatProtocolError } from "./decoder.js"
-import type { StreamDiagnosticEvent } from "./index.js"
+import type { StreamDiagnosticEvent } from "./reader.js"
 import {
   createStreamMultiplexer,
   type MultiplexedDelivery,
