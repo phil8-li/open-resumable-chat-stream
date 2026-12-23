@@ -16,7 +16,22 @@ import {
 const UTF8_ENCODER = new TextEncoder()
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
 const NOTICE_BODY_LIMIT_BYTES = 4096
+const NOTICE_BODY_TIMEOUT_MS = 1000
+const MAX_RETRY_AFTER_MS = 0x7fffffff
 const INITIAL_SSE_LINE_BUFFER = 512
+// Allow leading UTF-8 BOM (3 bytes) plus "data: " prefix (6 bytes) on top of maxBytes.
+const SSE_LINE_PREFIX_ALLOWANCE = 9
+const MESSAGE_SLAB_BYTES = 8192
+const BLOB_OVERHEAD_BYTES = 256
+const LF_BYTE = Uint8Array.of(10)
+const CLOSED = Symbol("closed")
+
+function copyBytes(chunk: Uint8Array, offset = 0): Uint8Array {
+  const view = offset === 0 ? chunk : chunk.subarray(offset)
+  const copy = new Uint8Array(view.byteLength)
+  copy.set(view)
+  return copy
+}
 
 function describeValueType(value: unknown): string {
   if (value === null) return "null"
@@ -45,11 +60,12 @@ function parseRetryAfterMs(header: string | null): number | undefined {
   if (trimmed.length === 0) return undefined
   if (/^\d+$/.test(trimmed)) {
     const seconds = Number(trimmed)
-    return Number.isFinite(seconds) ? seconds * 1000 : undefined
+    if (!Number.isFinite(seconds)) return MAX_RETRY_AFTER_MS
+    return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000)
   }
   const timestamp = Date.parse(trimmed)
   if (Number.isNaN(timestamp)) return undefined
-  return Math.max(0, timestamp - Date.now())
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, timestamp - Date.now()))
 }
 
 async function cancelBody(response: Response): Promise<void> {
@@ -60,53 +76,133 @@ async function cancelBody(response: Response): Promise<void> {
   }
 }
 
-async function readBodyPrefix(response: Response, limit: number): Promise<string | undefined> {
-  const body = response.body
-  if (!body) return undefined
-  const reader = body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  let finished = false
-  try {
-    while (total < limit) {
-      const { done, value } = await reader.read()
-      if (done) {
-        finished = true
-        break
-      }
-      if (!value || value.byteLength === 0) continue
-      const remaining = limit - total
-      if (value.byteLength > remaining) {
-        chunks.push(value.subarray(0, remaining))
-        total += remaining
-        break
-      }
-      chunks.push(value)
-      total += value.byteLength
-    }
-  } catch {
-    return undefined
-  } finally {
-    if (!finished) {
-      await reader.cancel().catch(() => {})
-    }
-    reader.releaseLock()
-  }
-  if (total === 0) return undefined
+function mergeChunks(chunks: Uint8Array[], total: number): Uint8Array {
   const merged = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) {
     merged.set(chunk, offset)
     offset += chunk.byteLength
   }
+  return merged
+}
+
+function isCompleteLineOrNonJson(text: string): boolean {
+  const trimmed = text.replace(/^\uFEFF/, "").trimStart()
+  if (!trimmed.startsWith("{")) return true
   try {
-    return UTF8_DECODER.decode(merged)
+    const parsed = JSON.parse(trimmed)
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+  } catch {
+    return false
+  }
+}
+
+async function readBodyPrefix(
+  response: Response,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const body = response.body
+  if (!body) return undefined
+  if (signal?.aborted) throw createAbortError(signal)
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let finished = false
+  let stopped = false
+  let wakeStop: (() => void) | undefined
+  const stopPromise = new Promise<typeof CLOSED>((resolve) => {
+    wakeStop = () => resolve(CLOSED)
+  })
+  const stop = () => {
+    if (stopped) return
+    stopped = true
+    wakeStop?.()
+    void reader.cancel().catch(() => {})
+  }
+  const timer = setTimeout(stop, NOTICE_BODY_TIMEOUT_MS)
+  signal?.addEventListener("abort", stop, { once: true })
+
+  try {
+    while (total < limit && !stopped) {
+      const readP = reader.read()
+      const step = await Promise.race([readP, stopPromise])
+      if (step === CLOSED) {
+        readP.catch(() => {})
+        break
+      }
+      if (step.done) {
+        finished = true
+        break
+      }
+      const value = step.value
+      if (!value || value.byteLength === 0) continue
+      const remaining = limit - total
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value
+      const lf = slice.indexOf(10)
+      if (lf >= 0) {
+        const upToLf = slice.subarray(0, lf)
+        if (upToLf.byteLength > 0) {
+          chunks.push(copyBytes(upToLf))
+          total += upToLf.byteLength
+        }
+        try {
+          const decoded = UTF8_DECODER.decode(mergeChunks(chunks, total))
+          if (isCompleteLineOrNonJson(decoded)) {
+            return decoded
+          }
+        } catch {
+          return undefined
+        }
+        // Keep the LF and any bytes after it in case the server sent multi-line JSON.
+        const rest = slice.subarray(lf)
+        chunks.push(copyBytes(rest))
+        total += rest.byteLength
+        if (value.byteLength > remaining) break
+        continue
+      }
+      chunks.push(copyBytes(slice))
+      total += slice.byteLength
+      if (value.byteLength > remaining) break
+    }
+  } catch {
+    if (signal?.aborted) throw createAbortError(signal)
+    return undefined
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener("abort", stop)
+    if (!finished) {
+      await reader.cancel().catch(() => {})
+    }
+    try {
+      reader.releaseLock()
+    } catch {
+      // Ignore lock release errors if already released.
+    }
+  }
+  if (signal?.aborted) throw createAbortError(signal)
+  if (total === 0) return undefined
+  try {
+    return UTF8_DECODER.decode(mergeChunks(chunks, total))
   } catch {
     return undefined
   }
 }
 
-async function* emptySource(): AsyncIterable<Uint8Array> {}
+function emptySource(): AsyncIterable<Uint8Array> {
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          return { value: undefined, done: true }
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> {
+          return { value: undefined, done: true }
+        },
+      }
+    },
+  }
+}
 
 function createAbortError(signal?: AbortSignal): unknown {
   if (signal?.reason !== undefined) return signal.reason
@@ -130,8 +226,21 @@ function combineSignals(
     return { signal: anyFn([a, b]), cleanup: () => {} }
   }
   const controller = new AbortController()
-  const abortA = () => controller.abort(a.reason)
-  const abortB = () => controller.abort(b.reason)
+  let cleaned = false
+  const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
+    a.removeEventListener("abort", abortA)
+    b.removeEventListener("abort", abortB)
+  }
+  const abortA = () => {
+    cleanup()
+    controller.abort(a.reason)
+  }
+  const abortB = () => {
+    cleanup()
+    controller.abort(b.reason)
+  }
   if (a.aborted) {
     controller.abort(a.reason)
     return { signal: controller.signal, cleanup: () => {} }
@@ -142,13 +251,7 @@ function combineSignals(
   }
   a.addEventListener("abort", abortA, { once: true })
   b.addEventListener("abort", abortB, { once: true })
-  return {
-    signal: controller.signal,
-    cleanup: () => {
-      a.removeEventListener("abort", abortA)
-      b.removeEventListener("abort", abortB)
-    },
-  }
+  return { signal: controller.signal, cleanup }
 }
 
 export type FetchFramesRequest = {
@@ -195,13 +298,15 @@ export function fetchFrames(
     let response: Response
     try {
       response = await fetchFn(req.url, init)
-    } finally {
+    } catch (err) {
       cleanup()
+      throw err
     }
 
     const status = response.status
     if (status === 204) {
       await cancelBody(response)
+      cleanup()
       return emptySource()
     }
 
@@ -211,6 +316,7 @@ export function fetchFrames(
       if (mediaType === "text/html") {
         const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"))
         await cancelBody(response)
+        cleanup()
         throw new StreamInterruptedError(
           `HTTP ${status} returned text/html.`,
           "HTTP_STATUS",
@@ -218,9 +324,10 @@ export function fetchFrames(
         )
       }
       if (response.body === null) {
+        cleanup()
         return emptySource()
       }
-      const bytes = fromReadableStream(response.body)
+      const bytes = createReadableStreamIterable(response.body, cleanup)
       if (mediaType === "text/event-stream") {
         return fromSse(
           bytes,
@@ -231,7 +338,12 @@ export function fetchFrames(
     }
 
     if (status === 409 || status === 410) {
-      const prefix = await readBodyPrefix(response, NOTICE_BODY_LIMIT_BYTES)
+      let prefix: string | undefined
+      try {
+        prefix = await readBodyPrefix(response, NOTICE_BODY_LIMIT_BYTES, mergedSignal)
+      } finally {
+        cleanup()
+      }
       let requested = cursor.afterSequence
       let earliest = 0
       let latest = 0
@@ -276,11 +388,100 @@ export function fetchFrames(
     if (status === 408 || status === 425 || status === 429 || (status >= 500 && status < 600)) {
       const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"))
       await cancelBody(response)
+      cleanup()
       throw new StreamInterruptedError(`HTTP ${status} response.`, "HTTP_STATUS", retryAfterMs)
     }
 
     await cancelBody(response)
+    cleanup()
     throw new ChatProtocolError(`HTTP ${status} request rejected.`, "REQUEST_REJECTED")
+  }
+}
+
+function createReadableStreamIterable(
+  stream: ReadableStream<Uint8Array>,
+  onCleanup?: () => void,
+): AsyncIterable<Uint8Array> {
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      const reader = stream.getReader()
+      let closed = false
+      let finished = false
+      let closePromise: Promise<void> | undefined
+      let wakeClose: (() => void) | undefined
+      const closedSignal = new Promise<typeof CLOSED>((resolve) => {
+        wakeClose = () => resolve(CLOSED)
+      })
+
+      const runCleanup = () => {
+        if (onCleanup !== undefined) {
+          const fn = onCleanup
+          onCleanup = undefined
+          fn()
+        }
+      }
+
+      const close = (): Promise<void> => {
+        if (closePromise !== undefined) return closePromise
+        closed = true
+        wakeClose?.()
+        closePromise = (async () => {
+          try {
+            if (!finished) {
+              await reader.cancel().catch(() => {})
+            }
+          } finally {
+            try {
+              reader.releaseLock()
+            } catch {
+              // Ignore lock release errors if already released.
+            }
+            runCleanup()
+          }
+        })()
+        return closePromise
+      }
+
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          while (!closed) {
+            const readP = reader.read()
+            let step: ReadableStreamReadResult<Uint8Array> | typeof CLOSED
+            try {
+              step = await Promise.race([readP, closedSignal])
+            } catch (err) {
+              finished = true
+              await close()
+              throw err
+            }
+            if (step === CLOSED) {
+              readP.catch(() => {})
+              return { value: undefined, done: true }
+            }
+            if (step.done) {
+              finished = true
+              await close()
+              return { value: undefined, done: true }
+            }
+            if (closed) {
+              return { value: undefined, done: true }
+            }
+            if (step.value !== undefined) {
+              return { value: step.value, done: false }
+            }
+          }
+          return { value: undefined, done: true }
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> {
+          await close()
+          return { value: undefined, done: true }
+        },
+        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
+          await close()
+          throw err
+        },
+      }
+    },
   }
 }
 
@@ -288,30 +489,17 @@ export function fetchFrames(
  * Adapt a Web `ReadableStream<Uint8Array>` using an explicit reader loop.
  * Works in engines that do not implement `Symbol.asyncIterator` on `ReadableStream`.
  */
-export async function* fromReadableStream(
+export function fromReadableStream(
   stream: ReadableStream<Uint8Array>,
 ): AsyncIterable<Uint8Array> {
-  const reader = stream.getReader()
-  let finished = false
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) {
-        finished = true
-        return
-      }
-      if (value !== undefined) yield value
-    }
-  } finally {
-    if (!finished) {
-      await reader.cancel().catch(() => {})
-    }
-    reader.releaseLock()
-  }
+  return createReadableStreamIterable(stream)
 }
 
 export type MessageEventLike = {
   data?: unknown
+  code?: number
+  wasClean?: boolean
+  reason?: string
 }
 
 export type MessageSource = {
@@ -330,7 +518,7 @@ export type FromMessagesOptions = {
 function ensureTrailingLf(bytes: Uint8Array, copy: boolean): Uint8Array {
   const len = bytes.byteLength
   if (len > 0 && bytes[len - 1] === 10) {
-    return copy ? bytes.slice() : bytes
+    return copy ? copyBytes(bytes) : bytes
   }
   const out = new Uint8Array(len + 1)
   if (len > 0) out.set(bytes)
@@ -350,6 +538,7 @@ function isBlobLike(value: unknown): value is { size: number; arrayBuffer: () =>
 
 type MessageQueueItem =
   | { kind: "bytes"; bytes: Uint8Array; charged: number }
+  | { kind: "slab"; buf: Uint8Array; len: number; charged: number }
   | { kind: "blob"; promise: Promise<Uint8Array>; charged: number }
 
 /**
@@ -380,10 +569,15 @@ export function fromMessages(
   let queueHead = 0
   let bufferedBytes = 0
   let closed = false
+  let iteratorClosed = false
   let failure: unknown = undefined
   let immediateFailure = false
   let detached = false
   let waiter: (() => void) | undefined
+  let wakeClosed: (() => void) | undefined
+  const closedSignal = new Promise<typeof CLOSED>((resolve) => {
+    wakeClosed = () => resolve(CLOSED)
+  })
 
   const wake = () => {
     const fn = waiter
@@ -418,6 +612,19 @@ export function fromMessages(
     signal?.removeEventListener("abort", onAbort)
   }
 
+  const closeIterator = () => {
+    if (iteratorClosed) return
+    iteratorClosed = true
+    clearQueue()
+    detachListeners()
+    if (!closed) {
+      closed = true
+      closePort()
+    }
+    wakeClosed?.()
+    wake()
+  }
+
   const failImmediate = (err: unknown) => {
     if (failure !== undefined) return
     failure = err
@@ -428,53 +635,70 @@ export function fromMessages(
     wake()
   }
 
-  const onMessage = (event: MessageEventLike) => {
-    if (closed || failure !== undefined) return
-    const data = event?.data
-    if (typeof data === "string") {
-      const text = data.endsWith("\n") ? data : `${data}\n`
-      const bytes = UTF8_ENCODER.encode(text)
-      if (bytes.byteLength > maxBufferedBytes - bufferedBytes) {
-        failImmediate(
-          new StreamInterruptedError("Message source exceeded maxBufferedBytes.", "STREAM_INCOMPLETE"),
-        )
+  const pushBytes = (bytes: Uint8Array) => {
+    const len = bytes.byteLength
+    if (len > maxBufferedBytes - bufferedBytes) {
+      failImmediate(
+        new StreamInterruptedError("Message source exceeded maxBufferedBytes.", "STREAM_INCOMPLETE"),
+      )
+      return
+    }
+    bufferedBytes += len
+    if (queueHead < queue.length && len <= MESSAGE_SLAB_BYTES) {
+      const tail = queue[queue.length - 1]
+      if (tail.kind === "slab" && tail.len + len <= tail.buf.byteLength) {
+        tail.buf.set(bytes, tail.len)
+        tail.len += len
+        tail.charged += len
+        wake()
         return
       }
-      bufferedBytes += bytes.byteLength
-      queue.push({ kind: "bytes", bytes, charged: bytes.byteLength })
-      wake()
+      if (tail.kind === "bytes" && tail.bytes.byteLength + len <= MESSAGE_SLAB_BYTES) {
+        const cap = Math.min(MESSAGE_SLAB_BYTES, maxBufferedBytes)
+        if (tail.bytes.byteLength + len <= cap) {
+          const buf = new Uint8Array(cap)
+          buf.set(tail.bytes, 0)
+          buf.set(bytes, tail.bytes.byteLength)
+          queue[queue.length - 1] = {
+            kind: "slab",
+            buf,
+            len: tail.bytes.byteLength + len,
+            charged: tail.charged + len,
+          }
+          wake()
+          return
+        }
+      }
+    }
+    queue.push({ kind: "bytes", bytes, charged: len })
+    wake()
+  }
+
+  const onMessage = (event: MessageEventLike) => {
+    if (closed || iteratorClosed || failure !== undefined) return
+    const data = event?.data
+    if (typeof data === "string") {
+      if (data.length === 0) {
+        pushBytes(LF_BYTE)
+        return
+      }
+      const text = data.endsWith("\n") ? data : `${data}\n`
+      pushBytes(UTF8_ENCODER.encode(text))
       return
     }
     if (data instanceof ArrayBuffer || Object.prototype.toString.call(data) === "[object ArrayBuffer]") {
       const view = new Uint8Array(data as ArrayBuffer)
-      const bytes = ensureTrailingLf(view, true)
-      if (bytes.byteLength > maxBufferedBytes - bufferedBytes) {
-        failImmediate(
-          new StreamInterruptedError("Message source exceeded maxBufferedBytes.", "STREAM_INCOMPLETE"),
-        )
-        return
-      }
-      bufferedBytes += bytes.byteLength
-      queue.push({ kind: "bytes", bytes, charged: bytes.byteLength })
-      wake()
+      pushBytes(ensureTrailingLf(view, true))
       return
     }
     if (ArrayBuffer.isView(data)) {
       const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-      const bytes = ensureTrailingLf(view, true)
-      if (bytes.byteLength > maxBufferedBytes - bufferedBytes) {
-        failImmediate(
-          new StreamInterruptedError("Message source exceeded maxBufferedBytes.", "STREAM_INCOMPLETE"),
-        )
-        return
-      }
-      bufferedBytes += bytes.byteLength
-      queue.push({ kind: "bytes", bytes, charged: bytes.byteLength })
-      wake()
+      pushBytes(ensureTrailingLf(view, true))
       return
     }
     if (isBlobLike(data)) {
-      const charged = data.size + 1
+      const overhead = queueHead < queue.length ? BLOB_OVERHEAD_BYTES : 0
+      const charged = data.size + 1 + overhead
       if (charged > maxBufferedBytes - bufferedBytes) {
         failImmediate(
           new StreamInterruptedError("Message source exceeded maxBufferedBytes.", "STREAM_INCOMPLETE"),
@@ -497,8 +721,20 @@ export function fromMessages(
     )
   }
 
-  const onClose = () => {
+  const onClose = (event?: MessageEventLike) => {
     closed = true
+    const wasClean = event?.wasClean
+    const code = event?.code
+    if (
+      failure === undefined &&
+      (wasClean === false || (typeof code === "number" && code !== 1000 && code !== 1005))
+    ) {
+      const detail = typeof code === "number" ? ` (code ${code})` : ""
+      failure = new StreamInterruptedError(
+        `Message source closed before completion${detail}.`,
+        "STREAM_INCOMPLETE",
+      )
+    }
     detachListeners()
     wake()
   }
@@ -530,62 +766,79 @@ export function fromMessages(
     }
   }
 
-  async function* iterate(): AsyncIterable<Uint8Array> {
-    try {
-      while (true) {
-        if (immediateFailure && failure !== undefined) {
-          throw failure
-        }
-        if (queueHead < queue.length) {
-          const item = queue[queueHead++]
-          if (queueHead >= 64 && queueHead * 2 >= queue.length) {
-            queue.splice(0, queueHead)
-            queueHead = 0
-          }
-          if (item.kind === "bytes") {
-            bufferedBytes -= item.charged
-            yield item.bytes
-          } else {
-            let bytes: Uint8Array
-            try {
-              bytes = await item.promise
-            } catch {
-              throw new StreamInterruptedError("Failed to read Blob message.", "STREAM_INCOMPLETE")
-            } finally {
-              bufferedBytes -= item.charged
-            }
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          while (!iteratorClosed) {
             if (immediateFailure && failure !== undefined) {
-              throw failure
+              const err = failure
+              closeIterator()
+              throw err
             }
-            yield bytes
+            if (queueHead < queue.length) {
+              const item = queue[queueHead++]
+              if (queueHead >= 64 && queueHead * 2 >= queue.length) {
+                queue.splice(0, queueHead)
+                queueHead = 0
+              }
+              if (item.kind === "bytes") {
+                bufferedBytes -= item.charged
+                return { value: item.bytes, done: false }
+              }
+              if (item.kind === "slab") {
+                bufferedBytes -= item.charged
+                return { value: item.buf.subarray(0, item.len), done: false }
+              }
+              let resolved: Uint8Array | typeof CLOSED
+              try {
+                resolved = await Promise.race([item.promise, closedSignal])
+              } catch {
+                bufferedBytes = Math.max(0, bufferedBytes - item.charged)
+                closeIterator()
+                throw new StreamInterruptedError("Failed to read Blob message.", "STREAM_INCOMPLETE")
+              }
+              bufferedBytes = Math.max(0, bufferedBytes - item.charged)
+              if (resolved === CLOSED || iteratorClosed) {
+                return { value: undefined, done: true }
+              }
+              if (immediateFailure && failure !== undefined) {
+                const err = failure
+                closeIterator()
+                throw err
+              }
+              return { value: resolved, done: false }
+            }
+            if (failure !== undefined) {
+              const err = failure
+              closeIterator()
+              throw err
+            }
+            if (closed) {
+              closeIterator()
+              return { value: undefined, done: true }
+            }
+            await new Promise<void>((resolve) => {
+              waiter = resolve
+            })
           }
-          continue
-        }
-        if (failure !== undefined) {
-          throw failure
-        }
-        if (closed) {
-          return
-        }
-        await new Promise<void>((resolve) => {
-          waiter = resolve
-        })
+          return { value: undefined, done: true }
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> {
+          closeIterator()
+          return { value: undefined, done: true }
+        },
+        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
+          closeIterator()
+          throw err
+        },
       }
-    } finally {
-      clearQueue()
-      detachListeners()
-      if (!closed) {
-        closed = true
-        closePort()
-      }
-    }
+    },
   }
-
-  return iterate()
 }
 
 export type FromSseOptions = {
-  /** Maximum UTF-8 bytes per SSE line or assembled event payload (default 8 MiB). */
+  /** Maximum UTF-8 bytes per SSE event payload (default 8 MiB). */
   maxBytes?: number
 }
 
@@ -593,9 +846,10 @@ export type FromSseOptions = {
  * Convert a Server-Sent Events byte stream into NDJSON frames.
  * One frame per event. Comment lines become blank heartbeat lines (`\n`).
  * Handles CR, LF, CRLF, multi-line `data:` events, and a leading UTF-8 BOM.
+ * Truncated lines or unterminated events at EOF raise `StreamInterruptedError` (`STREAM_INCOMPLETE`).
  * Receivers take their position from the frame itself, never from SSE `id:`.
  */
-export async function* fromSse(
+export function fromSse(
   source: AsyncIterable<Uint8Array>,
   options: FromSseOptions = {},
 ): AsyncIterable<Uint8Array> {
@@ -603,152 +857,230 @@ export async function* fromSse(
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new ChatProtocolError("The chat frame limit is invalid.", "INVALID_OPTIONS")
   }
+  const maxLineBytes = Math.min(Number.MAX_SAFE_INTEGER, maxBytes + SSE_LINE_PREFIX_ALLOWANCE)
 
-  let lineBuf = new Uint8Array(Math.min(maxBytes, INITIAL_SSE_LINE_BUFFER))
-  let lineLen = 0
-  let pendingCr = false
-  let sawFirstLine = false
-  const dataLines: string[] = []
-  let dataBytes = 0
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      const iter = source[Symbol.asyncIterator]()
+      let closed = false
+      let innerDone = false
+      let closePromise: Promise<void> | undefined
+      let wakeClose: (() => void) | undefined
+      const closedSignal = new Promise<typeof CLOSED>((resolve) => {
+        wakeClose = () => resolve(CLOSED)
+      })
 
-  const appendLineBytes = (chunk: Uint8Array, start: number, end: number): void => {
-    const count = end - start
-    if (count === 0) return
-    const required = lineLen + count
-    if (required > maxBytes) {
-      throw new ChatProtocolError("The SSE event exceeded the frame byte limit.", "FRAME_BYTE_LIMIT")
-    }
-    if (required > lineBuf.byteLength) {
-      const next = new Uint8Array(Math.min(maxBytes, Math.max(required, lineBuf.byteLength * 2)))
-      next.set(lineBuf.subarray(0, lineLen))
-      lineBuf = next
-    }
-    lineBuf.set(chunk.subarray(start, end), lineLen)
-    lineLen = required
-  }
+      let lineBuf = new Uint8Array(Math.min(maxLineBytes, INITIAL_SSE_LINE_BUFFER))
+      let lineLen = 0
+      let pendingCr = false
+      let sawFirstLine = false
+      let lastBomBytes = 0
+      const dataLines: string[] = []
+      let dataBytes = 0
+      const outQueue: Uint8Array[] = []
+      let outHead = 0
 
-  const decodeLine = (bytes: Uint8Array): string => {
-    let text: string
-    try {
-      text = UTF8_DECODER.decode(bytes)
-    } catch {
-      throw new ChatProtocolError("The SSE stream returned invalid UTF-8.", "INVALID_UTF8")
-    }
-    if (!sawFirstLine) {
-      sawFirstLine = true
-      if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
-        return text.slice(1)
-      }
-    }
-    return text
-  }
-
-  const handleLine = (line: string, rawByteLen: number): Uint8Array | undefined => {
-    if (line.length === 0) {
-      if (dataLines.length === 0) return undefined
-      const payload = dataLines.length === 1 ? dataLines[0] : dataLines.join(" ")
-      dataLines.length = 0
-      dataBytes = 0
-      const out = UTF8_ENCODER.encode(`${payload}\n`)
-      if (out.byteLength - 1 > maxBytes) {
-        throw new ChatProtocolError("The SSE event exceeded the frame byte limit.", "FRAME_BYTE_LIMIT")
-      }
-      return out
-    }
-    if (line.charCodeAt(0) === 58) {
-      // SSE comment line -> NDJSON blank heartbeat line.
-      return Uint8Array.of(10)
-    }
-    const colon = line.indexOf(":")
-    const field = colon < 0 ? line : line.slice(0, colon)
-    if (field === "data") {
-      const value =
-        colon < 0
-          ? ""
-          : line.charCodeAt(colon + 1) === 32
-            ? line.slice(colon + 2)
-            : line.slice(colon + 1)
-      const valueBytes = colon < 0 ? 0 : rawByteLen - (colon + (line.charCodeAt(colon + 1) === 32 ? 2 : 1))
-      const added = (dataLines.length > 0 ? 1 : 0) + Math.max(0, valueBytes)
-      if (dataBytes + added > maxBytes) {
-        throw new ChatProtocolError("The SSE event exceeded the frame byte limit.", "FRAME_BYTE_LIMIT")
-      }
-      dataBytes += added
-      dataLines.push(value)
-    }
-    return undefined
-  }
-
-  const iter = source[Symbol.asyncIterator]()
-  let done = false
-  try {
-    while (true) {
-      const step = await iter.next()
-      if (step.done) {
-        done = true
-        break
-      }
-      const chunk = step.value
-      if (!isByteChunk(chunk)) {
-        throw new ChatProtocolError(
-          `Expected Uint8Array chunks but got ${describeValueType(chunk)}. Convert the source with fromMessages() or fromSse().`,
-          "INVALID_CHUNK",
-        )
-      }
-      const len = chunk.byteLength
-      let i = 0
-      if (pendingCr) {
-        pendingCr = false
-        if (len > 0 && chunk[0] === 10) i = 1
-      }
-      let segStart = i
-      while (i < len) {
-        const b = chunk[i]
-        if (b === 10 || b === 13) {
-          let line: string
-          let rawLen: number
-          if (lineLen === 0) {
-            rawLen = i - segStart
-            if (rawLen > maxBytes) {
-              throw new ChatProtocolError(
-                "The SSE event exceeded the frame byte limit.",
-                "FRAME_BYTE_LIMIT",
-              )
-            }
-            line = rawLen === 0 ? "" : decodeLine(chunk.subarray(segStart, i))
-            if (!sawFirstLine) sawFirstLine = true
-          } else {
-            appendLineBytes(chunk, segStart, i)
-            rawLen = lineLen
-            lineLen = 0
-            line = decodeLine(lineBuf.subarray(0, rawLen))
+      const close = (): Promise<void> => {
+        if (closePromise !== undefined) return closePromise
+        closed = true
+        outQueue.length = 0
+        outHead = 0
+        wakeClose?.()
+        closePromise = (async () => {
+          if (!innerDone) {
+            await iter.return?.().catch(() => {})
           }
-          if (b === 13) {
-            if (i + 1 < len) {
-              if (chunk[i + 1] === 10) i++
-            } else {
-              pendingCr = true
-            }
-          }
-          segStart = i + 1
-          const out = handleLine(line, rawLen)
-          if (out !== undefined) yield out
+        })()
+        return closePromise
+      }
+
+      const appendLineBytes = (chunk: Uint8Array, start: number, end: number): void => {
+        const count = end - start
+        if (count === 0) return
+        const required = lineLen + count
+        if (required > maxLineBytes) {
+          throw new ChatProtocolError("The SSE event exceeded the frame byte limit.", "FRAME_BYTE_LIMIT")
         }
-        i++
+        if (required > lineBuf.byteLength) {
+          const next = new Uint8Array(Math.min(maxLineBytes, Math.max(required, lineBuf.byteLength * 2)))
+          next.set(lineBuf.subarray(0, lineLen))
+          lineBuf = next
+        }
+        lineBuf.set(chunk.subarray(start, end), lineLen)
+        lineLen = required
       }
-      if (segStart < len) {
-        appendLineBytes(chunk, segStart, len)
+
+      const decodeLine = (bytes: Uint8Array): string => {
+        let text: string
+        try {
+          text = UTF8_DECODER.decode(bytes)
+        } catch {
+          throw new ChatProtocolError("The SSE stream returned invalid UTF-8.", "INVALID_UTF8")
+        }
+        lastBomBytes = 0
+        if (!sawFirstLine) {
+          sawFirstLine = true
+          if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+            lastBomBytes = 3
+            if (text.length > 0 && text.charCodeAt(0) === 0xfeff) {
+              return text.slice(1)
+            }
+          }
+        }
+        return text
       }
-    }
-    if (lineLen > 0) {
-      // Validate trailing bytes are well-formed UTF-8; per WHATWG SSE, unterminated events are not dispatched.
-      decodeLine(lineBuf.subarray(0, lineLen))
-      lineLen = 0
-    }
-  } finally {
-    if (!done) {
-      await iter.return?.().catch(() => {})
-    }
+
+      const handleLine = (line: string, contentByteLen: number): void => {
+        if (line.length === 0) {
+          if (dataLines.length === 0) return
+          const payload = dataLines.length === 1 ? dataLines[0] : dataLines.join(" ")
+          dataLines.length = 0
+          dataBytes = 0
+          const out = UTF8_ENCODER.encode(`${payload}\n`)
+          if (out.byteLength - 1 > maxBytes) {
+            throw new ChatProtocolError("The SSE event exceeded the frame byte limit.", "FRAME_BYTE_LIMIT")
+          }
+          outQueue.push(out)
+          return
+        }
+        if (line.charCodeAt(0) === 58) {
+          // SSE comment line -> NDJSON blank heartbeat line.
+          outQueue.push(LF_BYTE)
+          return
+        }
+        const colon = line.indexOf(":")
+        const field = colon < 0 ? line : line.slice(0, colon)
+        if (field === "data") {
+          const hasSpace = colon >= 0 && line.charCodeAt(colon + 1) === 32
+          const value = colon < 0 ? "" : hasSpace ? line.slice(colon + 2) : line.slice(colon + 1)
+          const valueBytes = colon < 0 ? 0 : contentByteLen - (colon + (hasSpace ? 2 : 1))
+          const added = (dataLines.length > 0 ? 1 : 0) + Math.max(0, valueBytes)
+          if (dataBytes + added > maxBytes) {
+            throw new ChatProtocolError("The SSE event exceeded the frame byte limit.", "FRAME_BYTE_LIMIT")
+          }
+          dataBytes += added
+          dataLines.push(value)
+        }
+      }
+
+      const processChunk = (chunk: Uint8Array): void => {
+        if (!isByteChunk(chunk)) {
+          throw new ChatProtocolError(
+            `Expected Uint8Array chunks but got ${describeValueType(chunk)}. Convert the source with fromMessages() or fromSse().`,
+            "INVALID_CHUNK",
+          )
+        }
+        const len = chunk.byteLength
+        if (len === 0) return
+        let i = 0
+        if (pendingCr) {
+          pendingCr = false
+          if (chunk[0] === 10) i = 1
+        }
+        let segStart = i
+        while (i < len) {
+          const b = chunk[i]
+          if (b === 10 || b === 13) {
+            let line: string
+            let rawLen: number
+            if (lineLen === 0) {
+              rawLen = i - segStart
+              if (rawLen > maxLineBytes) {
+                throw new ChatProtocolError(
+                  "The SSE event exceeded the frame byte limit.",
+                  "FRAME_BYTE_LIMIT",
+                )
+              }
+              lastBomBytes = 0
+              line = rawLen === 0 ? "" : decodeLine(chunk.subarray(segStart, i))
+              if (!sawFirstLine) sawFirstLine = true
+            } else {
+              appendLineBytes(chunk, segStart, i)
+              rawLen = lineLen
+              lineLen = 0
+              line = decodeLine(lineBuf.subarray(0, rawLen))
+            }
+            if (b === 13) {
+              if (i + 1 < len) {
+                if (chunk[i + 1] === 10) i++
+              } else {
+                pendingCr = true
+              }
+            }
+            segStart = i + 1
+            handleLine(line, rawLen - lastBomBytes)
+          }
+          i++
+        }
+        if (segStart < len) {
+          appendLineBytes(chunk, segStart, len)
+        }
+      }
+
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          while (true) {
+            if (outHead < outQueue.length) {
+              const value = outQueue[outHead++]
+              if (outHead === outQueue.length) {
+                outQueue.length = 0
+                outHead = 0
+              }
+              return { value, done: false }
+            }
+            if (closed) return { value: undefined, done: true }
+
+            const nextP = iter.next()
+            let step: IteratorResult<Uint8Array> | typeof CLOSED
+            try {
+              step = await Promise.race([nextP, closedSignal])
+            } catch (err) {
+              innerDone = true
+              await close()
+              throw err
+            }
+            if (step === CLOSED || closed) {
+              nextP.catch(() => {})
+              return { value: undefined, done: true }
+            }
+            if (step.done) {
+              innerDone = true
+              closed = true
+              if (lineLen > 0) {
+                const len = lineLen
+                lineLen = 0
+                // Validate trailing bytes are well-formed UTF-8 before reporting truncation.
+                decodeLine(lineBuf.subarray(0, len))
+                throw new StreamInterruptedError("SSE stream ended mid-line.", "STREAM_INCOMPLETE")
+              }
+              if (dataLines.length > 0) {
+                dataLines.length = 0
+                dataBytes = 0
+                throw new StreamInterruptedError(
+                  "SSE stream ended with an unterminated event.",
+                  "STREAM_INCOMPLETE",
+                )
+              }
+              return { value: undefined, done: true }
+            }
+            try {
+              processChunk(step.value)
+            } catch (err) {
+              await close()
+              throw err
+            }
+          }
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> {
+          await close()
+          return { value: undefined, done: true }
+        },
+        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
+          await close()
+          throw err
+        },
+      }
+    },
   }
 }
 
@@ -766,41 +1098,105 @@ function extractSequenceId(line: string): number | undefined {
  * Each frame becomes one SSE event with `id:` set to its `sequence` when present.
  * Blank heartbeat lines become SSE comment lines (`:\n\n`).
  */
-export async function* toSse(
+export function toSse(
   source: AsyncIterable<Uint8Array>,
 ): AsyncIterable<Uint8Array> {
-  const decoder = new ChatNdjsonDecoder()
-  const iter = source[Symbol.asyncIterator]()
-  let done = false
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      const decoder = new ChatNdjsonDecoder()
+      const iter = source[Symbol.asyncIterator]()
+      let closed = false
+      let innerDone = false
+      let closePromise: Promise<void> | undefined
+      let wakeClose: (() => void) | undefined
+      const closedSignal = new Promise<typeof CLOSED>((resolve) => {
+        wakeClose = () => resolve(CLOSED)
+      })
+      const outQueue: Uint8Array[] = []
+      let outHead = 0
 
-  const formatLine = (line: string): Uint8Array => {
-    if (isBlankLine(line)) {
-      return UTF8_ENCODER.encode(":\n\n")
-    }
-    const clean = line.endsWith("\r") ? line.slice(0, -1) : line
-    const seq = extractSequenceId(clean)
-    const sse = seq !== undefined ? `id: ${seq}\ndata: ${clean}\n\n` : `data: ${clean}\n\n`
-    return UTF8_ENCODER.encode(sse)
-  }
+      const close = (): Promise<void> => {
+        if (closePromise !== undefined) return closePromise
+        closed = true
+        outQueue.length = 0
+        outHead = 0
+        wakeClose?.()
+        closePromise = (async () => {
+          if (!innerDone) {
+            await iter.return?.().catch(() => {})
+          }
+        })()
+        return closePromise
+      }
 
-  try {
-    while (true) {
-      const step = await iter.next()
-      if (step.done) {
-        done = true
-        break
+      const formatLine = (line: string): Uint8Array => {
+        if (isBlankLine(line)) {
+          return UTF8_ENCODER.encode(":\n\n")
+        }
+        let clean = line.endsWith("\r") ? line.slice(0, -1) : line
+        if (clean.indexOf("\r") >= 0) {
+          clean = clean.replaceAll("\r", " ")
+        }
+        const seq = extractSequenceId(clean)
+        const sse = seq !== undefined ? `id: ${seq}\ndata: ${clean}\n\n` : `data: ${clean}\n\n`
+        return UTF8_ENCODER.encode(sse)
       }
-      for (const line of decoder.push(step.value)) {
-        yield formatLine(line)
+
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          while (true) {
+            if (outHead < outQueue.length) {
+              const value = outQueue[outHead++]
+              if (outHead === outQueue.length) {
+                outQueue.length = 0
+                outHead = 0
+              }
+              return { value, done: false }
+            }
+            if (closed || innerDone) return { value: undefined, done: true }
+
+            const nextP = iter.next()
+            let step: IteratorResult<Uint8Array> | typeof CLOSED
+            try {
+              step = await Promise.race([nextP, closedSignal])
+            } catch (err) {
+              innerDone = true
+              await close()
+              throw err
+            }
+            if (step === CLOSED || closed) {
+              nextP.catch(() => {})
+              return { value: undefined, done: true }
+            }
+            try {
+              if (step.done) {
+                innerDone = true
+                decoder.finishEach((line) => {
+                  outQueue.push(formatLine(line))
+                })
+                if (outHead < outQueue.length) continue
+                closed = true
+                return { value: undefined, done: true }
+              }
+              decoder.pushEach(step.value, (line) => {
+                outQueue.push(formatLine(line))
+              })
+            } catch (err) {
+              await close()
+              throw err
+            }
+          }
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> {
+          await close()
+          return { value: undefined, done: true }
+        },
+        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
+          await close()
+          throw err
+        },
       }
-    }
-    for (const line of decoder.finish()) {
-      yield formatLine(line)
-    }
-  } finally {
-    if (!done) {
-      await iter.return?.().catch(() => {})
-    }
+    },
   }
 }
 
@@ -808,10 +1204,80 @@ export async function* toSse(
  * Convert an in-process sync or async iterable of frames into NDJSON bytes via `encode()`.
  * Useful for local agents, in-memory pipelines, and tests.
  */
-export async function* fromFrames<T>(
+export function fromFrames<T>(
   frames: Iterable<Frame<T>> | AsyncIterable<Frame<T>>,
 ): AsyncIterable<Uint8Array> {
-  for await (const frame of frames) {
-    yield encode(frame)
+  return {
+    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
+      const isAsync = Symbol.asyncIterator in frames
+      const iter = isAsync
+        ? (frames as AsyncIterable<Frame<T>>)[Symbol.asyncIterator]()
+        : (frames as Iterable<Frame<T>>)[Symbol.iterator]()
+      let closed = false
+      let innerDone = false
+      let closePromise: Promise<void> | undefined
+      let wakeClose: (() => void) | undefined
+      const closedSignal = new Promise<typeof CLOSED>((resolve) => {
+        wakeClose = () => resolve(CLOSED)
+      })
+
+      const close = (): Promise<void> => {
+        if (closePromise !== undefined) return closePromise
+        closed = true
+        wakeClose?.()
+        closePromise = (async () => {
+          if (!innerDone) {
+            try {
+              await iter.return?.()
+            } catch {
+              // Ignore inner iterator close errors.
+            }
+          }
+        })()
+        return closePromise
+      }
+
+      return {
+        async next(): Promise<IteratorResult<Uint8Array>> {
+          if (closed) return { value: undefined, done: true }
+          let step: IteratorResult<Frame<T>> | typeof CLOSED
+          try {
+            if (isAsync) {
+              const nextP = (iter as AsyncIterator<Frame<T>>).next()
+              step = await Promise.race([nextP, closedSignal])
+              if (step === CLOSED || closed) {
+                nextP.catch(() => {})
+                return { value: undefined, done: true }
+              }
+            } else {
+              step = (iter as Iterator<Frame<T>>).next()
+            }
+          } catch (err) {
+            innerDone = true
+            await close()
+            throw err
+          }
+          if (step.done) {
+            innerDone = true
+            closed = true
+            return { value: undefined, done: true }
+          }
+          try {
+            return { value: encode(step.value), done: false }
+          } catch (err) {
+            await close()
+            throw err
+          }
+        },
+        async return(): Promise<IteratorResult<Uint8Array>> {
+          await close()
+          return { value: undefined, done: true }
+        },
+        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
+          await close()
+          throw err
+        },
+      }
+    },
   }
 }

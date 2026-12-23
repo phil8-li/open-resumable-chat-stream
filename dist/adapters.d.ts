@@ -21,6 +21,9 @@ export declare function fetchFrames(options: FetchFramesOptions): (cursor: Curso
 export declare function fromReadableStream(stream: ReadableStream<Uint8Array>): AsyncIterable<Uint8Array>;
 export type MessageEventLike = {
     data?: unknown;
+    code?: number;
+    wasClean?: boolean;
+    reason?: string;
 };
 export type MessageSource = {
     addEventListener(type: string, listener: (event: MessageEventLike) => void): void;
@@ -39,13 +42,14 @@ export type FromMessagesOptions = {
  */
 export declare function fromMessages(port: MessageSource, options?: FromMessagesOptions): AsyncIterable<Uint8Array>;
 export type FromSseOptions = {
-    /** Maximum UTF-8 bytes per SSE line or assembled event payload (default 8 MiB). */
+    /** Maximum UTF-8 bytes per SSE event payload (default 8 MiB). */
     maxBytes?: number;
 };
 /**
  * Convert a Server-Sent Events byte stream into NDJSON frames.
  * One frame per event. Comment lines become blank heartbeat lines (`\n`).
  * Handles CR, LF, CRLF, multi-line `data:` events, and a leading UTF-8 BOM.
+ * Truncated lines or unterminated events at EOF raise `StreamInterruptedError` (`STREAM_INCOMPLETE`).
  * Receivers take their position from the frame itself, never from SSE `id:`.
  */
 export declare function fromSse(source: AsyncIterable<Uint8Array>, options?: FromSseOptions): AsyncIterable<Uint8Array>;

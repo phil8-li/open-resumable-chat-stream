@@ -2,7 +2,7 @@
 
 The core state machine (`readFrames`, `readResumableFrames`, `reader`, `createStreamMultiplexer`) only consumes `Uint8Array` chunks of NDJSON. It does not depend on HTTP, SSE, WebSocket, or any runtime-specific API.
 
-Import the adapters from the `/adapters` subpath or the package root. Every adapter returns an `AsyncIterable<Uint8Array>` that closes its underlying source when the consumer stops iterating (`return()`), holds no global state, and imports no Node-only modules.
+Import the adapters from the `/adapters` subpath or the package root. Every adapter returns an `AsyncIterable<Uint8Array>` that closes its underlying source immediately when the consumer stops iterating (`return()`, including before the first read or while a read is waiting), holds no global state, and imports no Node-only modules.
 
 ## HTTP Streaming and SSE: `fetchFrames`
 
@@ -35,26 +35,28 @@ for await (const { frame, ack } of readResumableFrames(connect, {
 | `2xx` | `text/event-stream` | Decoded through `fromSse(fromReadableStream(body))`. |
 | `2xx` | `text/html` | Cancels body and throws `StreamInterruptedError(..., "HTTP_STATUS")` (retryable). Protects against proxy or captive-portal error pages. |
 | `2xx` | other | Returned through `fromReadableStream(body)`. |
-| `408`, `425`, `429`, `5xx` | any | Cancels body and throws `StreamInterruptedError(..., "HTTP_STATUS", retryAfterMs)`. Parses `Retry-After` in seconds or HTTP-date format. |
-| `409`, `410` | any | Reads up to 4 KiB of the body for a JSON notice (`requested`, `earliest`, `latest`, optional `reason` and `epoch`), cancels the rest, and throws `ReplayWindowExpiredError`. Falls back to the requested cursor and zeros if the body has no notice. |
+| `408`, `425`, `429`, `5xx` | any | Cancels body and throws `StreamInterruptedError(..., "HTTP_STATUS", retryAfterMs)`. Parses `Retry-After` in seconds or HTTP-date format, capped at `2^31 - 1` ms so `setTimeout` never overflows. |
+| `409`, `410` | any | Reads up to 4 KiB (stopping at the first complete JSON notice line or after 1 s) for a JSON notice (`requested`, `earliest`, `latest`, optional `reason` and `epoch`), cancels the rest, and throws `ReplayWindowExpiredError`. Falls back to the requested cursor and zeros if the body has no notice. |
 | Other `4xx` | any | Cancels body and throws `ChatProtocolError(..., "REQUEST_REJECTED")` (fatal, never retried). |
 
 Error messages include the HTTP status code and never include the response body or the URL query string.
 
 ## Web `ReadableStream`: `fromReadableStream`
 
-`fromReadableStream(stream)` reads a `ReadableStream<Uint8Array>` with `stream.getReader()`, cancels the reader on early exit, and always releases the lock. Use it in runtimes where `ReadableStream` does not implement `Symbol.asyncIterator`.
+`fromReadableStream(stream)` reads a `ReadableStream<Uint8Array>` with `stream.getReader()`, cancels the reader immediately on `return()`, and always releases the lock. Use it in runtimes where `ReadableStream` does not implement `Symbol.asyncIterator`.
 
 ## Server-Sent Events: `fromSse` and `toSse`
 
 - `fromSse(source, { maxBytes? })` converts SSE bytes into NDJSON bytes.
   - Emits one NDJSON frame per SSE event.
   - Converts SSE comment lines (`: ...`) into blank NDJSON heartbeat lines (`\n`).
-  - Handles `LF`, `CR`, and `CRLF` line endings across arbitrary chunk splits, multiple `data:` lines per event, and a leading UTF-8 BOM.
-  - Enforces `maxBytes` (default 8 MiB) on each line and assembled event payload.
+  - Handles `LF`, `CR`, and `CRLF` line endings across arbitrary chunk splits (including empty chunks), multiple `data:` lines per event, and a leading UTF-8 BOM.
+  - Enforces `maxBytes` (default 8 MiB) on the assembled event payload, allowing the SSE `data: ` prefix and optional BOM on the raw line so any NDJSON frame up to `maxBytes` round-trips cleanly.
+  - Unlike WHATWG `EventSource`, which silently discards an unterminated event at EOF, `fromSse` throws `StreamInterruptedError(..., "STREAM_INCOMPLETE")` if the stream ends with a partial line or buffered `data:` lines without a terminating blank line.
   - Ignores `id:` for sequence tracking: the receiver always takes its position from the JSON frame's `sequence`, `cursor`, and `epoch`.
 - `toSse(source)` converts NDJSON bytes into SSE bytes.
   - Sets `id:` to the frame's `sequence` when present.
+  - Replaces any internal `CR` whitespace inside a JSON line with a space so the SSE frame stays intact.
   - Converts blank heartbeat lines into `:\n\n`.
 
 ## WebSocket, `MessagePort`, and `Worker`: `fromMessages`
@@ -64,9 +66,10 @@ Error messages include the HTTP status code and never include the response body 
 - Calls `port.start()` when present (required for `MessagePort`).
 - Accepts `string`, `ArrayBuffer`, any `ArrayBufferView`, or `Blob` payloads, preserving message order.
 - Appends a trailing `LF` (`0x0A`) when a message does not end with one.
-- Push sources cannot pause upstream delivery, so `fromMessages` bounds its internal queue to `maxBufferedBytes` (default 8 MiB). If the buffer fills, it clears the queue, closes the port, and throws `StreamInterruptedError`.
-- An `"error"` event closes the port and throws `StreamInterruptedError`.
-- Leaving the consumer loop (`return()`) or aborting `signal` removes all listeners and closes the port.
+- Push sources cannot pause upstream delivery, so `fromMessages` bounds its internal queue to `maxBufferedBytes` (default 8 MiB), coalescing small backed-up byte messages into slabs and accounting for queued `Blob` overhead so actual memory stays bounded. If the buffer fills, it clears the queue, closes the port if `close()` exists, and throws `StreamInterruptedError`.
+- An `"error"` event closes the port (when `close()` exists) and throws `StreamInterruptedError`.
+- A `"close"` event ends cleanly only when `wasClean !== false` and the close `code` is absent, `1000` (Normal Closure), or `1005` (No Status Received). An unclean close (`wasClean === false`, such as a dropped TCP connection with code `1006`) or any other close code (such as `1001`, `1011`, `1012`, `1013`) drains already-queued messages and then throws `StreamInterruptedError(..., "STREAM_INCOMPLETE")`.
+- Leaving the consumer loop (`return()`) or aborting `signal` immediately removes all listeners and calls `port.close()` when present (`WebSocket`, `MessagePort`). A `Worker` has `terminate()` and no `close()`, so `fromMessages` detaches its listeners and leaves terminating the `Worker` to the host.
 
 ## In-Process Objects: `fromFrames`
 
@@ -74,4 +77,4 @@ Error messages include the HTTP status code and never include the response body 
 
 ## Buffer Ownership
 
-`ChatNdjsonDecoder` and `FrameScanner` retain unread slices of the caller's `Uint8Array` chunks until those lines are consumed. If your transport reuses a pooled read buffer (such as a BYOB reader or socket slab), call `detach()` before overwriting the buffer, or pass a fresh copy.
+`ChatNdjsonDecoder` retains unread slices of the caller's `Uint8Array` chunks until those lines are consumed. If your transport reuses a pooled read buffer (such as a BYOB reader or socket slab), call `detach()` on the decoder before overwriting the buffer, or pass a fresh copy.
