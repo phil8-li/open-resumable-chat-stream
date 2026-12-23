@@ -762,10 +762,15 @@ test('session: retry gives up, protocol errors do not retry, and a later stream 
   assert.deepEqual(await read(session.open({ stream: 'a', afterSequence: 0 })), [1, 2, 3])
 
   const broken = createStreamSession({
-    connect: () => ({ send() {}, source: (async function* () { yield text.encode('{"broken\n') })() }), parse: v => v, retry: eager(),
+    connect: () => ({ send() {}, source: (async function* () { yield join(line('a', 1), text.encode('{"broken\n')) })() }), parse: v => v, retry: eager(),
+    idleTimeoutMs: Infinity, connectTimeoutMs: Infinity, closeTimeoutMs: Infinity,
   })
-  await assert.rejects(broken.open({ stream: 'a', afterSequence: 0 }).next(), { code: 'INVALID_JSON' })
+  const last = broken.open({ stream: 'a', afterSequence: 0 })
+  assert.equal((await last.next()).value.frame.sequence, 1) // the event before the broken line
+  await assert.rejects(last.next(), { code: 'INVALID_JSON' })
   assert.equal(broken.stats().reconnects, 0)
+  const wrong = createStreamSession({ connect: async () => (async function* () {})(), parse: v => v, retry: eager() })
+  await assert.rejects(wrong.open({ stream: 'a', afterSequence: 0 }).next(), { code: 'INVALID_OPTIONS' })
 })
 
 test('session: silence, a hanging connect, a hanging close and a failed send all lead to a new connection', { ...timed, ...needsLane }, async () => {

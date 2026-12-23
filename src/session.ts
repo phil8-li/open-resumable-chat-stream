@@ -74,15 +74,19 @@ type Handle<T> = {
 export function createStreamSession<T>(options: SessionOptions<T>): StreamSession<T> {
   const {
     connect, parse, retry, onDiagnostic, signal,
-    idleTimeoutMs = 45_000, connectTimeoutMs = 15_000, closeTimeoutMs = 500,
     maxStreams, maxQueuedFramesPerStream, maxQueuedBytes, maxBytes,
   } = options ?? {} as SessionOptions<T>
   if (typeof connect !== "function" || typeof retry?.next !== "function" || typeof retry.progress !== "function") {
     throw new ChatProtocolError("A stream session needs connect and retry", "INVALID_OPTIONS")
   }
-  for (const [name, value] of Object.entries({ idleTimeoutMs, connectTimeoutMs, closeTimeoutMs })) {
+  const limit = (name: "idleTimeoutMs" | "connectTimeoutMs" | "closeTimeoutMs", fallback: number) => {
+    const value = options[name] ?? fallback
     if (typeof value !== "number" || !(value > 0)) throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS")
+    return Math.min(value, 2 ** 31 - 1) // a longer timer would fire at once
   }
+  const idleTimeoutMs = limit("idleTimeoutMs", 45_000)
+  const connectTimeoutMs = limit("connectTimeoutMs", 15_000)
+  const closeTimeoutMs = limit("closeTimeoutMs", 500)
   signal?.throwIfAborted()
 
   /** Streams whose iterator is not finished. */
@@ -201,7 +205,7 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
   }
 
   /** One operation at a time. Its late result or error is ignored. */
-  async function pending<V>(operation: PromiseLike<V> | V, limitMs = Infinity, message = ""): Promise<V> {
+  async function pending<V>(operation: PromiseLike<V> | V, limitMs = 0, message = ""): Promise<V> {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       return await new Promise<V>((resolve, reject) => {
@@ -209,7 +213,7 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
         Promise.resolve(operation).then(resolve, reject)
         if (broken) reject(broken.error)
         else if (!wanted()) reject(IDLE)
-        else if (limitMs !== Infinity) {
+        else if (limitMs > 0) {
           timer = setTimeout(() => reject(new StreamInterruptedError(message, "CONNECT_TIMEOUT")), limitMs)
         }
       })
@@ -308,6 +312,10 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
       opening = Promise.resolve(connect(requests, own.signal))
       const opened = await pending(opening, connectTimeoutMs, "The connection did not open in time.")
       taken = true
+      if (typeof opened?.source?.[Symbol.asyncIterator] !== "function" || typeof opened.send !== "function") {
+        // A wrong return type would look like an outage that never ends.
+        throw new ChatProtocolError("connect must return { source, send }", "INVALID_OPTIONS")
+      }
       iterator = opened.source[Symbol.asyncIterator]()
       link = opened
       state = "on"
@@ -316,7 +324,7 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
       quietSince = Date.now()
       while (true) {
         reading = true
-        if (idleTimer === undefined && idleTimeoutMs !== Infinity) watch()
+        if (idleTimer === undefined) watch()
         const result = await pending(iterator.next())
         reading = false
         if (result.done) {
@@ -327,7 +335,13 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
         quietSince = Date.now()
         if (first) retry.progress(false)
         const held = first ? mux.stats().heldBytes : 0
-        const accepted = mux.push(result.value)
+        let accepted = 0
+        try {
+          accepted = mux.push(result.value)
+        } finally {
+          // Events before a broken line still count.
+          deliver()
+        }
         if (first && (accepted > 0 || mux.stats().heldBytes > held)) {
           first = false
           retry.progress(true)
@@ -336,7 +350,6 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
             recoveryStart = undefined
           }
         }
-        deliver()
       }
     } finally {
       state = "off"
@@ -411,7 +424,7 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
     unsentCancels.clear()
     recoveryStart = undefined
     for (const handle of [...handles.values()]) settle(handle, { error })
-    retry.progress(true)
+    try { retry.progress(true) } catch { /* the streams have their error */ }
   }
 
   function finish(failure?: { error: unknown }) {
