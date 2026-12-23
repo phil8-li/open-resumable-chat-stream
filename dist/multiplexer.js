@@ -111,6 +111,9 @@ export function createStreamMultiplexer(options) {
     if (isolate && typeof onStreamError !== "function") {
         throw new ChatProtocolError("The isolate option needs onStreamError", "INVALID_OPTIONS");
     }
+    if (onRequest !== undefined && typeof onRequest !== "function") {
+        throw new ChatProtocolError("Invalid onRequest callback", "INVALID_OPTIONS");
+    }
     if (onRequest !== undefined && !isolate) {
         throw new ChatProtocolError("The onRequest option needs isolate", "INVALID_OPTIONS");
     }
@@ -123,6 +126,9 @@ export function createStreamMultiplexer(options) {
     let stashed = false;
     let closedBytesDecoded = 0;
     const slots = new Map();
+    let activeStreams = 0;
+    /** Slots per state, so that `stats()` costs the same for one stream and for a thousand. */
+    const counts = { live: 0, parked: 0, rejoining: 0, failed: 0 };
     let lastSlot;
     /** Slots with undelivered frames, oldest first. Used by drain mode only. */
     const readySlots = new Set();
@@ -184,9 +190,19 @@ export function createStreamMultiplexer(options) {
             onStreamError(message.stream, asError(error));
         }
     }
-    function flushRequests() {
-        for (const message of deferredRequests.splice(0))
-            request(message);
+    /** Send all of them, even if the host throws for one. Its first error goes on afterwards. */
+    function requestAll(items, send) {
+        let failure;
+        for (const item of items) {
+            try {
+                send(item);
+            }
+            catch (error) {
+                failure ??= { error };
+            }
+        }
+        if (failure !== undefined)
+            throw failure.error;
     }
     function releaseDecoder() {
         stashed = false;
@@ -242,25 +258,32 @@ export function createStreamMultiplexer(options) {
             needBytes: 0,
             valueBytes: 0,
             large: false,
-            staleEpoch: undefined,
-            wireName: "",
+            left: undefined,
+            asked: false,
             follower: undefined,
         };
     }
     /** One stream alone and streams in turns both hit the guess, which saves the hash lookup. */
     function findSlot(stream) {
         let slot = lastSlot?.follower;
-        if (slot === undefined || slot.wireName !== stream) {
+        if (slot === undefined || !slot.active || slot.stream !== stream) {
             slot = slots.get(stream);
             if (slot === undefined)
                 return undefined;
-            slot.wireName = stream;
             if (lastSlot !== undefined)
                 lastSlot.follower = slot;
         }
         return lastSlot = slot;
     }
+    function setState(slot, state) {
+        counts[slot.state]--;
+        counts[state]++;
+        slot.state = state;
+        slot.asked = false;
+    }
     function addSlot(slot) {
+        activeStreams++;
+        counts[slot.state]++;
         endedByName.delete(slot.stream);
         slots.set(slot.stream, slot);
         slotMutationEpoch++;
@@ -299,7 +322,7 @@ export function createStreamMultiplexer(options) {
         if (isolate && (cancelled.has(stream) || endedByName.has(stream))) {
             // Lines from the earlier use of this name can still be on the wire.
             slot.state = "rejoining";
-            slot.staleEpoch = cancelled.get(stream)?.epoch ?? endedByName.get(stream)?.cursor.epoch;
+            slot.left = { epoch: cancelled.get(stream)?.epoch ?? endedByName.get(stream)?.cursor.epoch };
         }
         const local = options?.signal;
         cancelled.delete(stream);
@@ -352,14 +375,16 @@ export function createStreamMultiplexer(options) {
     function releaseSlot(slot) {
         slot.detach?.();
         slot.detach = undefined;
+        if (slot.active)
+            activeStreams--;
         slot.active = false;
         dropParts(slot);
         clearQueue(slot);
     }
     function removeSlot(slot) {
         releaseSlot(slot);
-        // Never found again, and it keeps no other slot alive.
-        slot.wireName = "";
+        counts[slot.state]--;
+        // Another slot can still guess this one, but it keeps no other slot alive.
         slot.follower = undefined;
         if (lastSlot === slot)
             lastSlot = undefined;
@@ -383,9 +408,13 @@ export function createStreamMultiplexer(options) {
         const { active } = slot;
         removeSlot(slot);
         if (isolate && active) {
-            remember(cancelled, slot.stream, { byHost: false, epoch: slot.lane.epoch });
-            request({ type: "detach", stream: slot.stream });
-            rejoinWaiting();
+            remember(cancelled, slot.stream, { byHost: false, epoch: slot.lane.epoch ?? slot.left?.epoch });
+            try {
+                request({ type: "detach", stream: slot.stream });
+            }
+            finally {
+                rejoinWaiting();
+            }
         }
         return true;
     }
@@ -396,13 +425,17 @@ export function createStreamMultiplexer(options) {
         // Keep the reason only on the old delivery's slot, never in the tombstones.
         slot.cancellation = { reason };
         removeSlot(slot);
-        remember(cancelled, slot.stream, { byHost: true, epoch: slot.lane.epoch });
+        remember(cancelled, slot.stream, { byHost: true, epoch: slot.lane.epoch ?? slot.left?.epoch });
         newCancels.set(slot.stream, false);
         cancelledStreams++;
         emit("cancelled", slot.stream);
-        if (isolate)
-            request({ type: "cancel", stream: slot.stream });
-        rejoinWaiting();
+        try {
+            if (isolate)
+                request({ type: "cancel", stream: slot.stream });
+        }
+        finally {
+            rejoinWaiting();
+        }
         return true;
     }
     function isCancelled(stream) {
@@ -421,7 +454,6 @@ export function createStreamMultiplexer(options) {
             reported: false,
         });
         endedStreams++;
-        emit("ended", stream);
     }
     function cursor(stream) {
         const slot = slots.get(stream);
@@ -466,11 +498,11 @@ export function createStreamMultiplexer(options) {
                 total += slot.needBytes;
             }
         }
-        for (const slot of open) {
+        requestAll(open, slot => {
             // An earlier request of this loop can have changed the slot.
             if (slot.active && slot.state === "rejoining")
                 request(openRequest(slot));
-        }
+        });
     }
     function rejoin(slot) {
         if (slot.large) {
@@ -479,7 +511,7 @@ export function createStreamMultiplexer(options) {
             resending = slot;
         }
         waiting.delete(slot);
-        slot.state = "rejoining";
+        setState(slot, "rejoining");
         return true;
     }
     function waitForRoom(slot) {
@@ -500,7 +532,7 @@ export function createStreamMultiplexer(options) {
         const value = part === undefined ? bytes : Math.ceil((lane.heldBytes + bytes) / part * parts);
         parkedFramesDropped++;
         dropParts(slot);
-        slot.state = "parked";
+        setState(slot, "parked");
         slot.valueBytes = value;
         slot.needBytes = 2 * value - bytes;
         slot.large = part !== undefined;
@@ -509,9 +541,14 @@ export function createStreamMultiplexer(options) {
     }
     function failSlot(slot, error) {
         dropParts(slot);
-        slot.state = "failed";
-        onStreamError(slot.stream, asError(error));
-        rejoinWaiting();
+        setState(slot, "failed");
+        // The parts that this stream held can be the room that a parked one waits for, whatever the host does.
+        try {
+            onStreamError(slot.stream, asError(error));
+        }
+        finally {
+            rejoinWaiting();
+        }
     }
     function sendWindow(slot) {
         if (onRequest === undefined || slot.lane.end !== undefined)
@@ -549,13 +586,17 @@ export function createStreamMultiplexer(options) {
         return entry.cursor;
     }
     function afterAck(slot) {
-        if (slot.lane.end !== undefined && slot.qCount === 0)
-            finishSlot(slot);
-        else if (slot.state === "parked")
-            waitForRoom(slot);
-        else if (slot.state !== "failed")
-            sendWindow(slot);
-        rejoinWaiting();
+        try {
+            if (slot.lane.end !== undefined && slot.qCount === 0)
+                finishSlot(slot);
+            else if (slot.state === "parked")
+                waitForRoom(slot);
+            else if (slot.state !== "failed")
+                sendWindow(slot);
+        }
+        finally {
+            rejoinWaiting();
+        }
     }
     function notePeak(slot) {
         const total = queuedBytes + heldBytes;
@@ -596,6 +637,9 @@ export function createStreamMultiplexer(options) {
     }
     function streamError(slot, isNew, error) {
         if (!isolate) {
+            // A value that lost a part cannot finish. Only a line that waits in the stash continues it.
+            if (!stashed && slot.lane.held !== undefined)
+                dropParts(slot);
             reportOrThrow(slot.stream, error);
             return;
         }
@@ -662,14 +706,44 @@ export function createStreamMultiplexer(options) {
                 reportOrThrow(stream, error);
         }
     }
-    /** True for a line that was sent before the sender read our last `open`. */
+    /**
+     * True for a line that was sent before the sender read our last `open`. Within one run the sequence tells.
+     * A line of the run that the stream left can also stand exactly where the answer is due, and nothing on it
+     * says which one it is. Drop it and send `open` again: the sender repeats an answer, but not an old line.
+     */
     function isStale(slot, line) {
-        const { lane, staleEpoch } = slot;
-        const { notice, epoch } = line;
+        const { lane, left } = slot;
+        const { notice, sequence, epoch } = line;
         if (notice !== undefined)
-            return notice.kind === "expired" && notice.requested !== lane.sequence;
-        return line.sequence > lane.sequence + 1 ||
-            (epoch !== undefined && epoch === staleEpoch && lane.epoch !== undefined && epoch !== lane.epoch);
+            return isStaleNotice(lane, notice);
+        const old = left !== undefined && epoch === left.epoch && epoch !== lane.epoch;
+        const next = lane.sequence + 1;
+        // An ended log answers with its last event once more.
+        if (sequence !== next && (sequence !== next - 1 || line.end === undefined))
+            return old || sequence > next;
+        // While a stream waits here it holds no parts, so a later part belongs to a value that it dropped.
+        if (!old && (sequence !== next || line.part === undefined || line.part === 1))
+            return false;
+        if (slot.asked) {
+            slot.left = undefined;
+            return false;
+        }
+        slot.asked = true;
+        request(openRequest(slot));
+        return true;
+    }
+    function isStaleNotice(lane, notice) {
+        if (notice.kind !== "expired")
+            return false;
+        if (notice.requested !== lane.sequence)
+            return true;
+        // The reason "epoch" says that the request named another run than the log has. So a notice where the
+        // reason and our epoch do not agree answers an earlier request.
+        if (notice.reason === undefined)
+            return false;
+        if (lane.epoch === undefined)
+            return notice.reason === "epoch";
+        return (notice.reason === "epoch") === (notice.epoch === lane.epoch);
     }
     function processLines(final, bytes, onFrame) {
         checkSignal();
@@ -769,13 +843,15 @@ export function createStreamMultiplexer(options) {
                         finally {
                             parsing = false;
                             if (deferredRequests.length > 0)
-                                flushRequests();
+                                requestAll(deferredRequests.splice(0), request);
                         }
                     }
                 }
                 catch (err) {
                     if (signal?.aborted)
                         throw err;
+                    if (isolate && closed)
+                        throw new ChatProtocolError("Multiplexer closed", "READER_CLOSED");
                     if (slot.cancellation) {
                         dropCancelledFrame(stream);
                         continue;
@@ -831,8 +907,8 @@ export function createStreamMultiplexer(options) {
                 if (part !== undefined)
                     heldBytes += lane.heldBytes - heldBefore;
                 if (slot.state === "rejoining") {
-                    slot.state = "live";
-                    slot.staleEpoch = undefined;
+                    setState(slot, "live");
+                    slot.left = undefined;
                 }
                 if (held) {
                     notePeak(slot);
@@ -940,8 +1016,8 @@ export function createStreamMultiplexer(options) {
                     continue;
                 total += slot.needBytes;
             }
-            slot.state = "live";
-            slot.staleEpoch = undefined;
+            setState(slot, "live");
+            slot.left = undefined;
             // A stream that waits only for its last acknowledgements needs nothing more.
             if (slot.lane.end === undefined)
                 open.push(slot);
@@ -972,15 +1048,21 @@ export function createStreamMultiplexer(options) {
         dropParts(slot);
         clearQueue(slot);
         slotMutationEpoch++;
-        slot.staleEpoch = slot.lane.epoch;
+        // Without an epoch and without one event since the last resync(), the run before it still counts.
+        if (slot.left === undefined || slot.lane.epoch !== undefined)
+            slot.left = { epoch: slot.lane.epoch };
         slot.lane = lane;
-        slot.state = "rejoining";
+        setState(slot, "rejoining");
         slot.needBytes = slot.valueBytes = 0;
         slot.committedSeq = lane.sequence;
         slot.committedCursor = lane.cursor;
         slot.committedEpoch = lane.epoch;
-        request(openRequest(slot));
-        rejoinWaiting();
+        try {
+            request(openRequest(slot));
+        }
+        finally {
+            rejoinWaiting();
+        }
     }
     function ready() {
         return Array.from(readySlots, slot => slot.stream);
@@ -1069,15 +1151,6 @@ export function createStreamMultiplexer(options) {
                 deliveredSequence: slot.lane.sequence,
             };
         }
-        let activeStreams = 0, parkedStreams = 0, failedStreams = 0;
-        for (const slot of slots.values()) {
-            if (slot.active)
-                activeStreams++;
-            if (slot.state === "parked")
-                parkedStreams++;
-            else if (slot.state === "failed")
-                failedStreams++;
-        }
         return {
             activeStreams,
             totalStreamsCreated,
@@ -1089,10 +1162,10 @@ export function createStreamMultiplexer(options) {
             queuedBytes,
             heldBytes,
             peakQueuedBytes,
-            parkedStreams,
+            parkedStreams: counts.parked,
             parkedFramesDropped,
             endedStreams,
-            failedStreams,
+            failedStreams: counts.failed,
             cancelledStreams,
             cancelledFramesDropped,
             peakQueuedFrames,

@@ -5,8 +5,7 @@ export declare const DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM = 64;
 /** Limit for all queued and held bytes with `isolate`. */
 export declare const DEFAULT_MAX_QUEUED_BYTES: number;
 export type MultiplexerDiagnosticEvent = {
-    /** "ended" follows the acknowledgement of the last event, and frees the place of the stream. */
-    type: "cancelled" | "cancelled_frame_dropped" | "ended";
+    type: "cancelled" | "cancelled_frame_dropped";
     stream: string;
 };
 export type StreamMultiplexerOptions<T> = {

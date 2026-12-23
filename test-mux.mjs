@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { getEventListeners } from 'node:events'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { setFlagsFromString } from 'node:v8'
 import { runInNewContext } from 'node:vm'
 import { ChatProtocolError, createStreamMultiplexer, ReplayWindowExpiredError, StreamInterruptedError } from './dist/index.js'
@@ -29,11 +30,11 @@ const until = async condition => {
 }
 
 /** Lines of one value cut into `count` parts, from sequence `first`. */
-function cut(stream, first, value, count, extra = {}) {
+function cut(stream, first, value, count, extra = {}, every = {}) {
   const json = JSON.stringify(value), size = Math.ceil(json.length / count), lines = []
   const of = Math.ceil(json.length / size)
   for (let i = 0; i < of; i++) {
-    lines.push(part(stream, first + i, i + 1, of, json.slice(i * size, (i + 1) * size), i === of - 1 ? extra : {}))
+    lines.push(part(stream, first + i, i + 1, of, json.slice(i * size, (i + 1) * size), { ...every, ...(i === of - 1 && extra) }))
   }
   return lines
 }
@@ -166,7 +167,7 @@ test('R10 finished streams free their place and stay finished; today the 1,025th
     for (let i = 0; i < 3000; i++) mux.push(line(`t${i}`, 1, 'x', { epoch: 'r1', end: 'completed' }), d => { d.ack() })
     assert.equal(mux.stats().activeStreams, 0)
     assert.equal(mux.stats().endedStreams, 3000)
-    assert.equal(events.length, 3000)
+    assert.deepEqual(events, [], 'a host of 0.1.0 knows two event types and sees no other')
     assert.equal(mux.ended('t2999'), 'completed')
     assert.deepEqual(mux.cursor('t2999'), { stream: 't2999', afterSequence: 1, epoch: 'r1' })
     assert.deepEqual(mux.ack('t2999', 1), { stream: 't2999', afterSequence: 1, epoch: 'r1' })
@@ -579,7 +580,9 @@ function schedule(seed, totals) {
   }
   const kinds = ['up', 'send', 'send', 'send', 'down', 'down', 'down', 'ack', 'ack', 'cut', 'cancel', 'resync']
   const check = () => {
-    const { queuedBytes, heldBytes } = mux.stats()
+    const { queuedBytes, heldBytes, activeStreams, parkedStreams, failedStreams } = mux.stats()
+    const states = [...streams.keys()].map(s => mux.stats(s)?.state).filter(Boolean)
+    assert.deepEqual([activeStreams, parkedStreams, failedStreams], [states.length, states.filter(s => s === 'parked').length, states.filter(s => s === 'failed').length])
     if (queuedBytes + heldBytes > limit) assert.fail(`${queuedBytes} + ${heldBytes} > ${limit}`)
     if (errors.length > 0) assert.fail(errors[0])
   }
@@ -630,6 +633,228 @@ test('requests that arrive 50 steps late or twice only delay a stream; a lost on
   const pump = () => { while (server.ready().length) mux.push(server.take('a'), d => { assert.equal(d.frame.data, seen++); d.ack() }) }
   for (let i = 0; i < 100 && seen < 500; i++) { for (const q of mux.reconnect()) server.request(q); pump() }
   assert.equal(seen, 500)
+})
+
+test('resync() without a reconnect never mixes two runs, and it continues or reports', needsLane, () => {
+  const totals = { none: 0, right: 0, wrong: 0, asked: 0, failed: 0 }
+  for (let seed = 1; seed <= 3000; seed++) {
+    try { restart(seed, totals) } catch (error) { error.message = `seed ${seed}: ${error.message}`; throw error }
+  }
+  for (const [name, count] of Object.entries(totals)) assert.ok(count > 300, `${name}: ${count}`)
+})
+
+test('a part without its first part and a notice for another run are old lines after resync()', needsLane, () => {
+  const { mux, errors, take } = isolated()
+  mux.register({ stream: 'a', afterSequence: 0 })
+  mux.resync({ stream: 'a', afterSequence: 1 })
+  take()
+  const open = { type: 'open', stream: 'a', afterSequence: 1, through: 65 }
+  mux.push(part('a', 2, 2, 3, 'rest'), () => assert.fail())
+  assert.deepEqual([take(), errors], [[open], []])
+  assert.equal(mux.push(line('a', 2), d => { d.ack() }), 1)
+  // The sender repeats it, so it is the answer, and it is wrong.
+  mux.resync({ stream: 'a', afterSequence: 1 })
+  mux.push(join(part('a', 2, 2, 3, 'rest'), part('a', 2, 2, 3, 'rest')), () => assert.fail())
+  assert.deepEqual(errors.splice(0), [['a', 'INVALID_FRAME']])
+
+  // Only a notice whose reason fits the request is an answer to it.
+  const cases = [
+    ['r1', 'r2', { reason: 'evicted', epoch: 'r1' }, false], ['r1', 'r2', { reason: 'epoch', epoch: 'r1' }, true],
+    ['r1', 'r2', { reason: 'epoch', epoch: 'r2' }, false], ['r1', 'r2', { reason: 'epoch' }, true],
+    ['r1', 'r2', { reason: 'ahead', epoch: 'r2' }, true], ['r1', 'r2', { epoch: 'r1' }, true],
+    ['r1', undefined, { reason: 'epoch', epoch: 'r2' }, false], ['r1', undefined, { reason: 'evicted', epoch: 'r2' }, true],
+  ]
+  for (const [before, epoch, fields, fails] of cases) {
+    mux.resync({ stream: 'a', afterSequence: 3, epoch: before })
+    mux.resync({ stream: 'a', afterSequence: 3, ...(epoch && { epoch }) })
+    mux.push(notice('a', { requested: 3, ...fields }))
+    assert.equal(errors.splice(0).length, fails ? 1 : 0, JSON.stringify([epoch, fields]))
+  }
+})
+
+/** One stream whose server can start a new run. Old lines, an old notice and the answers share one wire. */
+function restart(seed, totals) {
+  const r = random(seed), int = n => Math.floor(r() * n)
+  const run = (epoch, mark) => {
+    const lines = [], events = [0], tag = epoch && { epoch }
+    while (lines.length < 40) {
+      const last = lines.length > 34, data = `${mark}${lines.length + 1}`
+      if (r() < 0.3 && !last) lines.push(...cut('a', lines.length + 1, data, 2 + int(3), {}, tag))
+      else lines.push(line('a', lines.length + 1, data, { ...tag, ...(last && { end: 'completed' }) }))
+      events.push(lines.length)
+      if (last) break
+    }
+    return { epoch, mark, lines, events }
+  }
+  const [first, second] = r() < 0.2 ? [undefined, 'r2'] : r() < 0.3 ? ['r1', undefined] : ['r1', 'r2']
+  const old = run(first, 'old'), now = run(second, 'new'), restarted = r() < 0.7, current = restarted ? now : old
+  const errors = [], up = [], got = [], wire = []
+  const mux = createStreamMultiplexer({
+    parse: v => v, isolate: true, onRequest: q => up.push(q), onStreamError: (_, e) => errors.push(e),
+  })
+  const accept = d => { got.push(d); d.ack() }
+  mux.register({ stream: 'a', afterSequence: 0, ...(first && { epoch: first }) })
+  const lost = r() < 0.2 // the first run also ends with a notice
+  const sent = old.events[1 + int(8)] + int(3), read = int(sent + 1)
+  for (const l of old.lines.slice(0, read)) mux.push(l, accept)
+  wire.push(...old.lines.slice(read, sent))
+  got.length = 0
+  up.length = 0
+  // Two positions without an epoch cannot tell runs apart, so after a run without one the host must name the new one.
+  const named = first === undefined && restarted
+  const kind = second === undefined || (r() < 0.4 && !named) ? 'none' : r() < 0.6 ? 'right' : 'wrong'
+  const epoch = { none: undefined, right: current.epoch, wrong: 'r3' }[kind]
+  const position = current.events[int(current.events.length)], start = { stream: 'a', afterSequence: position, ...(epoch && { epoch }) }
+  if (lost && epoch && epoch !== first) wire.push(notice('a', { requested: position, reason: 'evicted', ...(first && { epoch: first }) }))
+  if (r() < 0.5) mux.resync(start)
+  else { mux.unregister('a'); mux.register(start) }
+  let requests = 0
+  for (let steps = 0; up.length > 0 || wire.length > 0; steps++) {
+    assert.ok(steps < 1000)
+    const q = r() < 0.5 && up.shift()
+    if (q?.type === 'open') {
+      requests++
+      if (q.epoch !== undefined && q.epoch !== current.epoch) {
+        wire.push(notice('a', { requested: q.afterSequence, reason: 'epoch', ...(current.epoch && { epoch: current.epoch }) }))
+      } else wire.push(...current.lines.slice(Math.min(q.afterSequence, current.lines.length - 1)))
+    } else if (wire.length > 0) mux.push(wire.shift(), accept)
+  }
+  totals[kind]++
+  if (requests > 1) totals.asked++
+  assert.ok(requests <= 2, `${requests} requests`)
+  if (epoch !== undefined && epoch !== current.epoch) {
+    assert.deepEqual([errors.length, errors[0]?.reason, got.length], [1, 'epoch', 0])
+    totals.failed++
+    return
+  }
+  assert.deepEqual(errors, [])
+  assert.deepEqual(got.map(d => d.frame.data), current.events.slice(current.events.indexOf(position)).slice(0, -1).map(at => `${current.mark}${at + 1}`))
+  assert.equal(mux.ended('a'), 'completed')
+}
+
+test('without isolate, a value in parts that fails gives its bytes back and can be sent again', needsLane, () => {
+  const cases = {
+    'invalid JSON': [{}, cut('a', 1, 'x'.repeat(50), 2)[0], part('a', 2, 2, 2, 'oops')],
+    'parse throws': [{}, ...cut('a', 1, 'boom', 2)],
+    'too large': [{ maxBytes: 120 }, ...cut('a', 1, 'y'.repeat(80), 2)],
+    'a gap': [{}, cut('a', 1, 'x'.repeat(50), 2)[0], line('a', 4)],
+    'parts out of order': [{}, cut('a', 1, 'x'.repeat(50), 3)[0], cut('a', 1, 'x'.repeat(50), 3)[2]],
+  }
+  for (const [name, [options, one, two]] of Object.entries(cases)) for (const hook of [true, false]) {
+    const errors = []
+    const mux = createStreamMultiplexer({
+      parse: v => { if (v === 'boom') throw new TypeError('no'); return v }, ...options, ...(hook && { onStreamError: (_, e) => errors.push(e) }),
+    })
+    mux.register({ stream: 'a', afterSequence: 0 })
+    mux.push(one)
+    assert.ok(mux.stats().heldBytes > 0, name)
+    const push = () => mux.push(two)
+    if (hook) { push(); assert.equal(errors.length, 1, name) } else assert.throws(push, name)
+    assert.deepEqual([mux.stats().heldBytes, mux.stats('a').heldBytes, mux.stats('a').deliveredSequence], [0, 0, 0], name)
+    assert.deepEqual(mux.reconnect(), [{ type: 'open', stream: 'a', afterSequence: 0 }])
+    assert.equal(mux.push(join(cut('a', 1, 'fine', 2)), d => { d.ack() }), 1, name)
+    assert.deepEqual(mux.cursor('a'), { stream: 'a', afterSequence: 2 })
+  }
+  // A line that waits for room is not a failure: the value goes on.
+  const mux = createStreamMultiplexer({ parse: String, maxQueuedFramesPerStream: 1 })
+  const [one, two] = cut('a', 2, 'later', 2)
+  mux.push(join(line('a', 1)))
+  assert.throws(() => mux.push(one), { code: 'QUEUE_FRAME_LIMIT' })
+  mux.drain('a')[0].ack()
+  mux.push(join(two, line('a', 4)).subarray(0, two.length))
+  assert.equal(mux.drain('a')[0].frame.data, 'later')
+})
+
+test('an idle stream keeps no input chunk alive', () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc'), streams = 200
+  const mux = createStreamMultiplexer({ parse: String })
+  const name = i => `task-${i}-with-a-name-of-an-usual-length`
+  for (let i = 0; i < streams; i++) mux.push(line(name(i), 1), d => { d.ack() })
+  let bulk = 0
+  const chunk = i => join(line(name(i), 2), Array.from({ length: 200 }, () => line('bulk', ++bulk, 'x'.repeat(250))))
+  mux.push(chunk(0), d => { d.ack() })
+  gc()
+  const before = process.memoryUsage().heapUsed
+  for (let i = 1; i < streams; i++) mux.push(chunk(i), d => { d.ack() })
+  gc()
+  const each = (process.memoryUsage().heapUsed - before) / streams
+  assert.ok(each < 4096, `${Math.round(each)} bytes for each stream`)
+})
+
+test('a host callback that throws or closes keeps the state of the others', () => {
+  for (const onRequest of [123, 'send', {}]) {
+    assert.throws(() => createStreamMultiplexer({ parse: String, isolate: true, onStreamError() {}, onRequest }), { code: 'INVALID_OPTIONS' })
+  }
+  // parse() that closes ends push() the same way, whether it returns or throws.
+  for (const fails of [false, true]) {
+    const { mux, errors } = isolated({ parse() { mux.close(); if (fails) throw new Error('late') } })
+    assert.throws(() => mux.push(line('a', 1)), { code: 'READER_CLOSED' })
+    assert.deepEqual(errors, [])
+  }
+  // Two parked streams open again although the host throws for the first request and for its error.
+  let broken = false
+  const asked = []
+  const { mux } = isolated({
+    maxQueuedBytes: 4000,
+    onRequest: r => { asked.push(r.stream); if (broken) throw new Error('offline') },
+    onStreamError: (_, e) => { if (broken) throw e },
+  })
+  const held = []
+  for (const stream of ['full', 'other', 'b', 'c']) mux.register({ stream, afterSequence: 0 })
+  mux.push(join(line('full', 1, 'f'.repeat(1900)), line('other', 1, 'o'.repeat(1300))), d => { held.push(d) })
+  for (const stream of ['b', 'c']) mux.push(line(stream, 1, 'v'.repeat(900)), () => assert.fail())
+  assert.equal(mux.stats().parkedStreams, 2)
+  broken = true
+  asked.length = 0
+  assert.throws(() => held[0].ack(), /offline/)
+  assert.deepEqual(asked, ['b', 'c'], 'no stream waits for a request that was never made')
+  assert.equal(mux.cursor('full').afterSequence, 1)
+  assert.deepEqual([mux.stats('b').state, mux.stats('c').state], ['rejoining', 'rejoining'])
+})
+
+test('a stream that fails with a throwing hook still gives its room to a parked one', needsLane, () => {
+  let strict = false
+  const { mux, take } = isolated({ maxQueuedBytes: 1000, onStreamError: (_, e) => { if (strict) throw e } })
+  for (const stream of ['a', 'b']) mux.register({ stream, afterSequence: 0 })
+  mux.push(part('a', 1, 1, 2, `"${'x'.repeat(340)}`))
+  mux.push(line('b', 1, 'y'.repeat(620)))
+  assert.equal(mux.stats('b').state, 'parked')
+  take()
+  strict = true
+  assert.throws(() => mux.push(part('a', 2, 2, 2, 'oops')), { code: 'INVALID_JSON' })
+  assert.deepEqual(take(), [{ type: 'open', stream: 'b', afterSequence: 0, through: 64 }])
+  mux.reconnect() // INVALID_JSON from push() ends the connection
+  assert.equal(mux.push(line('b', 1, 'y'.repeat(620))), 1)
+})
+
+test('a strict TypeScript consumer of 0.1.0 still compiles', { timeout: 60_000 }, async () => {
+  const { default: ts } = await import('typescript')
+  const file = new URL('./consumer-of-0.1.0.ts', import.meta.url), path = fileURLToPath(file)
+  const source = `
+    import { createStreamMultiplexer, type MultiplexerDiagnosticEvent, type StreamMultiplexer, type StreamMultiplexerOptions } from './dist/index.js'
+    function name(event: MultiplexerDiagnosticEvent): string {
+      switch (event.type) {
+        case 'cancelled': return 'cancelled'
+        case 'cancelled_frame_dropped': return 'dropped'
+        default: { const nothing: never = event.type; return nothing }
+      }
+    }
+    const options: StreamMultiplexerOptions<string> = { parse: value => String(value), onDiagnostic: event => { name(event) }, maxStreams: 4 }
+    const mux: StreamMultiplexer<string> = createStreamMultiplexer(options)
+    mux.register({ stream: 'a', afterSequence: 0 }, { signal: new AbortController().signal })
+    const cursor: { stream: string; afterSequence: number; cursor?: number } = mux.ack('a')
+    export const counted: number = mux.stats().queuedBytes + (mux.stats('a')?.queuedFrames ?? 0) + cursor.afterSequence
+  `
+  const settings = {
+    strict: true, noImplicitReturns: true, noEmit: true, skipLibCheck: true, types: [], target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, lib: ['lib.es2022.d.ts', 'lib.dom.d.ts'],
+  }
+  const host = ts.createCompilerHost(settings), { getSourceFile, fileExists } = host
+  host.fileExists = name => name === path || fileExists(name)
+  host.getSourceFile = (name, ...rest) => name === path ? ts.createSourceFile(name, source, ...rest) : getSourceFile(name, ...rest)
+  const problems = ts.getPreEmitDiagnostics(ts.createProgram([path], settings, host))
+  assert.deepEqual(problems.map(p => ts.flattenDiagnosticMessageText(p.messageText, ' ')), [])
 })
 
 // ---------------------------------------------------------------- session
