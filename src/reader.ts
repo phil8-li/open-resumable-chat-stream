@@ -284,6 +284,7 @@ function validateDelay(ms: number) {
 }
 
 const PEEK = Symbol("peek")
+const WAIT = Symbol("wait")
 
 class Delivery<T> implements FrameDelivery<T> {
   constructor(public frame: Frame<T>, public ack: (peek?: unknown) => Cursor) {}
@@ -315,6 +316,12 @@ function frameStream<T>(
   let interrupt: ((reason: unknown) => void) | undefined
   let stopping = false
   let cancelled = false
+  let takeNow: (() => Delivery<T> | undefined) | undefined
+  /** The generator is suspended at its yield. */
+  let parked = false
+  let taking = false
+  let pulls = 0
+  let thrown: { error: unknown } | undefined
   const stop = Symbol("iterator closed")
   const signal = options?.signal
   const diagnostic = options?.onDiagnostic
@@ -410,6 +417,14 @@ function frameStream<T>(
     let reported = false
     let consumer = false
     let completed = false
+    // State of the current connection.
+    let parser = false
+    let fresh = true
+    let eof = false
+    /** The scanner holds a checked frame that is not delivered yet. */
+    let ready = false
+    let next = -1
+    let lineBytes = 0
 
     function recovered() {
       if (recoveryStart === undefined) return
@@ -449,6 +464,111 @@ function frameStream<T>(
         emit({ type: "backpressure_exit", queuedFrames: stats.queuedFrames, queuedBytes: stats.queuedBytes, waitMs })
       }
       checkOpen()
+    }
+
+    /**
+     * The next delivery from the bytes in memory. WAIT: the queue is full. Undefined: nothing left, or the
+     * stream ended. Synchronous, so that a pull with a frame in memory does not pay for the generator.
+     */
+    function take(): Delivery<T> | typeof WAIT | undefined {
+      const current = scanner!, here = lane!
+      const { stream } = here
+      while (!ready) {
+        if (here.end !== undefined || !current.next(eof)) return undefined
+        if (current.stream !== stream) throw new ChatProtocolError("Wrong stream", "WRONG_STREAM")
+        if (current.notice !== undefined) throw noticeError(stream, current.notice)
+        next = checkFrame(here, current)
+        if (next === -1) {
+          stats.duplicatesSuppressed++
+          continue
+        }
+        lineBytes = here.heldBytes + current.bytes
+        if (current.part === undefined || current.part === current.parts) {
+          ready = true
+          break
+        }
+        if (lineBytes > maxQueuedBytes) {
+          throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
+        }
+        payloadOf(here, current, current.bytes, maxBytes)
+        advance(here, current, next)
+        // Without keepDeliveries the next connection starts this value again, so a part is no progress.
+        if (keep && fresh) {
+          fresh = resynced = false
+          progress(true)
+          recovered()
+          checkOpen()
+        }
+      }
+      if (full(lineBytes)) {
+        if (backpressure === "error" && stats.queuedFrames >= maxQueuedFrames) {
+          throw new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT")
+        }
+        if (lineBytes > maxQueuedBytes || backpressure === "error") {
+          throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
+        }
+        return WAIT
+      }
+      const value = payloadOf(here, current, current.bytes, maxBytes)
+      parser = true
+      const data = parse(value)
+      parser = false
+      checkOpen()
+      const frame = frameOf(current, stream, data)
+      const after = here.held === undefined ? here.sequence : here.heldAfter
+      const bytes = lineBytes
+      advance(here, current, next)
+      ready = false
+      const { sequence, cursor, epoch } = here
+      if (fresh) {
+        fresh = resynced = false
+        progress(true)
+        recovered()
+        checkOpen()
+      }
+      stats.framesDelivered++
+      stats.queuedFrames++
+      stats.queuedBytes += bytes
+      if (stats.queuedFrames > stats.peakQueuedFrames) stats.peakQueuedFrames = stats.queuedFrames
+      if (stats.queuedBytes > stats.peakQueuedBytes) stats.peakQueuedBytes = stats.queuedBytes
+      if (!high && (stats.queuedFrames >= highWaterMarkFrames || stats.queuedBytes >= highWaterMarkBytes)) {
+        high = true
+        emit({ type: "high_water_mark", queuedFrames: stats.queuedFrames, queuedBytes: stats.queuedBytes })
+        checkOpen()
+      }
+      const issued = generation
+      let acked = false
+      return new Delivery(frame, peek => {
+        if (!acked && peek !== PEEK) {
+          signal?.throwIfAborted()
+          if (issued !== generation || stopping || after !== committed.afterSequence) {
+            throw new ChatProtocolError("Expected in-order acknowledgement on an open reader", "INVALID_ACK")
+          }
+          committed.afterSequence = sequence
+          if (cursor !== undefined) committed.cursor = cursor
+          if (epoch !== undefined) committed.epoch = epoch
+          acked = true
+          stats.queuedFrames--
+          stats.queuedBytes -= bytes
+          high = stats.queuedFrames >= highWaterMarkFrames || stats.queuedBytes >= highWaterMarkBytes
+          wake?.()
+        }
+        return cursorAt(stream, sequence, cursor, epoch)
+      })
+    }
+
+    /** `take()` while the generator is suspended at its yield. An error waits there for the generator. */
+    takeNow = () => {
+      try {
+        consumer = false
+        const delivery = take()
+        if (delivery === undefined || delivery === WAIT) return undefined
+        consumer = true
+        return delivery
+      } catch (error) {
+        thrown = { error }
+        return undefined
+      }
     }
 
     async function opening(source: Promise<AsyncIterable<Uint8Array>>) {
@@ -514,19 +634,18 @@ function frameStream<T>(
       signal?.addEventListener("abort", abort, { once: true })
       while (true) {
         checkOpen()
-        const here = lane
-        let parser = false
+        parser = eof = ready = false
+        fresh = true
         let failed = false
         let failedAt = 0
         let error: unknown
         let silent = true
-        let fresh = true
         if (!keep) high = false
         quietSince = undefined
         try {
           const current = scanner = new FrameScanner(options.maxBytes, options.maxPendingBytes)
           if (linked) link = new AbortController()
-          const source = connect(laneCursor(here), link?.signal ?? signal)
+          const source = connect(laneCursor(lane), link?.signal ?? signal)
           const opened = Symbol.asyncIterator in source ? source : await opening(source)
           checkOpen()
           if ((retry !== undefined || maxReconnects === Infinity) && typeof opened?.[Symbol.asyncIterator] !== "function") {
@@ -535,8 +654,7 @@ function frameStream<T>(
           }
           const iterator = opened[Symbol.asyncIterator]()
           input = iterator
-          let eof = false
-          connection: while (!eof) {
+          while (!eof) {
             // If even one more byte cannot fit, don't pull another chunk yet.
             if (backpressure === "wait" && full(1)) await waitForCapacity(1)
             checkOpen()
@@ -554,91 +672,25 @@ function frameStream<T>(
                 progress(false)
               }
             }
-            while (current.next(eof)) {
-              if (current.stream !== stream) throw new ChatProtocolError("Wrong stream", "WRONG_STREAM")
-              if (current.notice !== undefined) throw noticeError(stream, current.notice)
-              const next = checkFrame(here, current)
-              if (next === -1) {
-                stats.duplicatesSuppressed++
-                if (here.end !== undefined) break connection
-                continue
-              }
-              const lineBytes = here.heldBytes + current.bytes
-              if (current.part !== undefined && current.part < current.parts!) {
-                if (lineBytes > maxQueuedBytes) {
-                  throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
-                }
-                payloadOf(here, current, current.bytes, maxBytes)
-                advance(here, current, next)
-                // Without keepDeliveries the next connection starts this value again, so a part is no progress.
-                if (keep && fresh) {
-                  fresh = resynced = false
-                  progress(true)
-                  recovered()
-                  checkOpen()
-                }
-                continue
-              }
-              if (full(lineBytes)) {
-                if (backpressure === "error" && stats.queuedFrames >= maxQueuedFrames) {
-                  throw new ChatProtocolError("Too many unacknowledged frames", "QUEUE_FRAME_LIMIT")
-                }
-                if (lineBytes > maxQueuedBytes || backpressure === "error") {
-                  throw new ChatProtocolError("Too many unacknowledged bytes", "QUEUE_BYTE_LIMIT")
-                }
+            for (let delivery; (delivery = take()) !== undefined;) {
+              if (delivery === WAIT) {
                 await waitForCapacity(lineBytes)
-                checkOpen()
+                continue
               }
-              const value = payloadOf(here, current, current.bytes, maxBytes)
-              parser = true
-              const data = parse(value)
-              parser = false
-              checkOpen()
-              const frame = frameOf(current, stream, data)
-              const after = here.held === undefined ? here.sequence : here.heldAfter
-              advance(here, current, next)
-              const { sequence, cursor, epoch } = here
-              if (fresh) {
-                fresh = resynced = false
-                progress(true)
-                recovered()
-                checkOpen()
-              }
-              stats.framesDelivered++
-              stats.queuedFrames++
-              stats.queuedBytes += lineBytes
-              if (stats.queuedFrames > stats.peakQueuedFrames) stats.peakQueuedFrames = stats.queuedFrames
-              if (stats.queuedBytes > stats.peakQueuedBytes) stats.peakQueuedBytes = stats.queuedBytes
-              if (!high && (stats.queuedFrames >= highWaterMarkFrames || stats.queuedBytes >= highWaterMarkBytes)) {
-                high = true
-                emit({ type: "high_water_mark", queuedFrames: stats.queuedFrames, queuedBytes: stats.queuedBytes })
-                checkOpen()
-              }
-              const issued = generation
-              let acked = false
               consumer = true
-              yield new Delivery(frame, peek => {
-                if (!acked && peek !== PEEK) {
-                  signal?.throwIfAborted()
-                  if (issued !== generation || stopping || after !== committed.afterSequence) {
-                    throw new ChatProtocolError("Expected in-order acknowledgement on an open reader", "INVALID_ACK")
-                  }
-                  committed.afterSequence = sequence
-                  if (cursor !== undefined) committed.cursor = cursor
-                  if (epoch !== undefined) committed.epoch = epoch
-                  acked = true
-                  stats.queuedFrames--
-                  stats.queuedBytes -= lineBytes
-                  high = stats.queuedFrames >= highWaterMarkFrames || stats.queuedBytes >= highWaterMarkBytes
-                  wake?.()
-                }
-                return cursorAt(stream, sequence, cursor, epoch)
-              })
+              parked = true
+              yield delivery
+              parked = false
+              if (thrown !== undefined) {
+                const { error } = thrown
+                thrown = undefined
+                throw error
+              }
               consumer = false
               checkOpen()
-              if (here.end !== undefined) break connection
             }
-            if (eof && here.held !== undefined) throw incomplete()
+            if (lane.end !== undefined) break
+            if (eof && lane.held !== undefined) throw incomplete()
           }
           recovered() // A clean EOF after replay-only input also confirms recovery.
           checkOpen()
@@ -650,6 +702,7 @@ function frameStream<T>(
           if (consumer || stopping || signal?.aborted) throw caught
           error = caught
         } finally {
+          parked = false
           clearTimeout(idleTimer)
           idleTimer = undefined
           closeScanner()
@@ -723,8 +776,8 @@ function frameStream<T>(
         checkOpen()
         onReconnect?.({ attempt, cursor: laneCursor(lane), error, delayMs })
         checkOpen()
-        // Attempts without a limit must leave room for other work, also without a delay.
-        if (delayMs > 0 || maxReconnects === Infinity) {
+        // Without a limit and without progress, attempts must leave room for other work, also without a delay.
+        if (delayMs > 0 || (fresh && (retry !== undefined || maxReconnects === Infinity))) {
           let timer: ReturnType<typeof setTimeout> | undefined
           try {
             if (retry?.wait) {
@@ -755,6 +808,23 @@ function frameStream<T>(
   }
 
   const gen = generate() as FrameStream<T>
+  const pull = gen.next.bind(gen)
+  const pulled = () => { pulls-- }
+  gen.next = () => {
+    // Host code can call this from inside `parse` or a hook. That pull comes after the current one.
+    if (taking) return Promise.resolve().then(() => gen.next())
+    // Only without an older pull, so that deliveries keep their order.
+    if (parked && pulls === 0 && !stopping && !signal?.aborted) {
+      taking = true
+      const value = takeNow!()
+      taking = false
+      if (value !== undefined) return Promise.resolve({ value, done: false })
+    }
+    pulls++
+    const result = pull()
+    result.then(pulled, pulled)
+    return result
+  }
   // Native generator.return() queues behind next(). Wake a blocked next() first.
   const end = gen.return.bind(gen)
   const fail = gen.throw.bind(gen)

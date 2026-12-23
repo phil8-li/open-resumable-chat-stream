@@ -397,6 +397,10 @@ test("retry replaces the numeric options, reports progress and may wait on its o
   // A mistake in the host is not an outage, so it is not retried.
   const bug = new Error("bug in progress()")
   await assert.rejects(readResumableFrames(() => source([line(1, 1)]), { ...options, retry: { next: () => assert.fail(), progress() { throw bug } } }).next(), error => error === bug)
+  // A policy without a delay must not stop the event loop.
+  const controller = new AbortController(), stopped = new Error("stop")
+  setTimeout(() => controller.abort(stopped), 20)
+  await assert.rejects(readResumableFrames(() => { throw cause }, { ...options, retry: instant(), signal: controller.signal }).next(), error => error === stopped)
   await assert.rejects(readResumableFrames(() => [], { ...options, maxReconnects: Infinity }).next(), code("INVALID_OPTIONS"))
 })
 
@@ -583,6 +587,24 @@ test("R07 eight open deliveries survive a reconnect and nothing repeats", timed,
   assert.throws(open[1].ack, code("INVALID_ACK"))
   assert.deepEqual(open.map(({ ack }) => ack().afterSequence), [17, 18, 19, 20])
   assert.deepEqual([stream.stats().queuedFrames, stream.stats().queuedBytes], [0, 0])
+})
+
+test("pulls without await keep their order across frames in memory, waits, errors and calls from inside parse", timed, async () => {
+  const batches = [[1, 2, 3], [4], [5, 6, 7]].map(batch => Buffer.concat(batch.map(i => line(i, i))))
+  const stream = readFrames(source(batches, () => { throw new Error("cut") }), { ...options, maxQueuedFrames: 9 })
+  const pulls = await Promise.allSettled(Array.from({ length: 10 }, () => stream.next()))
+  assert.deepEqual(pulls.map(({ value, reason }) => reason?.message ?? value.value?.frame.data ?? "done"), [1, 2, 3, 4, 5, 6, 7, "cut", "done", "done"])
+
+  let nested
+  const inside = readFrames(source(batches), { ...options, maxQueuedFrames: 9, parse(value) { if (value === 2) nested = inside.next(); return value } })
+  await inside.next()
+  const second = await inside.next()
+  assert.deepEqual([second.value.frame.data, (await nested).value.frame.data, (await inside.next()).value.frame.data], [2, 3, 4])
+
+  // An error behind a delivered frame reaches the next pull, not the one before it, and ends the stream.
+  const bad = readFrames(source([Buffer.concat([line(1, 1), line(3, 3), line(4, 4)])]), { ...options, maxQueuedFrames: 9 })
+  const [one, gap, after] = await Promise.allSettled([bad.next(), bad.next(), bad.next()])
+  assert.deepEqual([one.value.value.frame.data, gap.reason.code, after.value.done], [1, "SEQUENCE_GAP", true])
 })
 
 test("R15 a delivery shows its checkpoint before ack", async () => {
