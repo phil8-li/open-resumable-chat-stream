@@ -1805,6 +1805,25 @@ test("adapters regression: an abort, too many bytes or a bad message end the wai
   assert.equal((await Promise.all(pulls)).map(({ value }) => DEC.decode(value)).join(""), "a\nb\n")
 })
 
+test("adapters regression: calls of next() that do not wait for each other get their results in the order of the calls", async () => {
+  const one = '{"stream":"s","sequence":1,"data":1}\n', two = '{"stream":"s","sequence":2,"data":2}\n'
+  const event = (id, line) => `id: ${id}\ndata: ${line}\n`
+  const chunks = async function* (...parts) { for (const part of parts) yield ENC.encode(part) }
+  // The first result needs more than one chunk, or the bytes of a Blob. The second one is there before it.
+  const port = new EventTarget(), messages = fromMessages(port)
+  for (const data of [new Blob([one]), two]) port.dispatchEvent(Object.assign(new Event("message"), { data }))
+  port.dispatchEvent(Object.assign(new Event("close"), { code: 1000 }))
+  for (const [name, source, expected] of [
+    ["fromMessages", messages, [one, two]],
+    ["fromSse", fromSse(chunks(event(1, one).slice(0, 9), event(1, one).slice(9), event(2, two))), [one, two]],
+    ["toSse", toSse(chunks(one.slice(0, 9), one.slice(9), two)), [event(1, one), event(2, two)]],
+  ]) {
+    const iterator = source[Symbol.asyncIterator]()
+    const results = await Promise.all([iterator.next(), iterator.next(), iterator.next()])
+    assert.deepEqual(results.map(({ value, done }) => done ? "done" : DEC.decode(value)), [...expected, "done"], name)
+  }
+})
+
 test("adapters regression: fetchFrames bounds 410 notice reads, forwards abort without AbortSignal.any, and caps Retry-After", async () => {
   const wait = (ms, val) => new Promise((r) => setTimeout(r, ms, val))
   let mode = "410-open"

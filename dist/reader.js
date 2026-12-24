@@ -344,8 +344,8 @@ function frameStream(connect, options, resumable) {
         }
         /**
          * A last line without LF counts when it is whole. With `completion: "end"`, a line that was cut is an
-         * interruption: the next connection sends it again. A cut object is never valid JSON. Bytes that no
-         * character starts with are not a cut, and the next connection would bring them again.
+         * interruption: the next connection sends it again. A cut object is never valid JSON. A bad
+         * byte is no cut.
          */
         function scanTail(current) {
             try {
@@ -661,7 +661,7 @@ function frameStream(connect, options, resumable) {
                 checkOpen();
                 reported = true;
                 let failure = reportFailure(error, parser);
-                // A quiet connection may bring no byte before it breaks. A refusal is no such case, however slow it is.
+                // A quiet connection may break without a byte. A slow refusal is not a connection that lived.
                 if (!failure.resyncRequired && failedAt - openedAt >= ACCEPTED_AFTER_MS)
                     resynced = false;
                 if (!keep)

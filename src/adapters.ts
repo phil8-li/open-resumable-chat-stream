@@ -60,6 +60,29 @@ function createGate() {
   }
 }
 
+/** Answers calls of `next()` in their order, as a generator does. `close` must end a `take` that waits. */
+function iteratorOf(
+  take: () => Promise<IteratorResult<Uint8Array>>,
+  close: () => Promise<void> | void,
+): AsyncIterator<Uint8Array> {
+  let last: Promise<unknown> = Promise.resolve()
+  return {
+    next() {
+      const result = last.then(take)
+      last = result.catch(() => {})
+      return result
+    },
+    async return() {
+      await close()
+      return { value: undefined, done: true }
+    },
+    async throw(err) {
+      await close()
+      throw err
+    },
+  }
+}
+
 function copyBytes(chunk: Uint8Array, offset = 0): Uint8Array {
   const view = offset === 0 ? chunk : chunk.subarray(offset)
   const copy = new Uint8Array(view.byteLength)
@@ -106,7 +129,7 @@ async function cancelBody(response: Response): Promise<void> {
   try {
     await response.body?.cancel()
   } catch {
-    // Ignore body cancellation failures on refused responses.
+    // The response is refused anyway.
   }
 }
 
@@ -204,7 +227,7 @@ async function readBodyPrefix(
     try {
       reader.releaseLock()
     } catch {
-      // Ignore lock release errors if already released.
+      // Already released.
     }
   }
   if (signal?.aborted) throw createAbortError(signal)
@@ -216,20 +239,7 @@ async function readBodyPrefix(
   }
 }
 
-function emptySource(): AsyncIterable<Uint8Array> {
-  return {
-    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
-      return {
-        async next(): Promise<IteratorResult<Uint8Array>> {
-          return { value: undefined, done: true }
-        },
-        async return(): Promise<IteratorResult<Uint8Array>> {
-          return { value: undefined, done: true }
-        },
-      }
-    },
-  }
-}
+async function* emptySource(): AsyncGenerator<Uint8Array> {}
 
 function createAbortError(signal?: AbortSignal): unknown {
   if (signal?.reason !== undefined) return signal.reason
@@ -458,7 +468,7 @@ function createReadableStreamIterable(
             try {
               reader.releaseLock()
             } catch {
-              // Ignore lock release errors if already released.
+              // Already released.
             }
             runCleanup()
           }
@@ -466,41 +476,31 @@ function createReadableStreamIterable(
         return closePromise
       }
 
-      return {
-        async next(): Promise<IteratorResult<Uint8Array>> {
-          while (!closed) {
-            let step: ReadableStreamReadResult<Uint8Array> | typeof CLOSED
-            try {
-              step = await gate.wait(reader.read())
-            } catch (err) {
-              finished = true
-              await close()
-              throw err
-            }
-            if (step === CLOSED) return { value: undefined, done: true }
-            if (step.done) {
-              finished = true
-              await close()
-              return { value: undefined, done: true }
-            }
-            if (closed) {
-              return { value: undefined, done: true }
-            }
-            if (step.value !== undefined) {
-              return { value: step.value, done: false }
-            }
+      return iteratorOf(async () => {
+        while (!closed) {
+          let step: ReadableStreamReadResult<Uint8Array> | typeof CLOSED
+          try {
+            step = await gate.wait(reader.read())
+          } catch (err) {
+            finished = true
+            await close()
+            throw err
           }
-          return { value: undefined, done: true }
-        },
-        async return(): Promise<IteratorResult<Uint8Array>> {
-          await close()
-          return { value: undefined, done: true }
-        },
-        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
-          await close()
-          throw err
-        },
-      }
+          if (step === CLOSED) return { value: undefined, done: true }
+          if (step.done) {
+            finished = true
+            await close()
+            return { value: undefined, done: true }
+          }
+          if (closed) {
+            return { value: undefined, done: true }
+          }
+          if (step.value !== undefined) {
+            return { value: step.value, done: false }
+          }
+        }
+        return { value: undefined, done: true }
+      }, close)
     },
   }
 }
@@ -592,18 +592,12 @@ export function fromMessages(
   let iteratorClosed = false
   let failure: unknown = undefined
   let immediateFailure = false
-  /** Calls of `next()` that wait for a message, oldest first. */
-  let waiters: Array<() => void> = []
+  /** Ends the wait for a message. */
+  let wake = () => {}
   /** Ends the wait for a Blob, whose bytes may never arrive. */
   const gate = createGate()
 
-  const wake = () => {
-    const woken = waiters
-    waiters = []
-    for (const resume of woken) resume()
-  }
-
-  /** Takes nothing more from the port. What it already sent stays in the queue. */
+  /** What the port already sent stays in the queue. */
   const closePort = () => {
     port.removeEventListener("message", onMessage)
     port.removeEventListener("close", onClose)
@@ -614,38 +608,30 @@ export function fromMessages(
       try {
         port.close()
       } catch {
-        // Ignore close errors on already-closed ports or sockets.
+        // Already closed.
       }
     }
   }
 
-  const clearQueue = () => {
-    queue.length = 0
-    queueHead = 0
-    bufferedBytes = 0
-  }
-
-  const closeIterator = () => {
-    if (iteratorClosed) return
-    iteratorClosed = true
-    clearQueue()
+  /** Drops the queue and ends every wait. An abort can still do this after the port closed. */
+  const stop = () => {
+    queue.length = queueHead = bufferedBytes = 0
     closePort()
-    // Not when the port closes: an abort must also end the wait for what the port left behind.
     signal?.removeEventListener("abort", onAbort)
     gate.close()
     wake()
+  }
+
+  const closeIterator = () => {
+    iteratorClosed = true
+    stop()
   }
 
   const failImmediate = (err: unknown) => {
-    // A failure of the port comes after its messages, so this one goes before it.
-    if (immediateFailure) return
+    // Goes before a failure of the port, which comes after its messages.
     failure = err
     immediateFailure = true
-    clearQueue()
-    closePort()
-    signal?.removeEventListener("abort", onAbort)
-    gate.close()
-    wake()
+    stop()
   }
 
   const pushBytes = (bytes: Uint8Array) => {
@@ -720,7 +706,7 @@ export function fromMessages(
       }
       bufferedBytes += charged
       const promise = data.arrayBuffer().then((ab) => ensureTrailingLf(new Uint8Array(ab), false))
-      // Suppress unhandled rejections if consumer aborts or overflows before awaiting this item.
+      // After an abort or an overflow, nobody awaits it.
       promise.catch(() => {})
       queue.push({ kind: "blob", promise, charged })
       wake()
@@ -765,8 +751,7 @@ export function fromMessages(
   }
 
   if (signal?.aborted) {
-    failure = createAbortError(signal)
-    immediateFailure = true
+    onAbort()
   } else {
     port.addEventListener("message", onMessage)
     port.addEventListener("close", onClose)
@@ -777,69 +762,57 @@ export function fromMessages(
     }
   }
 
-  return {
-    [Symbol.asyncIterator](): AsyncIterator<Uint8Array> {
-      return {
-        async next(): Promise<IteratorResult<Uint8Array>> {
-          while (!iteratorClosed) {
-            if (immediateFailure && failure !== undefined) {
-              const err = failure
-              closeIterator()
-              throw err
-            }
-            if (queueHead < queue.length) {
-              const item = queue[queueHead++]
-              if (queueHead >= 64 && queueHead * 2 >= queue.length) {
-                queue.splice(0, queueHead)
-                queueHead = 0
-              }
-              if (item.kind === "bytes") {
-                bufferedBytes -= item.charged
-                return { value: item.bytes, done: false }
-              }
-              if (item.kind === "slab") {
-                bufferedBytes -= item.charged
-                return { value: item.buf.subarray(0, item.len), done: false }
-              }
-              let resolved: Uint8Array | typeof CLOSED
-              try {
-                resolved = await gate.wait(item.promise)
-              } catch {
-                bufferedBytes = Math.max(0, bufferedBytes - item.charged)
-                closeIterator()
-                throw new StreamInterruptedError("Failed to read Blob message.", "STREAM_INCOMPLETE")
-              }
-              bufferedBytes = Math.max(0, bufferedBytes - item.charged)
-              // Closed by the consumer, or failed. The loop knows which.
-              if (resolved === CLOSED || iteratorClosed || immediateFailure) continue
-              return { value: resolved, done: false }
-            }
-            if (failure !== undefined) {
-              const err = failure
-              closeIterator()
-              throw err
-            }
-            if (closed) {
-              closeIterator()
-              return { value: undefined, done: true }
-            }
-            await new Promise<void>((resolve) => {
-              waiters.push(resolve)
-            })
-          }
-          return { value: undefined, done: true }
-        },
-        async return(): Promise<IteratorResult<Uint8Array>> {
-          closeIterator()
-          return { value: undefined, done: true }
-        },
-        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
-          closeIterator()
-          throw err
-        },
+  // One for the port, because it has one queue.
+  const iterator = iteratorOf(async () => {
+    while (!iteratorClosed) {
+      if (immediateFailure) {
+        const err = failure
+        closeIterator()
+        throw err
       }
-    },
-  }
+      if (queueHead < queue.length) {
+        const item = queue[queueHead++]
+        if (queueHead >= 64 && queueHead * 2 >= queue.length) {
+          queue.splice(0, queueHead)
+          queueHead = 0
+        }
+        if (item.kind === "bytes") {
+          bufferedBytes -= item.charged
+          return { value: item.bytes, done: false }
+        }
+        if (item.kind === "slab") {
+          bufferedBytes -= item.charged
+          return { value: item.buf.subarray(0, item.len), done: false }
+        }
+        let resolved: Uint8Array | typeof CLOSED
+        try {
+          resolved = await gate.wait(item.promise)
+        } catch {
+          bufferedBytes = Math.max(0, bufferedBytes - item.charged)
+          closeIterator()
+          throw new StreamInterruptedError("Failed to read Blob message.", "STREAM_INCOMPLETE")
+        }
+        bufferedBytes = Math.max(0, bufferedBytes - item.charged)
+        // Closed by the consumer, or failed. The loop knows which.
+        if (resolved === CLOSED || iteratorClosed || immediateFailure) continue
+        return { value: resolved, done: false }
+      }
+      if (failure !== undefined) {
+        const err = failure
+        closeIterator()
+        throw err
+      }
+      if (closed) {
+        closeIterator()
+        return { value: undefined, done: true }
+      }
+      await new Promise<void>((resolve) => {
+        wake = resolve
+      })
+    }
+    return { value: undefined, done: true }
+  }, closeIterator)
+  return { [Symbol.asyncIterator]: () => iterator }
 }
 
 export type FromSseOptions = {
@@ -1022,74 +995,64 @@ export function fromSse(
         }
       }
 
-      return {
-        async next(): Promise<IteratorResult<Uint8Array>> {
-          while (true) {
-            if (outHead < outQueue.length) {
-              const value = outQueue[outHead++]
-              if (outHead === outQueue.length) {
-                outQueue.length = 0
-                outHead = 0
-              }
-              return { value, done: false }
+      return iteratorOf(async () => {
+        while (true) {
+          if (outHead < outQueue.length) {
+            const value = outQueue[outHead++]
+            if (outHead === outQueue.length) {
+              outQueue.length = 0
+              outHead = 0
             }
-            if (failure !== undefined) {
-              const { error } = failure
-              failure = undefined
-              await close()
-              throw error
-            }
-            if (closed) return { value: undefined, done: true }
-
-            let step: IteratorResult<Uint8Array> | typeof CLOSED
-            try {
-              step = await gate.wait(iter.next())
-            } catch (err) {
-              innerDone = true
-              await close()
-              throw err
-            }
-            if (step === CLOSED || closed) return { value: undefined, done: true }
-            if (step.done) {
-              innerDone = true
-              closed = true
-              if (lineLen > 0) {
-                const len = lineLen
-                lineLen = 0
-                // Bad bytes keep their own error. A cut inside a character is only a cut.
-                try {
-                  new TextDecoder("utf-8", { fatal: true }).decode(lineBuf.subarray(0, len), { stream: true })
-                } catch {
-                  throw new ChatProtocolError("The SSE stream returned invalid UTF-8.", "INVALID_UTF8")
-                }
-                throw new StreamInterruptedError("SSE stream ended mid-line.", "STREAM_INCOMPLETE")
-              }
-              if (dataLines.length > 0) {
-                dataLines.length = 0
-                dataBytes = 0
-                throw new StreamInterruptedError(
-                  "SSE stream ended with an unterminated event.",
-                  "STREAM_INCOMPLETE",
-                )
-              }
-              return { value: undefined, done: true }
-            }
-            try {
-              processChunk(step.value)
-            } catch (error) {
-              failure = { error }
-            }
+            return { value, done: false }
           }
-        },
-        async return(): Promise<IteratorResult<Uint8Array>> {
-          await close()
-          return { value: undefined, done: true }
-        },
-        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
-          await close()
-          throw err
-        },
-      }
+          if (failure !== undefined) {
+            const { error } = failure
+            failure = undefined
+            await close()
+            throw error
+          }
+          if (closed) return { value: undefined, done: true }
+
+          let step: IteratorResult<Uint8Array> | typeof CLOSED
+          try {
+            step = await gate.wait(iter.next())
+          } catch (err) {
+            innerDone = true
+            await close()
+            throw err
+          }
+          if (step === CLOSED || closed) return { value: undefined, done: true }
+          if (step.done) {
+            innerDone = true
+            closed = true
+            if (lineLen > 0) {
+              const len = lineLen
+              lineLen = 0
+              // A cut character is only a cut.
+              try {
+                new TextDecoder("utf-8", { fatal: true }).decode(lineBuf.subarray(0, len), { stream: true })
+              } catch {
+                throw new ChatProtocolError("The SSE stream returned invalid UTF-8.", "INVALID_UTF8")
+              }
+              throw new StreamInterruptedError("SSE stream ended mid-line.", "STREAM_INCOMPLETE")
+            }
+            if (dataLines.length > 0) {
+              dataLines.length = 0
+              dataBytes = 0
+              throw new StreamInterruptedError(
+                "SSE stream ended with an unterminated event.",
+                "STREAM_INCOMPLETE",
+              )
+            }
+            return { value: undefined, done: true }
+          }
+          try {
+            processChunk(step.value)
+          } catch (error) {
+            failure = { error }
+          }
+        }
+      }, close)
     },
   }
 }
@@ -1169,69 +1132,59 @@ export function toSse(
         return UTF8_ENCODER.encode(sse)
       }
 
-      return {
-        async next(): Promise<IteratorResult<Uint8Array>> {
-          while (true) {
-            if (outHead < outQueue.length) {
-              const value = outQueue[outHead++]
-              if (outHead === outQueue.length) {
-                outQueue.length = 0
-                outHead = 0
-              }
-              return { value, done: false }
+      return iteratorOf(async () => {
+        while (true) {
+          if (outHead < outQueue.length) {
+            const value = outQueue[outHead++]
+            if (outHead === outQueue.length) {
+              outQueue.length = 0
+              outHead = 0
             }
-            if (failure !== undefined) {
-              const { error } = failure
-              failure = undefined
-              await close()
-              throw error
-            }
-            if (closed || innerDone) return { value: undefined, done: true }
-
-            let step: IteratorResult<Uint8Array> | typeof CLOSED
-            try {
-              step = await gate.wait(iter.next())
-            } catch (err) {
-              innerDone = true
-              await close()
-              throw err
-            }
-            if (step === CLOSED || closed) return { value: undefined, done: true }
-            try {
-              if (step.done) {
-                innerDone = true
-                // Only a line without its LF is left. If it is cut, it must not become a whole event: the
-                // reader would take it for a protocol error and not reconnect.
-                try {
-                  decoder.finishEach((line) => {
-                    if (!isBlankLine(line)) JSON.parse(line)
-                    outQueue.push(formatLine(line))
-                  })
-                } catch {
-                  throw new StreamInterruptedError("The source ended inside a frame.", "STREAM_INCOMPLETE")
-                }
-                if (outHead < outQueue.length) continue
-                closed = true
-                return { value: undefined, done: true }
-              }
-              decoder.pushEach(step.value, (line) => {
-                outQueue.push(formatLine(line))
-              })
-              checkOpenLine(step.value)
-            } catch (error) {
-              failure = { error }
-            }
+            return { value, done: false }
           }
-        },
-        async return(): Promise<IteratorResult<Uint8Array>> {
-          await close()
-          return { value: undefined, done: true }
-        },
-        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
-          await close()
-          throw err
-        },
-      }
+          if (failure !== undefined) {
+            const { error } = failure
+            failure = undefined
+            await close()
+            throw error
+          }
+          if (closed || innerDone) return { value: undefined, done: true }
+
+          let step: IteratorResult<Uint8Array> | typeof CLOSED
+          try {
+            step = await gate.wait(iter.next())
+          } catch (err) {
+            innerDone = true
+            await close()
+            throw err
+          }
+          if (step === CLOSED || closed) return { value: undefined, done: true }
+          try {
+            if (step.done) {
+              innerDone = true
+              // Only a line without its LF is left. If it is cut, it must not become a whole event: the
+              // reader would take it for a protocol error and not reconnect.
+              try {
+                decoder.finishEach((line) => {
+                  if (!isBlankLine(line)) JSON.parse(line)
+                  outQueue.push(formatLine(line))
+                })
+              } catch {
+                throw new StreamInterruptedError("The source ended inside a frame.", "STREAM_INCOMPLETE")
+              }
+              if (outHead < outQueue.length) continue
+              closed = true
+              return { value: undefined, done: true }
+            }
+            decoder.pushEach(step.value, (line) => {
+              outQueue.push(formatLine(line))
+            })
+            checkOpenLine(step.value)
+          } catch (error) {
+            failure = { error }
+          }
+        }
+      }, close)
     },
   }
 }
@@ -1263,50 +1216,40 @@ export function fromFrames<T>(
             try {
               await iter.return?.()
             } catch {
-              // Ignore inner iterator close errors.
+              // It is closed anyway.
             }
           }
         })()
         return closePromise
       }
 
-      return {
-        async next(): Promise<IteratorResult<Uint8Array>> {
-          if (closed) return { value: undefined, done: true }
-          let step: IteratorResult<Frame<T>> | typeof CLOSED
-          try {
-            if (isAsync) {
-              step = await gate.wait((iter as AsyncIterator<Frame<T>>).next())
-              if (step === CLOSED || closed) return { value: undefined, done: true }
-            } else {
-              step = (iter as Iterator<Frame<T>>).next()
-            }
-          } catch (err) {
-            innerDone = true
-            await close()
-            throw err
+      return iteratorOf(async () => {
+        if (closed) return { value: undefined, done: true }
+        let step: IteratorResult<Frame<T>> | typeof CLOSED
+        try {
+          if (isAsync) {
+            step = await gate.wait((iter as AsyncIterator<Frame<T>>).next())
+            if (step === CLOSED || closed) return { value: undefined, done: true }
+          } else {
+            step = (iter as Iterator<Frame<T>>).next()
           }
-          if (step.done) {
-            innerDone = true
-            closed = true
-            return { value: undefined, done: true }
-          }
-          try {
-            return { value: encode(step.value), done: false }
-          } catch (err) {
-            await close()
-            throw err
-          }
-        },
-        async return(): Promise<IteratorResult<Uint8Array>> {
-          await close()
-          return { value: undefined, done: true }
-        },
-        async throw(err?: unknown): Promise<IteratorResult<Uint8Array>> {
+        } catch (err) {
+          innerDone = true
           await close()
           throw err
-        },
-      }
+        }
+        if (step.done) {
+          innerDone = true
+          closed = true
+          return { value: undefined, done: true }
+        }
+        try {
+          return { value: encode(step.value), done: false }
+        } catch (err) {
+          await close()
+          throw err
+        }
+      }, close)
     },
   }
 }
