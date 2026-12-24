@@ -1,5 +1,7 @@
 import { type ReplayExpiryReason } from "./sequence.js";
 import { type Cursor, type Frame, type StreamEnd } from "./wire.js";
+export type { ReplayExpiryReason } from "./sequence.js";
+export type { Cursor, Frame, StreamEnd } from "./wire.js";
 export declare const DEFAULT_REPLAY_MAX_FRAMES = 1024;
 export type ReplayBufferOptions = {
     stream: string;

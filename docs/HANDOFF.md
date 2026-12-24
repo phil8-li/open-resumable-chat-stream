@@ -6,7 +6,7 @@ For the person or the agent that takes over. Read [ARCHITECTURE.md](ARCHITECTURE
 
 | | |
 | --- | --- |
-| Version | 0.2.0. No tag, no npm release. A release is a commit on `main` that the README names. |
+| Version | 0.2.1. No tag, no npm release. A release is a commit on `main` that the README names. |
 | Tests | [TESTING.md](TESTING.md). They passed on Node.js 22.24, 24.24 and 26.8 on macOS, from a clean clone. |
 | Known defects | None. [Known limitations](LIMITS.md#known-limitations) and [missed goals](PERFORMANCE.md#goals-that-were-missed) are listed. |
 | Not tested | [COMPATIBILITY.md](COMPATIBILITY.md) |

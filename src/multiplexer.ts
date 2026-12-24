@@ -14,6 +14,9 @@ import type { Priority, StreamNotice, StreamRequest } from "./protocol.js"
 import { FrameScanner } from "./scanner.js"
 import type { Cursor, Frame, StreamEnd } from "./wire.js"
 
+export type { Priority, StreamRequest } from "./protocol.js"
+export type { Cursor, Frame, StreamEnd } from "./wire.js"
+
 export const DEFAULT_MAX_STREAMS = 1024
 export const DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM = 64
 /** Limit for all queued and held bytes with `isolate`. */

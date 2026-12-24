@@ -2,6 +2,8 @@ import { CHAT_STREAM_MAX_FRAME_BYTES, ChatProtocolError } from "./decoder.js"
 import { ReplayWindowExpiredError } from "./sequence.js"
 import { checkpointCursor, decodeFrameLine, encodeLineUtf8, isEpoch, isStreamEnd, serializeFrameLine, type Cursor, type Frame } from "./wire.js"
 
+export type { Cursor, Frame } from "./wire.js"
+
 export type MemoryTransportFault = {
   stream: string
   sequence: number

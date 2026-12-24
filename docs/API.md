@@ -1,6 +1,6 @@
 # API reference
 
-Every public name, by entry point. The root entry `@phil8-li/open-resumable-chat-stream` exports all of them. Each entry also works alone, for example `@phil8-li/open-resumable-chat-stream/replay`. The package has ES modules and TypeScript declarations, and `sideEffects` is `false`.
+Every public name, by entry point. The root entry `@phil8-li/open-resumable-chat-stream` exports all of them. Each entry also works alone, for example `@phil8-li/open-resumable-chat-stream/replay`, and exports the types that its own signatures use. The package has ES modules and TypeScript declarations, and `sideEffects` is `false`.
 
 Wrong options throw `ChatProtocolError` with the code `INVALID_OPTIONS`. [LIMITS.md](LIMITS.md) lists all limits and error codes with what to do.
 
@@ -354,7 +354,7 @@ A test fixture with a fixed seed: it cuts, repeats, drops, delays and breaks a s
 | `MemoryTransportOptions` | Default | Meaning |
 | --- | --- | --- |
 | `frames` | required | The events, in order within each stream. |
-| `faults` | none | `MemoryTransportFault` objects: `{ stream, sequence, type, bytes? }`. Types: `disconnect`, `duplicate`, `out-of-order`, `drop`, `stale-cursor`, `oversized`, `invalid-utf8`, `malformed-json`, `silence`, `close`. Each happens once. |
+| `faults` | none | `MemoryTransportFault` objects: `{ stream, sequence, type, bytes? }`. Types: `disconnect`, `duplicate`, `out-of-order`, `drop`, `stale-cursor`, `oversized`, `invalid-utf8`, `malformed-json`, `silence`, `close`. Each happens once. `stale-cursor` sends a cursor that goes back, so the reader stops with `INVALID_CURSOR`. To test an expired window and `onResync`, set `replayWindowFrames` or connect with another `epoch`. |
 | `split`, `chunkBytes`, `seed` | `"fixed"`, 16 KiB, 1 | How to cut the bytes: `"1byte"`, `"mid-utf8"`, `"random"` or `"fixed"`. |
 | `epoch`, `replayWindowFrames`, `replayOverlap`, `blankLines`, `networkDelayMs` | off | Run identity, kept history, repeated events, heartbeats, delay for each chunk. |
 

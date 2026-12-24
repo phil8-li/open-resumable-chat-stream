@@ -1,4 +1,5 @@
 import { ChatProtocolError, type ChatErrorCode } from "./decoder.js";
+export type { ChatErrorCode } from "./decoder.js";
 export type SequenceState = {
     lastSequence: number;
     lastCursor?: number;

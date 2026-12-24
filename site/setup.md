@@ -1,7 +1,7 @@
 # Agent Setup Runbook — Open Resumable Chat Stream
 
 Canonical URL: https://phil8-li.github.io/open-resumable-chat-stream/setup.md
-Package: `@phil8-li/open-resumable-chat-stream` (v0.2.0, MIT)
+Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1, MIT)
 Repository: https://github.com/phil8-li/open-resumable-chat-stream
 
 ## You need
@@ -98,4 +98,4 @@ npm test
 npm run test:integration
 ```
 
-Expected: 0 type errors, 227 tests pass, and the packed archive works in an empty project. Then read https://github.com/phil8-li/open-resumable-chat-stream/blob/main/AGENTS.md
+Expected: 0 type errors, 228 tests pass, and the packed archive works in an empty project. Then read https://github.com/phil8-li/open-resumable-chat-stream/blob/main/AGENTS.md

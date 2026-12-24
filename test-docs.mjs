@@ -314,3 +314,15 @@ test("docs: the counts in site/entity.json are those of the package", () => {
   )
   assert.ok(Math.abs(pack.size / 1000 - counts.packedSizeKb) < counts.packedSizeKb * 0.03, `the archive has ${pack.size} bytes`)
 })
+
+test("each entry exports the types that its own signatures use", () => {
+  // Classes are not in the list: they come from the entry that has them.
+  for (const [entry, { types }] of Object.entries(JSON.parse(read("package.json")).exports).filter(([, target]) => target.types)) {
+    const text = read(types)
+    const used = [...text.matchAll(/^import (type )?\{([^}]+)\} from/gm)].flatMap(([, all, names]) =>
+      names.split(",").map(name => name.trim()).filter(name => all || name.startsWith("type ")).map(name => name.replace(/^type /, "")))
+    const own = [...text.matchAll(/^export (?:declare )?(?:type|interface|class|function|const) (\w+)/gm)].map(match => match[1])
+    const passed = [...text.matchAll(/^export (?:type )?\{([^}]+)\}/gm)].flatMap(match => match[1].split(",").map(name => name.trim().replace(/^type /, "")))
+    assert.deepEqual(used.filter(name => typeof lib[name] !== "function" && ![...own, ...passed].includes(name)), [], `${entry} does not export these types`)
+  }
+})

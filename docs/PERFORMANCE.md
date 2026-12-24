@@ -5,7 +5,7 @@
 | | |
 | --- | --- |
 | Before | 0.1.0, commit `4d01e6e` |
-| After | 0.2.0, commit `e3b549d`. The compiled files did not change since. |
+| After | 0.2.0, commit `e3b549d`. The compiled JavaScript did not change since. |
 | Machine | Apple M5 Pro, 15 cores, 48 GB, macOS 27.2.1 |
 | Runtime | Node.js 24.24.0, V8 13.6. No dependency. Load average 80 to 175 from other work. |
 | Networks | Loopback only, or no network at all |

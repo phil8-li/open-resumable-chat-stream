@@ -15,7 +15,7 @@
   "applicationSubCategory": "Streaming protocol library",
   "operatingSystem": "Web, Node.js",
   "softwareRequirements": "Node.js 22+ or ES-module browser",
-  "softwareVersion": "0.2.0",
+  "softwareVersion": "0.2.1",
   "programmingLanguage": [
     "TypeScript",
     "JavaScript"
@@ -40,7 +40,7 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 227,
+    "tests": 228,
     "entryPoints": 11,
     "runtimeExports": 38,
     "packedFiles": 39,
