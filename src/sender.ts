@@ -198,7 +198,7 @@ function readLogBounds(log: SenderLog, meta: ReplayMeta | undefined): { latest: 
  */
 export function createFairSender(options: FairSenderOptions): FairSender {
   if (!options || typeof options !== "object" || typeof options.resolve !== "function") {
-    throw new ChatProtocolError("Invalid FairSender options", "INVALID_OPTIONS")
+    throw new ChatProtocolError("FairSender needs a resolve function", "INVALID_OPTIONS")
   }
   const {
     resolve,
@@ -582,10 +582,14 @@ export function createFairSender(options: FairSenderOptions): FairSender {
       if (slot !== undefined) {
         removeSlot(slot)
       }
-      if (authorized && recordCancelled(checked.stream)) {
-        onCancel?.(checked.stream)
+      try {
+        if (authorized && recordCancelled(checked.stream)) {
+          onCancel?.(checked.stream)
+        }
+      } finally {
+        // Host code that throws must not leave the iterator waiting.
+        if (closeWhenDone && isAllDone()) wake("close")
       }
-      if (closeWhenDone && isAllDone()) wake("close")
     }
   }
 

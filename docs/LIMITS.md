@@ -31,6 +31,7 @@ Every buffer has a limit, and every limit has an answer. Nothing is dropped with
 | Lines | `maxFrames` | 1,024 | drops the oldest value. A value with more parts than this throws `FRAME_BYTE_LIMIT`. |
 | Bytes | `maxBytes` | off | the same |
 | Bytes of one line | `maxFrameBytes` | off, at least 1,024 | cuts the value into parts |
+| Bytes of one value, with all its parts | `maxValueBytes` | 8 MiB with `epoch`, else off | `append` and `end` throw `FRAME_BYTE_LIMIT` |
 | **Sender** | | | |
 | Streams of one connection | `maxStreams` | 1,024 | refuses the stream |
 | One page | `pageBytes` | 32 KiB | the next page. A longer line goes out whole. |
@@ -98,7 +99,9 @@ Errors of your `parse`, `apply`, `save` and loop body reach you unchanged. Nobod
 - **Delivery is at least once.** An effect outside the state that you store with the cursor can repeat. [States](ARCHITECTURE.md#states-of-an-event)
 - **The log is in the memory of one process.** Several server processes need one owner for each stream, or shared storage that you write.
 - **One consumer for each stream and store.** Two `consumeDurable` calls with one store overwrite each other.
-- **Two refusals in a row stop the reader.** If the server restarts twice and sends no event in between, `ReplayWindowExpiredError` reaches you also with `onResync` or `snapshot`. This prevents endless snapshots. Start the call again.
+- **Two refusals in a row stop the reader.** If the server refuses the cursor of a snapshot, `ReplayWindowExpiredError` reaches you also with `onResync` or `snapshot`. This prevents endless snapshots. A second restart is no such case when the connection in between brought an event, or bytes 500 ms after it opened. If the server restarts faster than that, start the call again.
+- **Without an `epoch`, a log takes a value that is too large for a default reader.** Set `maxValueBytes`, or an `epoch`.
+- **A stored line can be lost if you send first.** The library cannot see your storage. [The safe order](SERVER.md#continue-the-same-run)
 - **A lost `open` or `window`** can leave a stream waiting. If a request fails, start a new connection. A session does.
 - **Two `resync()` calls in one round trip,** the second without an `epoch`, can take a line of the oldest run.
 - **`JSON.parse` runs in one piece.** A value of several megabytes blocks the thread while it is parsed. Use `attachment` references for files.

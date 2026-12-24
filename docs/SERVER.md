@@ -48,12 +48,13 @@ export const server = createServer(async (req, res) => {
     resolve: stream => logs.get(stream), // check here that this user may read the stream
     onCancel(stream) {
       const log = logs.get(stream)
-      if (!log.ended) log.end({ type: "cancelled" }, "cancelled") // and stop the producer
+      if (log && !log.ended) log.end({ type: "cancelled" }, "cancelled") // and stop the producer
     },
   })
   senders.set(link, sender)
   for (const request of requests) sender.request(request)
   res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
+  res.write("\n") // a first heartbeat, so that the client knows at once that the connection works
   await pipeline(sender, res).catch(() => {}) // waits for a slow client, and closes the sender at the end
   senders.delete(link)
 })
@@ -105,17 +106,39 @@ For the same reason, do not answer 204 for a finished stream.
 
 A new process counts from 1 again. Without an `epoch`, a client at sequence 3 takes events 4 and 5 of the new run as the continuation of the old one, and nobody sees an error. So give every new run a new `epoch`. A client of the old run then gets `reason: "epoch"` and asks for a snapshot.
 
-To continue the **same run** after a restart, store each line before you send it. Then fill an empty log:
+### Continue the same run
+
+**WARNING: keep an epoch only if no client can have an event that is not in storage.** If a client received event 9 and storage lost it, the new process gives the number 9 to another event, and the client drops that one as a repeat. Nobody sees an error. If you cannot be sure, start with a new `epoch`.
+
+So a line must be in storage before a client can get it. `append()` wakes every sender at once, so to write its result afterwards is too late. Use a second log with the same options, which no sender reads. It gives you the lines first:
 
 ```js
-const log = createReplayBuffer({ stream: "task-1", epoch: saved.epoch, maxFrames: 2048 })
+const options = { stream: "task-1", epoch: saved.epoch, maxFrames: 2048, maxFrameBytes: 16_384 }
+const staged = createReplayBuffer(options) // makes the lines. No client can see it
+const log = createReplayBuffer(options) // `resolve` returns this one
+staged.restore(saved.lines)
 const { frames, droppedBytes } = log.restore(saved.lines)
 console.log(`${frames} lines, ${droppedBytes} bytes of a torn last line dropped`)
+
+let written = Promise.resolve()
+function append(event, end) {
+  const add = target => (end ? target.end(event, end) : target.append(event))
+  const { encoded } = add(staged) // one line, or all lines of a value in parts. Throws for a bad event
+  staged.truncate(staged.latestCursor().afterSequence) // keep one copy only
+  return written = written
+    .then(() => saveLines(encoded)) // your storage. Resolves when the lines survive a crash
+    .then(() => { add(log) }) // the same bytes, and now the senders send them
+}
 ```
 
-`restore()` checks the name, the epoch, the order and the parts before it takes anything. It drops a last line without a line feed, and the parts of an unfinished value, and tells you in `droppedBytes`. Any other damage throws and leaves the log empty. The limits of the log still apply.
+- **Restore every log before the server listens.** For a stream that `resolve` does not know yet, the sender answers `refused`, and that is final: the client stops with `REQUEST_REJECTED`.
+- **If `droppedBytes` is not 0, cut that many bytes from the end of your storage** before you write the next line.
+- If a write fails, every later `append()` fails with the same error, because the numbers after it depend on it. Start again from storage, or start a new run.
+- An event that was stored and not sent is in the log after the restart. The clients get it then, so the producer must not add it again.
+- Do not change an event after you gave it to `append()`.
+- One write for each event limits the speed. To store several together, collect their `encoded` lines, write once, and then add all of them to `log`.
 
-**WARNING: keep an epoch only if no client can have an event that is not in storage.** If a client received event 9 and storage lost it, the new process gives the number 9 to another event, and the client drops that one as a repeat. If you cannot be sure, start with a new `epoch`.
+`restore()` checks the name, the epoch, the order and the parts before it takes anything. It drops a last line without a line feed, and the parts of an unfinished value, and tells you in `droppedBytes`. Any other damage throws and leaves the log empty. The limits of the log still apply, except `maxValueBytes`.
 
 If you have a snapshot and no lines, start after it: `createReplayBuffer({ stream, epoch, after: snapshot.cursor })`. The same warning applies.
 
@@ -170,7 +193,11 @@ The check of `size` is necessary. A full log drops its oldest events without an 
 
 A page is at most 32 KiB, or one line when the line is longer. So set `maxFrameBytes` on each log that can hold large values.
 
+If `onCancel` throws, the error comes out of `request()`. The stream is closed in any case.
+
 ## Large values and your own positions
+
+A log with an `epoch` refuses a value above 8 MiB on the wire, with all its parts: `append()` throws `FRAME_BYTE_LIMIT` and changes nothing. A reader with default options would stop at such a value, and again after each new start. Send a reference instead. If you raise `maxBytes` in every reader, raise `maxValueBytes` in the log to the same number. A log without an `epoch` has no such limit, as in 0.1.0.
 
 A value in parts takes one sequence for each part, and about 13 % more bytes for a table (a 5.8 MB table became 6.55 MB). Text with many escapes grows more. A part never cuts a character.
 

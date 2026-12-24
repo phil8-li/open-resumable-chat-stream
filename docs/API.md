@@ -88,7 +88,7 @@ Types: `FrameReader<T>` is what the readers return. `FrameStream<T>` and `FrameD
 
 `StreamStats` has `framesDelivered`, `duplicatesSuppressed`, `bytesDecoded`, `bufferedBytes`, `queuedFrames`, `queuedBytes`, `peakQueuedFrames`, `peakQueuedBytes`, `reconnects`, `backpressureWaits`, `backpressureWaitMs`, `recoverableErrors`, `protocolErrors`, `resyncRequired`, `lastRecoveryMs`, `maxRecoveryMs` and `totalRecoveryMs`. One outage with several attempts is one recovery time.
 
-`StreamDiagnosticEvent` has a `type`: `backpressure_enter`, `backpressure_exit`, `high_water_mark`, `recoverable_error`, `cancelled`, `reconnect_scheduled`, `reconnect_succeeded`, `resync_required` or `protocol_error`. The last two have a `code`. The code `PARSE_ERROR` occurs only there.
+`StreamDiagnosticEvent` has a `type`: `backpressure_enter`, `backpressure_exit`, `high_water_mark`, `recoverable_error`, `cancelled`, `reconnect_scheduled`, `connected`, `reconnect_succeeded`, `resync_required` or `protocol_error`. The last two have a `code`. `connected` comes with the first bytes of a connection, only with `retry` and in a session; `reconnect_succeeded` with the first new event after a break. [What to show](RECOVERY.md#show-the-state-of-the-connection) The code `PARSE_ERROR` occurs only there.
 
 ## Retry
 
@@ -104,7 +104,7 @@ type Retry = {
 }
 ```
 
-`next` returns the delay in milliseconds, or `undefined` to give up. Create one object for each stream or session, because it keeps state. [How the delays grow](RECOVERY.md#retry)
+`next` returns the delay in milliseconds, or `undefined` to give up. Another result stops with `INVALID_OPTIONS`, and an error from `next` or `progress` reaches you without a retry. Create one object for each stream or session, because it keeps state. [How the delays grow](RECOVERY.md#retry)
 
 | `RetryOptions` | Default | Meaning |
 | --- | --- | --- |
@@ -220,6 +220,7 @@ The log of one stream, in memory. [Guide](SERVER.md)
 | `epoch` | none | Identity of this run: 1 to 64 characters of `A-Z a-z 0-9 . _ : -`. Always set it. |
 | `maxFrames`, `maxBytes` | 1,024, off | What the log keeps. |
 | `maxFrameBytes` | off | Cut larger values into parts. At least 1,024. 16,384 is a good value. |
+| `maxValueBytes` | 8 MiB with `epoch`, else off | The largest value for `append` and `end`, on the wire with all its parts. Not above `maxBytes` of the readers. |
 | `after` | 0 | Start after this sequence or `Cursor`. |
 
 | `ReplayBuffer` | Meaning |

@@ -6,6 +6,7 @@ import { decodeWireLine, encode } from "./dist/wire.js"
 import { splitValue } from "./dist/parts.js"
 import { createReplayBuffer } from "./dist/replay.js"
 import { createFairSender, parseStreamRequest } from "./dist/sender.js"
+import { longRunning, readFrames, readResumableFrames } from "./dist/index.js"
 
 const DEC = new TextDecoder("utf-8", { fatal: true })
 
@@ -1291,6 +1292,111 @@ test("FairSender serializes concurrent next() calls and settles pending waiters 
   assert.equal(ret.done, true)
   assert.equal(wr1.done, true)
   assert.equal(wr2.done, true)
+})
+
+test("FairSender ends a closeWhenDone iterator also when onCancel throws", { timeout: 20_000 }, async () => {
+  const log = createReplayBuffer({ stream: "s" })
+  const sender = createFairSender({ resolve: () => log, heartbeatMs: 0, closeWhenDone: true, onCancel() { throw new Error("mine") } })
+  sender.request({ type: "open", stream: "s", afterSequence: 0 })
+  const next = sender[Symbol.asyncIterator]().next()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.throws(() => sender.request({ type: "cancel", stream: "s" }), /mine/)
+  const alive = setInterval(() => {}, 1000)
+  assert.equal((await next).done, true)
+  clearInterval(alive)
+})
+
+test("a log with an epoch refuses a value that a reader with default options cannot take, exactly at the limit", async () => {
+  const limit = 8 * 1024 * 1024, options = { stream: "s", epoch: "r" }
+  const read = async (log, maxBytes) => {
+    const seen = [], wire = async function* () { yield log.page(0).bytes }
+    for await (const { frame, ack } of readFrames(wire(), { cursor: { stream: "s", afterSequence: 0 }, parse: v => v, maxBytes })) { seen.push(frame.data.length); ack() }
+    return seen
+  }
+  const length = limit - (createReplayBuffer(options).append("").bytes - 1)
+  const log = createReplayBuffer(options)
+  log.append("before")
+  const position = log.latestCursor()
+  assert.throws(() => log.append("x".repeat(length + 1)), { code: "FRAME_BYTE_LIMIT", message: /maxValueBytes/ })
+  assert.throws(() => log.end("x".repeat(length + 1)), { code: "FRAME_BYTE_LIMIT" })
+  assert.deepEqual([log.latestCursor(), log.ended, log.size], [position, undefined, 1]) // nothing changed, and the log goes on
+  log.append("x".repeat(length))
+  log.end("after")
+  assert.deepEqual(await read(log), [6, length, 5])
+
+  // In parts, log and reader also count the same bytes: every part line without its LF.
+  const parts = maxValueBytes => {
+    const cut = createReplayBuffer({ ...options, maxFrameBytes: 1024, maxValueBytes })
+    const { bytes, encoded } = cut.append("雨\"".repeat(5000))
+    return { cut, bytes: bytes - encoded.filter(byte => byte === 10).length }
+  }
+  const { cut, bytes } = parts()
+  assert.ok(cut.size > 20)
+  assert.equal(parts(bytes).bytes, bytes)
+  assert.throws(() => parts(bytes - 1), { code: "FRAME_BYTE_LIMIT" })
+  assert.deepEqual(await read(cut, bytes), [10_000])
+  await assert.rejects(read(cut, bytes - 1), { code: "FRAME_BYTE_LIMIT" })
+
+  // 0.1.0 had no such limit, so a log without an epoch has none. The option works for both.
+  assert.ok(createReplayBuffer({ stream: "s" }).append("x".repeat(limit)).bytes > limit)
+  assert.throws(() => createReplayBuffer({ stream: "s", maxValueBytes: 50 }).append("x".repeat(50)), { code: "FRAME_BYTE_LIMIT" })
+  assert.ok(createReplayBuffer({ ...options, maxValueBytes: 2 * limit }).append("x".repeat(limit)).bytes > limit)
+  for (const maxValueBytes of [0, 1.5, "1", NaN, null]) assert.throws(() => createReplayBuffer({ stream: "s", maxValueBytes }), { code: "INVALID_OPTIONS" })
+})
+
+test("a second log gives the lines to store before any client can see them, so a crash at any point loses nothing", { timeout: 60_000 }, async () => {
+  const options = { stream: "s", epoch: "run-1", maxFrameBytes: 1024 }
+  const events = ["one", { text: "é\"🌍".repeat(900) }, { 2: "b", 1: "a", z: -0, n: null }, 4, "last"]
+  let lost = 0
+  // "send first" is the obvious way. It is here to show that the test finds the loss.
+  for (const order of ["store first", "send first"]) for (let crash = 0; crash < events.length; crash++) {
+    const disk = [], senders = new Set()
+    let live, generation = 0
+    /** What a server does when it starts: read the lines, and only then listen. */
+    function start() {
+      const mine = ++generation, staged = createReplayBuffer(options)
+      const next = createReplayBuffer(options), stored = concatUint8(disk)
+      for (const log of [staged, next]) log.restore(stored)
+      live = next
+      return async (event, last) => {
+        const add = log => (last ? log.end(event) : log.append(event))
+        const { encoded } = add(order === "store first" ? staged : next)
+        for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve)) // the write is on its way
+        if (mine !== generation) return new Promise(() => {}) // the process is dead
+        disk.push(encoded)
+        if (order === "store first") add(next)
+      }
+    }
+    const connect = async (cursor, signal) => {
+      const sender = createFairSender({ resolve: () => live, signal })
+      senders.add(sender)
+      sender.request({ type: "open", ...cursor })
+      return sender
+    }
+    let add = start()
+    const seen = []
+    const reading = (async () => {
+      for await (const { frame, ack } of readResumableFrames(connect, { ...longRunning({ firstDelayMs: 0 }), cursor: { stream: "s", afterSequence: 0 }, parse: v => v })) { seen.push(frame.data); ack() }
+    })().then(() => false, () => true) // half of one value can meet half of another
+    for (let i = 0; i < events.length; i++) {
+      if (i === crash) {
+        void add(["never stored", i], i === events.length - 1)
+        for (let turn = 0; turn < 10; turn++) await new Promise(resolve => setImmediate(resolve))
+        add = start()
+        for (const sender of senders) sender.close()
+      }
+      await add(events[i], i === events.length - 1)
+    }
+    const failed = await reading
+    const expected = JSON.parse(JSON.stringify(events))
+    if (order === "send first") lost += failed || JSON.stringify(seen) !== JSON.stringify(expected)
+    else {
+      assert.equal(failed, false)
+      assert.deepEqual(seen, expected, `crash at event ${crash + 1}`)
+      assert.deepEqual(Buffer.from(live.page(0).bytes), Buffer.concat(disk))
+    }
+  }
+  assert.ok(lost > 0, "the control lost nothing, so this test shows nothing")
 })
 
 test("FairSender rejects heartbeatMs above 2^31 - 1", () => {

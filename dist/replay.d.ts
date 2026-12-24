@@ -13,6 +13,11 @@ export type ReplayBufferOptions = {
     after?: number | Cursor;
     /** Optional maximum encoded UTF-8 bytes per line (>= 1024). Larger values are split into parts. */
     maxFrameBytes?: number;
+    /**
+     * Largest value that `append` and `end` take, as bytes on the wire with all its parts. Default 8 MiB with
+     * `epoch`, else no limit. A reader refuses more than its own `maxBytes`, which is also 8 MiB by default.
+     */
+    maxValueBytes?: number;
 };
 export type ReplayEntry<T> = {
     frame: Frame<T>;

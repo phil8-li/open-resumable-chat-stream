@@ -9,6 +9,7 @@ What exists is in the [changelog](../CHANGELOG.md). This page has what does not.
 | Numbers from a quiet machine | The present ones were taken under load | Run the commands in [PERFORMANCE.md](PERFORMANCE.md#measure-it-yourself) alone, on 0.1.0 and on `main` in turn |
 | Growth of the resident memory in long runs | The heap is flat, but 30 minutes are too short to exclude a slow growth | A run of several hours with `process.memoryUsage()` each minute |
 | Firefox, Safari, phones, sleep, background tabs | No test ran there | Open the [project page](https://phil8-li.github.io/open-resumable-chat-stream/) and run the lab, then a session against `examples/task-server.mjs` |
+| Energy | Never measured. macOS gives power values only to an administrator, and a phone was not at hand | `sudo powermetrics --samplers tasks` during a soak, and the energy log of a real phone |
 | Real networks, TLS, proxies | All tests use loopback or memory | A server behind a real proxy, with a break of the network by hand |
 | CPU time of the multiplexer for short text | 0.68 of 0.1.0, the goal was 0.6 | Profile `push` after the scanner: frame, queue entry, position |
 | Shared code of `reader.ts` and `session.ts` | Both have a timer for silence and a close with a limit | About 40 lines would go. The rules differ, so compare them first. |
@@ -19,7 +20,7 @@ Expiry of a log by age, compaction by key, a window in bytes, one ordered feed o
 
 ## Will not be built here
 
-- **Drivers for databases.** `CheckpointStore` and `restore()` are the seam. The examples show files and IndexedDB.
+- **Drivers for databases.** `CheckpointStore` and `restore()` are the seam. An example has a checkpoint in a file, [RECOVERY.md](RECOVERY.md#stores) has one in IndexedDB, and [SERVER.md](SERVER.md#continue-the-same-run) has the order of the writes for a log.
 - **Merge of shared documents, undo, approval.** They need the document. The event `ui.patch` carries `baseRevision` and `author` for them.
 - **A binary format.** It breaks older readers and the possibility to read a stream with your eyes.
 - **A promise that an effect happens only one time across processes.**

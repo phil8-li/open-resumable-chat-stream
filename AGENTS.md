@@ -70,6 +70,7 @@ Run these before you say that a change is done. [All commands and times](docs/TE
 
 - `log.replayAfter()` at the end of an ended log returns nothing. A client never learns the end from it.
 - `cursor` of a delivery is a getter. `{ ...delivery }` loses it.
+- To continue a run after a server restart, a line must be stored before `append()` on the log that senders read. [The order](docs/SERVER.md#continue-the-same-run)
 - `maxQueuedBytes` must be more than twice the largest value in parts.
 - An event without an `epoch` after a cursor with one asks for a snapshot.
 - Without `end` on the server, `longRunning()` reconnects for an hour.

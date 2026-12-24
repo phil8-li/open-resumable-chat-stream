@@ -112,7 +112,7 @@ function readLogBounds(log, meta) {
  */
 export function createFairSender(options) {
     if (!options || typeof options !== "object" || typeof options.resolve !== "function") {
-        throw new ChatProtocolError("Invalid FairSender options", "INVALID_OPTIONS");
+        throw new ChatProtocolError("FairSender needs a resolve function", "INVALID_OPTIONS");
     }
     const { resolve, onCancel, maxStreams = DEFAULT_MAX_STREAMS, pageBytes = DEFAULT_PAGE_BYTES, heartbeatMs = DEFAULT_HEARTBEAT_MS, closeWhenDone = false, signal, } = options;
     if (onCancel !== undefined && typeof onCancel !== "function") {
@@ -489,11 +489,16 @@ export function createFairSender(options) {
             if (slot !== undefined) {
                 removeSlot(slot);
             }
-            if (authorized && recordCancelled(checked.stream)) {
-                onCancel?.(checked.stream);
+            try {
+                if (authorized && recordCancelled(checked.stream)) {
+                    onCancel?.(checked.stream);
+                }
             }
-            if (closeWhenDone && isAllDone())
-                wake("close");
+            finally {
+                // Host code that throws must not leave the iterator waiting.
+                if (closeWhenDone && isAllDone())
+                    wake("close");
+            }
         }
     }
     function chooseTier() {

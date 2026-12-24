@@ -1,4 +1,4 @@
-import { ChatProtocolError } from "./decoder.js"
+import { CHAT_STREAM_MAX_FRAME_BYTES, ChatProtocolError } from "./decoder.js"
 import { registerReplayMeta, splitValue, type ReplayMeta } from "./parts.js"
 import {
   checkNextSequence,
@@ -40,6 +40,11 @@ export type ReplayBufferOptions = {
   after?: number | Cursor
   /** Optional maximum encoded UTF-8 bytes per line (>= 1024). Larger values are split into parts. */
   maxFrameBytes?: number
+  /**
+   * Largest value that `append` and `end` take, as bytes on the wire with all its parts. Default 8 MiB with
+   * `epoch`, else no limit. A reader refuses more than its own `maxBytes`, which is also 8 MiB by default.
+   */
+  maxValueBytes?: number
 }
 
 export type ReplayEntry<T> = {
@@ -300,11 +305,13 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     throw new ChatProtocolError("Invalid replay buffer stream", "INVALID_OPTIONS")
   }
   const { stream, maxFrames = DEFAULT_REPLAY_MAX_FRAMES, maxBytes, epoch, after, maxFrameBytes } = options
+  // Without an epoch the log behaves as in 0.1.0, which had no such limit.
+  const { maxValueBytes = epoch === undefined ? Infinity : CHAT_STREAM_MAX_FRAME_BYTES } = options
   if (!Number.isSafeInteger(maxFrames) || maxFrames < 1) {
-    throw new ChatProtocolError("Invalid replay buffer frame limit", "INVALID_OPTIONS")
+    throw new ChatProtocolError("Invalid replay buffer maxFrames", "INVALID_OPTIONS")
   }
   if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1)) {
-    throw new ChatProtocolError("Invalid replay buffer byte limit", "INVALID_OPTIONS")
+    throw new ChatProtocolError("Invalid replay buffer maxBytes", "INVALID_OPTIONS")
   }
   if (epoch !== undefined && !isEpoch(epoch)) {
     throw new ChatProtocolError("Invalid replay buffer epoch", "INVALID_OPTIONS")
@@ -314,6 +321,9 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < MIN_REPLAY_MAX_FRAME_BYTES)
   ) {
     throw new ChatProtocolError("Invalid replay buffer maxFrameBytes", "INVALID_OPTIONS")
+  }
+  if (maxValueBytes !== Infinity && (!Number.isSafeInteger(maxValueBytes) || maxValueBytes < 1)) {
+    throw new ChatProtocolError("Invalid replay buffer maxValueBytes", "INVALID_OPTIONS")
   }
 
   let initialAfter = 0
@@ -512,6 +522,13 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
     throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME")
   }
 
+  /** Readers count a line without its LF. If they cannot take the value, the producer must learn it, not they. */
+  function checkValueSize(bytes: number): void {
+    if (bytes > maxValueBytes) {
+      throw new ChatProtocolError("The value is larger than maxValueBytes. Send a reference to it.", "FRAME_BYTE_LIMIT")
+    }
+  }
+
   function appendInternal(data: T, cursor: number | undefined, endReason: StreamEnd | undefined): ReplayEntry<T> {
     if (appending) {
       throw new ChatProtocolError("Reentrant replay buffer append is not allowed")
@@ -577,6 +594,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         const numParts = partLines.length
         let totalPartBytes = 0
         for (let i = 0; i < numParts; i++) totalPartBytes += partLines[i].byteLength
+        checkValueSize(totalPartBytes - numParts)
 
         if (numParts > maxFrames || (maxBytes !== undefined && totalPartBytes > maxBytes)) {
           throw new ChatProtocolError("Replay frame exceeds buffer limits", "FRAME_BYTE_LIMIT")
@@ -631,6 +649,7 @@ export function createReplayBuffer<T>(options: ReplayBufferOptions): ReplayBuffe
         )
       } else {
         const bytes = privateEncoded.byteLength
+        checkValueSize(bytes - 1)
         if (maxBytes !== undefined && bytes > maxBytes) {
           throw new ChatProtocolError("Replay frame exceeds maxBytes", "FRAME_BYTE_LIMIT")
         }
