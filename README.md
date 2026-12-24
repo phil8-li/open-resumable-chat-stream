@@ -62,6 +62,7 @@ const server = createServer((req, res) => {
     return res.writeHead(400).end()
   }
   res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
+  res.on("close", () => sender.close())
   pipeline(sender, res).catch(() => {}) // a client that leaves does not stop the task
   if (++connections === 1) setTimeout(() => res.destroy(), 500) // the network breaks once
 })

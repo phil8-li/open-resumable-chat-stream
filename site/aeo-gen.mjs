@@ -441,6 +441,7 @@ export async function serve(req, res) {
     return res.writeHead(400).end()
   }
   res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
+  res.on("close", () => sender.close())
   await pipeline(sender, res).catch(() => {}) // a client that leaves does not stop the task
 }
 \`\`\`
