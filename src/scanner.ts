@@ -197,10 +197,10 @@ export class FrameScanner {
 
   constructor(maxFrameBytes = CHAT_STREAM_MAX_FRAME_BYTES, maxPendingBytes?: number) {
     if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 1) {
-      throw new ChatProtocolError("The chat frame limit is invalid.", "INVALID_OPTIONS")
+      throw new ChatProtocolError("The chat frame limit maxBytes is invalid.", "INVALID_OPTIONS")
     }
     if (maxPendingBytes !== undefined && (!Number.isSafeInteger(maxPendingBytes) || maxPendingBytes < 1)) {
-      throw new ChatProtocolError("The pending byte limit is invalid.", "INVALID_OPTIONS")
+      throw new ChatProtocolError("The pending byte limit maxPendingBytes is invalid.", "INVALID_OPTIONS")
     }
     this.maxFrameBytes = maxFrameBytes
     this.maxPendingBytes = maxPendingBytes

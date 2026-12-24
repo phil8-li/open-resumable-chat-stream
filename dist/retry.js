@@ -11,8 +11,9 @@ export function createRetry(options = {}) {
             throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS");
         }
     }
-    if (typeof now !== "function" || typeof random !== "function" || (wait !== undefined && typeof wait !== "function")) {
-        throw new ChatProtocolError("Invalid retry hooks", "INVALID_OPTIONS");
+    for (const [name, hook] of Object.entries({ now, random, ...(wait !== undefined && { wait }) })) {
+        if (typeof hook !== "function")
+            throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS");
     }
     const firstLimit = Math.min(firstDelayMs, maxDelayMs);
     let attempt = 0;

@@ -126,7 +126,17 @@ const SAMPLES = {
      assert.deepEqual(sent.filter(r => r.type === "open").map(r => [r.afterSequence, r.priority]), [[0, "interactive"], [2, "interactive"]])`],
   ],
   "docs/SERVER.md": [
-    ["", "assert.equal(startTask('a').epoch.length, 36); assert.equal(server.listening, false)"], // runs with the session client above
+    ["", `
+      assert.equal(startTask("a").epoch.length, 36)
+      await new Promise(ready => server.listen(0, "127.0.0.1", ready)) // the session client above uses it too
+      const post = (path, body) => fetch("http://127.0.0.1:" + server.address().port + path + "?link=1", { method: "POST", body: JSON.stringify(body) })
+      const { body } = await post("/streams", [{ type: "open", stream: "a", afterSequence: 0 }]), pages = body.getReader()
+      assert.equal(Buffer.from((await pages.read()).value).toString(), "\\n")
+      logs.delete("a") // an old task leaves the map, and then its user presses "stop"
+      assert.equal((await post("/requests", { type: "cancel", stream: "a" })).status, 204)
+      assert.equal((await post("/requests", { type: "cancel", stream: "a" })).status, 204)
+      await pages.cancel()
+      server.close()`],
     [`
       const { parseStreamRequest } = lib, { EventEmitter } = await import("node:events")
       const sender = lib.createFairSender({ resolve: () => logOf("s", "r", 1, 2), closeWhenDone: true }), got = [], closed = []
@@ -136,8 +146,26 @@ const SAMPLES = {
      assert.equal(ws.listenerCount("close"), 1)
      ws.emit("message", "no JSON")
      assert.deepEqual(closed, [1008])`],
-    [`const { createReplayBuffer } = lib, saved = { epoch: "run-1", lines: Buffer.concat([...logOf("task-1", "run-1", 1, 2).replayAfter(0).encoded, Buffer.from('{"stream"')]) }`,
-      `assert.deepEqual([frames, droppedBytes, log.latestCursor().epoch], [2, 9, "run-1"])`],
+    [`
+      const { createReplayBuffer } = lib, before = createReplayBuffer({ stream: "task-1", epoch: "run-1" })
+      before.append(1)
+      before.append(2)
+      const saved = { epoch: "run-1", lines: Buffer.concat([before.page(0).bytes, Buffer.from('{"stream"')]) }, disk = [before.page(0).bytes]
+      let finishWrite
+      const saveLines = lines => new Promise((resolve, reject) => { finishWrite = error => { if (error) return reject(error); disk.push(lines); resolve() } })`,
+    `assert.deepEqual([frames, droppedBytes, log.latestCursor().epoch], [2, 9, "run-1"])
+     const big = { text: "\\u{1f30d}".repeat(9000) }, stored = append(big)
+     await delay(1)
+     assert.deepEqual([log.size, staged.size], [2, 0]) // no client can have it yet
+     finishWrite()
+     await stored
+     assert.deepEqual(log.replayOrThrow(2).frames.map(frame => frame.data).join("").length, JSON.stringify(big).length)
+     assert.deepEqual(Buffer.from(log.page(0).bytes), Buffer.concat(disk)) // both logs make the same bytes
+     const [failed, later] = [assert.rejects(append(4), /disk full/), assert.rejects(append("last", "completed"), /disk full/)]
+     await delay(1)
+     finishWrite(new Error("disk full"))
+     await Promise.all([failed, later])
+     assert.deepEqual(Buffer.from(log.page(0).bytes), Buffer.concat(disk)) // nobody got what is not stored`],
     [`const log = logOf("task-1", "r", 1, 2, 3), state = {}, cursor = { stream: "task-1", afterSequence: 2 }, saveSnapshot = async () => {}`,
       `assert.deepEqual([log.size, log.page(1).reason, log.page(2).frames], [1, "evicted", 1])`],
     [`const { createReplayBuffer, createFairSender } = lib, sessionEpoch = "session-1"`,
@@ -214,6 +242,46 @@ test("docs: every public name and every error code is described", () => {
     .flatMap(text => [...text.matchAll(/"([A-Z0-9_]+)"/g)].map(match => match[1]))
   assert.ok(codes.length > 30, `${codes.length} codes`)
   assert.deepEqual(codes.filter(code => !limits.includes(`\`${code}\``)), [])
+})
+
+test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says", async () => {
+  const cursor = { stream: "s", afterSequence: 0 }, parse = v => v, connect = async () => assert.fail("connected"), hook = () => {}
+  const retry = { next: hook, progress: hook }, store = { load: async () => undefined, save: async () => {} }, onStreamError = hook
+  /** Each entry: good options, a call that uses them, and one wrong value for each option. */
+  const calls = {
+    readFrames: [{ cursor, parse }, o => lib.readFrames((async function* () { yield new Uint8Array(1) })(), o).next(), {
+      parse: undefined, maxBytes: 0, maxPendingBytes: 0, maxQueuedFrames: 0, maxQueuedBytes: 1.5, highWaterMarkFrames: 0, highWaterMarkBytes: -1,
+      backpressure: "drop", completion: "done", idleTimeoutMs: 0, closeTimeoutMs: -1,
+    }],
+    readResumableFrames: [{ cursor, parse }, o => lib.readResumableFrames(connect, o).next(), {
+      parse: 1, maxReconnects: -1, backoffMs: NaN, retry: {}, connectTimeoutMs: "1", onResync: 1,
+    }],
+    createRetry: [{}, lib.createRetry, { firstDelayMs: -1, baseDelayMs: NaN, maxDelayMs: Infinity, giveUpAfterMs: "1", now: 1, random: 1, wait: 1 }],
+    consumeDurable: [{ stream: "s", connect, parse, store, initial: hook, apply: hook }, lib.consumeDurable, {
+      store: {}, initial: 0, apply: undefined, saveEveryFrames: 0, saveEveryMs: -1,
+    }],
+    createStreamSession: [{ connect, parse, retry }, lib.createStreamSession, {
+      connect: undefined, retry: {}, parse: undefined, idleTimeoutMs: 0, connectTimeoutMs: NaN, closeTimeoutMs: "1", maxStreams: 0,
+      maxQueuedFramesPerStream: 0, maxQueuedBytes: 0, maxBytes: 0,
+    }],
+    createStreamMultiplexer: [{ parse, isolate: true, onStreamError }, lib.createStreamMultiplexer, {
+      parse: undefined, onStreamError: undefined, onRequest: 1, maxStreams: 0, maxCancelledStreams: 0, maxQueuedFramesPerStream: 0,
+      maxQueuedBytesPerStream: 0, maxQueuedBytes: 0, maxBytes: 0, maxPendingBytes: 0,
+    }],
+    createReplayBuffer: [{ stream: "s" }, lib.createReplayBuffer, {
+      stream: "", epoch: "a b", after: -1, maxFrames: 0, maxBytes: 0, maxFrameBytes: 100, maxValueBytes: 0,
+    }],
+    createFairSender: [{ resolve: hook }, lib.createFairSender, { resolve: undefined, onCancel: 1, maxStreams: 0, pageBytes: 0, heartbeatMs: -1, closeWhenDone: 1 }],
+    fetchFrames: [{ request: hook }, lib.fetchFrames, { request: undefined, fetch: 1, maxBytes: 0 }],
+    fromMessages: [{}, o => lib.fromMessages(new EventTarget(), o), { maxBufferedBytes: 0 }],
+    fromSse: [{}, o => lib.fromSse([], o), { maxBytes: 0 }],
+  }
+  const wrong = []
+  for (const [name, [good, call, bad]] of Object.entries(calls)) for (const [option, value] of Object.entries(bad)) {
+    const error = await (async () => call({ ...good, [option]: value }))().then(() => undefined, reason => reason)
+    if (error?.code !== "INVALID_OPTIONS" || !error.message.includes(option)) wrong.push(`${name}, ${option}: ${error?.code} ${error?.message}`)
+  }
+  assert.deepEqual(wrong, [])
 })
 
 test("docs: links, headings, commands and files exist", () => {

@@ -8,11 +8,11 @@ Long tasks, many tasks on one connection, and a server side. Code for 0.1.0 runs
 
 ### Added
 
-- **Recovery for long tasks.** `longRunning()` and `createRetry()`: random and growing delays, up to an hour without a byte, limits for silence and for connecting, and a stream that is complete only after its last event. New options of the readers: `completion`, `retry`, `idleTimeoutMs`, `connectTimeoutMs`, `closeTimeoutMs`, `keepDeliveries`, `onResync`, and `Infinity` for `maxReconnects`. New: `reader.ended()` and `delivery.cursor`. [Recovery](docs/RECOVERY.md)
+- **Recovery for long tasks.** `longRunning()` and `createRetry()`: random and growing delays, up to an hour without a byte, limits for silence and for connecting, and a stream that is complete only after its last event. New options of the readers: `completion`, `retry`, `idleTimeoutMs`, `connectTimeoutMs`, `closeTimeoutMs`, `keepDeliveries`, `onResync`, and `Infinity` for `maxReconnects`. New: `reader.ended()`, `delivery.cursor` and the diagnostic `connected`. [Recovery](docs/RECOVERY.md)
 - **`/durable`: `consumeDurable`.** Your state and its cursor are one write, so a crash loses and repeats nothing in that state.
 - **`/session`: `createStreamSession`.** Many streams over one connection that repairs itself, one async iterator for each. [Many streams](docs/MULTIPLEXING.md)
 - **Isolation in the multiplexer.** `isolate`, `maxQueuedBytes`, `onRequest`, `ready()`, `reconnect()`, `resync()`, `ended()`, and priorities. A stopped reader costs the others nothing and loses nothing.
-- **Logs that survive a restart.** `createReplayBuffer` takes `epoch`, `after` and `maxFrameBytes`, and has `end()`, `page()`, `truncate()`, `restore()` and `subscribe()`. [Server](docs/SERVER.md)
+- **Logs that survive a restart.** `createReplayBuffer` takes `epoch`, `after`, `maxFrameBytes` and `maxValueBytes`, and has `end()`, `page()`, `truncate()`, `restore()` and `subscribe()`. [Server](docs/SERVER.md)
 - **`/sender`: `createFairSender`, `parseStreamRequest`.** One sender for each connection, with priorities, fair turns, windows, heartbeats and notices. It holds no payload.
 - **Large values in parts.** A log cuts them, every reader joins them, and a chat event waits for at most a few pages.
 - **`/adapters`: `fetchFrames`, `fromReadableStream`, `fromMessages`, `fromSse`, `toSse`, `fromFrames`.** `fetchFrames` checks the HTTP status. [Transports](docs/TRANSPORTS.md)
@@ -29,6 +29,7 @@ Long tasks, many tasks on one connection, and a server side. Code for 0.1.0 runs
 - `ChatNdjsonDecoder` alone takes twice the time for lines of 5,000 characters and more.
 - Types: `MultiplexedDelivery`, `MultiplexerStats` and `StreamSlotStats` have new required fields. Only code that builds them by hand notices. [Types](docs/MIGRATION.md#types)
 - `lastRecoveryMs` covers a whole outage, not only its last attempt.
+- The message of every `INVALID_OPTIONS` names the option.
 - CI runs on Node.js 22, 24 and 26, on Linux and macOS, with the examples and the installed package.
 
 ### Fixed

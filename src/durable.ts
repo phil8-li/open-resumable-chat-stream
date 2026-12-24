@@ -56,13 +56,17 @@ export async function consumeDurable<T, S>(options: DurableOptions<T, S>): Promi
     stream, connect, store, initial, apply, snapshot, saveEveryFrames = 64, saveEveryMs = 1000, onState,
     onDiagnostic, ...readerOptions
   } = options
-  if (typeof store?.load !== "function" || typeof store.save !== "function" ||
-      typeof initial !== "function" || typeof apply !== "function") {
-    throw new ChatProtocolError("Invalid durable consumer options", "INVALID_OPTIONS")
+  if (typeof store?.load !== "function" || typeof store.save !== "function") {
+    throw new ChatProtocolError("A durable consumer needs a store with load and save", "INVALID_OPTIONS")
   }
-  if (!Number.isSafeInteger(saveEveryFrames) || saveEveryFrames < 1 ||
-      !(typeof saveEveryMs === "number" && saveEveryMs >= 0 && saveEveryMs < 2 ** 31)) {
-    throw new ChatProtocolError("Invalid save interval", "INVALID_OPTIONS")
+  for (const [name, hook] of Object.entries({ initial, apply })) {
+    if (typeof hook !== "function") throw new ChatProtocolError(`A durable consumer needs the function ${name}`, "INVALID_OPTIONS")
+  }
+  if (!Number.isSafeInteger(saveEveryFrames) || saveEveryFrames < 1) {
+    throw new ChatProtocolError("Invalid saveEveryFrames", "INVALID_OPTIONS")
+  }
+  if (!(typeof saveEveryMs === "number" && saveEveryMs >= 0 && saveEveryMs < 2 ** 31)) {
+    throw new ChatProtocolError("Invalid saveEveryMs", "INVALID_OPTIONS")
   }
   const beginning = checkpointCursor({ stream, afterSequence: 0 })
   const { signal } = readerOptions
