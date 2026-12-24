@@ -7,7 +7,7 @@ import { join } from "node:path"
 import test, { mock } from "node:test"
 import { fileURLToPath } from "node:url"
 import {
-  ChatProtocolError, consumeDurable, createMemoryTransport, createRetry, isRecoverableStreamError,
+  ChatProtocolError, consumeDurable, createFairSender, createMemoryTransport, createReplayBuffer, createRetry, isRecoverableStreamError,
   longRunning, reader, readFrames, readResumableFrames, ReplayWindowExpiredError, StreamInterruptedError,
 } from "./dist/index.js"
 import { advance, checkFrame, createLane, dropHeld, HELD, laneCheckpoint, laneCursor, payloadOf } from "./dist/lane.js"
@@ -351,6 +351,47 @@ test("a second restart while the task is quiet asks for a second snapshot, and a
     else assert.deepEqual(await collect(stream), ["at last"])
     assert.deepEqual(calls, { connections, snapshots })
   }
+})
+
+test("two restarts between two heartbeats of a quiet task, with a sender at its defaults", timed, async t => {
+  const pass = virtualClock(t), clock = performance.now
+  performance.now = () => Date.now()
+  t.after(() => { performance.now = clock })
+  // A server may write an empty line after its headers, or only the headers. The first heartbeat comes after 15 s.
+  for (const [first, quiet, snapshots] of [["\n", 10_000, 2], ["", 10_000, 2], ["\n", 400, 1], ["", 400, 1]]) {
+    let run = 0, log, sender, asked = 0
+    const restart = () => {
+      log = createReplayBuffer({ stream: "s", epoch: `run${++run}` })
+      log.append(run)
+      sender?.close()
+    }
+    restart()
+    const stream = readResumableFrames(async (cursor, signal) => {
+      const mine = sender = createFairSender({ resolve: () => log, signal })
+      mine.request({ type: "open", ...cursor })
+      return (async function* () { if (first) yield text.encode(first); yield* mine })()
+    }, { ...options, ...longRunning({ random: () => 0 }), onResync: () => { asked++; return log.latestCursor() } })
+    const all = collect(stream).catch(error => error.code)
+    await pass(1000)
+    restart()
+    await pass(quiet, 100)
+    restart()
+    await pass(1000, 100)
+    log.end("done")
+    await turns()
+    assert.deepEqual([await all, asked], [snapshots === 2 ? [1, "done"] : "REPLAY_WINDOW_EXPIRED", snapshots], `${JSON.stringify(first)}, ${quiet} ms`)
+  }
+  // A server that takes its time to refuse each snapshot is still refusing.
+  let asked = 0
+  const slow = readResumableFrames(async function* ({ epoch }) {
+    yield text.encode("\n")
+    await new Promise(resolve => setTimeout(resolve, 2000))
+    yield line(9, "x", { epoch: `not ${epoch}` })
+  }, { ...options, ...longRunning(), cursor: at(3, { epoch: "a" }), onResync: () => { asked++; return at(4, { epoch: "b" }) } })
+  const refused = assert.rejects(slow.next(), { code: "REPLAY_WINDOW_EXPIRED" })
+  await pass(10_000)
+  await refused
+  assert.equal(asked, 1)
 })
 
 test("a repaired connection is reported with its first bytes, not with the next event", timed, async () => {

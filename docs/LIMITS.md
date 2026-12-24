@@ -99,7 +99,7 @@ Errors of your `parse`, `apply`, `save` and loop body reach you unchanged. Nobod
 - **Delivery is at least once.** An effect outside the state that you store with the cursor can repeat. [States](ARCHITECTURE.md#states-of-an-event)
 - **The log is in the memory of one process.** Several server processes need one owner for each stream, or shared storage that you write.
 - **One consumer for each stream and store.** Two `consumeDurable` calls with one store overwrite each other.
-- **Two refusals in a row stop the reader.** If the server refuses the cursor of a snapshot, `ReplayWindowExpiredError` reaches you also with `onResync` or `snapshot`. This prevents endless snapshots. A second restart is no such case when the connection in between brought an event, or bytes 500 ms after it opened. If the server restarts faster than that, start the call again.
+- **Two refusals in a row stop the reader.** If the server refuses the cursor of a snapshot, `ReplayWindowExpiredError` reaches you also with `onResync` or `snapshot`. This prevents endless snapshots. A second restart is no such case when the connection in between brought an event, or stayed open for 500 ms, also without a byte. If the server restarts faster than that, start the call again.
 - **Without an `epoch`, a log takes a value that is too large for a default reader.** Set `maxValueBytes`, or an `epoch`.
 - **A stored line can be lost if you send first.** The library cannot see your storage. [The safe order](SERVER.md#continue-the-same-run)
 - **A lost `open` or `window`** can leave a stream waiting. If a request fails, start a new connection. A session does.

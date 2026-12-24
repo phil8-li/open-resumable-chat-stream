@@ -5,7 +5,7 @@ import { classifyStreamError, StreamInterruptedError } from "./sequence.js";
 import { checkpointCursor } from "./wire.js";
 /** A longer timer fires at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
-/** A connection that still brings bytes after this time was accepted. A refusal comes at once. */
+/** A connection that is open for this long was accepted. A refusal comes at once. */
 const ACCEPTED_AFTER_MS = 500;
 const initialMetrics = {
     backpressureWaits: 0,
@@ -548,6 +548,7 @@ function frameStream(connect, options, resumable) {
                 fresh = true;
                 let failed = false;
                 let failedAt = 0;
+                let openedAt = Infinity;
                 let error;
                 let silent = true;
                 if (!keep)
@@ -569,7 +570,7 @@ function frameStream(connect, options, resumable) {
                     if (unlimited && typeof iterator?.next !== "function")
                         throw notIterable();
                     input = iterator;
-                    const openedAt = performance.now();
+                    openedAt = performance.now();
                     while (!eof) {
                         // If even one more byte cannot fit, don't pull another chunk yet.
                         if (backpressure === "wait" && full(1))
@@ -660,6 +661,9 @@ function frameStream(connect, options, resumable) {
                 checkOpen();
                 reported = true;
                 let failure = reportFailure(error, parser);
+                // A quiet connection may bring no byte before it breaks. A refusal is no such case, however slow it is.
+                if (!failure.resyncRequired && failedAt - openedAt >= ACCEPTED_AFTER_MS)
+                    resynced = false;
                 if (!keep)
                     lane = createLane(committed);
                 // Only a new frame, or a connection that lived, allows another snapshot. So a server that refuses each
