@@ -78,7 +78,9 @@ Values of two runs are their mean. In all these runs, 0 events were missing and 
 | Bytes that wait when nobody reads 128 streams | 131 MB | 1,042,525 bytes, with a limit of 1 MiB |
 | Finished tasks in one multiplexer | the 1,025th is refused | 100,000 one after the other |
 
-**Soak.** 30.04 real minutes, 100 logs over loopback HTTP, a cut every 2 s: 2,441,000 events, 0 missing, 0 repeated. The heap did not grow (-13.9 MB per hour). The resident memory of the process grew in the first part and then stayed between about 360 and 460 MB. A straight line through it gives 28 MB per hour, above the goal of 5, so a slow growth is not excluded.
+**Soak.** 30.04 real minutes, 100 logs over loopback HTTP, a cut every 2 s: 2,441,000 events, 0 missing, 0 repeated. The heap did not grow (-13.9 MB per hour). The resident memory of the process grew in the first part and then stayed between about 360 and 460 MB. A straight line through it gives 28 MB per hour, above the goal of 5. In two later runs of 20 minutes it moved between 236 and 515 MB, and the line gave 86 and 223 MB per hour. The heap after a full collection was 89.5 MB in all of them. So 20 or 30 minutes are too short for this goal, and a slow growth is not excluded.
+
+**Soak without a break.** 20 real minutes, 60 streams through the sender, `fetchFrames`, SSE and a session, on 41 connections that nobody cut: 1,377,480 events, 0 missing, 0 repeated. Heap and buffers after a full collection: 98.6 MB when the logs were full, 99.7 MB at the end. Resident memory: 11 MB per hour, also above the goal.
 
 **Recovery soak.** 20 real minutes, 50 `consumeDurable` calls, 7 kinds of faults: 783,092 events, 0 wrong states, 0 repeated. Heap 0.26 MB per hour. The resident memory of this process, which also runs the server, grew by 117 MB per hour.
 
@@ -109,7 +111,7 @@ Measured with esbuild 0.28.1 (`--bundle --minify --format=esm`). 1 kB is 1,000 b
 | `append` of an object: 0.5 | 0.68 | The result stays a plain object, as in 0.1.0. |
 | 100,000 reconnects: 0.75 | 0.73 to 1.22 | Depends on the load. |
 | Reconnect at 100 ms: p95 130 ms | 601 ms | Depends on the load. |
-| Growth of the resident memory: 5 MB per hour | 28 | See the soak above. |
+| Growth of the resident memory: 5 MB per hour | 11 to 223 | See the soaks above. |
 | Package archive: 70 kB | about 93 kB, 34.7 kB before | Five new entry points and a scanner. |
 
 ## Measure it yourself
