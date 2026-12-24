@@ -139,11 +139,11 @@ An event whose `onFrame` throws is not lost. `ready()` lists the stream, and `dr
 After `resync()`, or after `register()` for a name that was used before, lines of the earlier position can still be on the wire. The multiplexer drops them.
 Give the `epoch` of the new position whenever you know it. Then a line of another run is never taken for the new one.
 
-- A line of the run that the stream left can stand exactly where the next event is due. The multiplexer drops it and sends `open` once more. If the sender
+- A line of another run can stand exactly where the next event is due. The multiplexer drops it and sends `open` once more. If the sender
   repeats the line, it is the answer. So a position without an `epoch` on a run that has one costs one more round trip, and the repeated events count as duplicates.
 - If a repeated line belongs to another run than the `epoch` that you gave, the stream fails with `ReplayWindowExpiredError`.
 - Runs without an epoch look the same. If the log can restart, give it an epoch.
-- Without `onRequest`, the sender learns the new position only from `reconnect()`. Call it after `resync()`.
+- Without `onRequest`, the sender learns the new position only from `reconnect()`. Call it after `resync()`. If you do not, a line of an unknown run at the next position fails the stream, because nobody can ask again.
 
 ### Reconnect
 

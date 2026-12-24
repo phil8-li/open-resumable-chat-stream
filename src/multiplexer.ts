@@ -316,7 +316,7 @@ export function createStreamMultiplexer<T>(
   options: StreamMultiplexerOptions<T>,
 ): StreamMultiplexer<T> {
   if (!options || typeof options !== "object" || typeof options.parse !== "function") {
-    throw new ChatProtocolError("Invalid multiplexer options", "INVALID_OPTIONS")
+    throw new ChatProtocolError("A multiplexer needs a parse function", "INVALID_OPTIONS")
   }
   const {
     parse,
@@ -344,16 +344,16 @@ export function createStreamMultiplexer<T>(
     throw new ChatProtocolError("Invalid maxCancelledStreams limit", "INVALID_OPTIONS")
   }
   if (!Number.isSafeInteger(maxQueuedFramesPerStream) || maxQueuedFramesPerStream < 1) {
-    throw new ChatProtocolError("Invalid per-stream frame queue limit", "INVALID_OPTIONS")
+    throw new ChatProtocolError("Invalid maxQueuedFramesPerStream limit", "INVALID_OPTIONS")
   }
   if (
     maxQueuedBytesPerStream !== undefined &&
     (!Number.isSafeInteger(maxQueuedBytesPerStream) || maxQueuedBytesPerStream < 1)
   ) {
-    throw new ChatProtocolError("Invalid per-stream byte queue limit", "INVALID_OPTIONS")
+    throw new ChatProtocolError("Invalid maxQueuedBytesPerStream limit", "INVALID_OPTIONS")
   }
   if (maxQueuedBytes !== undefined && (!Number.isSafeInteger(maxQueuedBytes) || maxQueuedBytes < 1)) {
-    throw new ChatProtocolError("Invalid total byte queue limit", "INVALID_OPTIONS")
+    throw new ChatProtocolError("Invalid maxQueuedBytes limit", "INVALID_OPTIONS")
   }
   if (isolate && typeof onStreamError !== "function") {
     throw new ChatProtocolError("The isolate option needs onStreamError", "INVALID_OPTIONS")
@@ -936,20 +936,24 @@ export function createStreamMultiplexer<T>(
 
   /**
    * True for a line that was sent before the sender read our last `open`. Within one run the sequence tells.
-   * A line of the run that the stream left can also stand exactly where the answer is due, and nothing on it
-   * says which one it is. Drop it and send `open` again: the sender repeats an answer, but not an old line.
+   * A line of another run, for example of the one that the stream left, can also stand exactly where the answer
+   * is due, and nothing on it says which one it is. Drop it and send `open` again: the sender repeats an answer,
+   * but not an old line.
    */
   function isStale(slot: StreamSlot<T>, line: FrameScanner): boolean {
     const { lane, left } = slot
     const { notice, sequence, epoch } = line
     if (notice !== undefined) return isStaleNotice(lane, notice)
-    const old = left !== undefined && epoch === left.epoch && epoch !== lane.epoch
+    const known = left !== undefined && epoch === left.epoch
+    // A stream can leave a run before its first event. Then `left` has no name for it, but our own epoch tells.
+    const foreign = epoch !== lane.epoch && (known || lane.epoch !== undefined)
     const next = lane.sequence + 1
     // An ended log answers with its last event once more.
-    if (sequence !== next && (sequence !== next - 1 || line.end === undefined)) return old || sequence > next
+    if (sequence !== next && (sequence !== next - 1 || line.end === undefined)) return foreign || sequence > next
     // While a stream waits here it holds no parts, so a later part belongs to a value that it dropped.
-    if (!old && (sequence !== next || line.part === undefined || line.part === 1)) return false
-    if (slot.asked) {
+    if (!foreign && (sequence !== next || line.part === undefined || line.part === 1)) return false
+    // Without onRequest nobody asks again. A run that we do not know must then fail, not wait for ever.
+    if (slot.asked || (foreign && !known && onRequest === undefined)) {
       slot.left = undefined
       return false
     }

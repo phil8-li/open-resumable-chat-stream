@@ -711,6 +711,43 @@ test('a part without its first part and a notice for another run are old lines a
   }
 })
 
+test('a line of a run that the stream left before its first event is an old line, not the answer', () => {
+  const ways = {
+    resync: mux => mux.resync({ stream: 'a', afterSequence: 5, epoch: 'r2' }),
+    register: mux => { mux.unregister('a'); mux.register({ stream: 'a', afterSequence: 5, epoch: 'r2' }) },
+    cancel: mux => { mux.cancel('a'); mux.register({ stream: 'a', afterSequence: 5, epoch: 'r2' }) },
+  }
+  for (const [name, leave] of Object.entries(ways)) for (const requests of [true, false]) for (const old of [1, 4, 5, 6, 9]) {
+    const { mux, errors, take } = isolated(requests ? {} : { onRequest: undefined }), got = []
+    mux.register({ stream: 'a', afterSequence: 0 })
+    leave(mux)
+    take()
+    mux.push(join(line('a', old, 'old', { epoch: 'r1' }), line('a', 6, 'new', { epoch: 'r2' }), line('a', 7, 'more', { epoch: 'r2' })), d => { got.push(d.frame.data); d.ack() })
+    const where = `${name}, line ${old}, ${requests ? 'with' : 'without'} onRequest`
+    if (old === 6 && !requests) {
+      // Nobody can ask which run is right, so the host must hear it.
+      assert.deepEqual([errors, got], [[['a', 'REPLAY_WINDOW_EXPIRED']], []], where)
+      continue
+    }
+    assert.deepEqual([errors, got, mux.stats('a').state], [[], ['new', 'more'], 'live'], where)
+    assert.equal(take().filter(({ type }) => type === 'open').length, old === 6 ? 1 : 0, where)
+  }
+  // From inside parse, while the next old line is in the same chunk.
+  const got = [], mux = createStreamMultiplexer({
+    isolate: true, onRequest() {}, onStreamError: (_, error) => assert.fail(error),
+    parse: value => { if (value === 'restart') mux.resync({ stream: 'a', afterSequence: 5, epoch: 'r2' }); return value },
+  })
+  mux.register({ stream: 'a', afterSequence: 0 })
+  mux.push(join(line('a', 1, 'restart', { epoch: 'r1' }), line('a', 2, 'old', { epoch: 'r1' }), line('a', 6, 'new', { epoch: 'r2' })), d => { got.push(d.frame.data) })
+  assert.deepEqual(got, ['new'])
+  // A sender that insists on another run is an error, as before.
+  const { mux: wrong, errors } = isolated()
+  wrong.register({ stream: 'a', afterSequence: 0 })
+  wrong.resync({ stream: 'a', afterSequence: 5, epoch: 'r2' })
+  wrong.push(join(line('a', 6, 'x', { epoch: 'r3' }), line('a', 6, 'x', { epoch: 'r3' })))
+  assert.deepEqual(errors, [['a', 'REPLAY_WINDOW_EXPIRED']])
+})
+
 /** One stream whose server can start a new run. Old lines, an old notice and the answers share one wire. */
 function restart(seed, totals) {
   const r = random(seed), int = n => Math.floor(r() * n)
