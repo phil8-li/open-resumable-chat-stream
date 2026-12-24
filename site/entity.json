@@ -40,11 +40,11 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 226,
+    "tests": 227,
     "entryPoints": 11,
     "runtimeExports": 38,
     "packedFiles": 39,
-    "packedSizeKb": 93.2,
+    "packedSizeKb": 93,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,

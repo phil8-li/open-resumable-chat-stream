@@ -16,9 +16,9 @@
 ## Facts
 
 - Runtime dependencies: 0
-- Tests: 226 (`npm test`)
+- Tests: 227 (`npm test`)
 - Entry points: 11 (`.`, `/durable`, `/session`, `/multiplexer`, `/replay`, `/sender`, `/adapters`, `/events`, `/decoder`, `/sequence`, `/transport`), 38 runtime names
-- Archive: 93.2 kB, 39 files
+- Archive: 93 kB, 39 files
 - Isolation: 100 % of the events of 98 working streams arrive while one consumer is stopped, and the stopped stream loses 0 of 1,000. A chat event that is ready waits for at most 41,749 bytes behind a 5.8 MB result (node bench-isolation.mjs)
 
 ## Repository
