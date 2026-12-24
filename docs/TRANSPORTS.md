@@ -2,7 +2,7 @@
 
 The core state machine (`readFrames`, `readResumableFrames`, `reader`, `createStreamMultiplexer`) only consumes `Uint8Array` chunks of NDJSON. It does not depend on HTTP, SSE, WebSocket, or any runtime-specific API.
 
-Import the adapters from the `/adapters` subpath or the package root. Every adapter returns an `AsyncIterable<Uint8Array>` that closes its underlying source immediately when the consumer stops iterating (`return()`, including before the first read or while a read is waiting), holds no global state, and imports no Node-only modules.
+Import the adapters from the `/adapters` subpath or the package root. Every adapter returns an `AsyncIterable<Uint8Array>` that closes its underlying source immediately when the consumer stops iterating (`return()`, including before the first read or while a read is waiting), holds no global state, and imports no Node-only modules. An adapter keeps nothing of a chunk that it gave away, however long the connection lives.
 
 ## HTTP Streaming and SSE: `fetchFrames`
 
@@ -54,7 +54,7 @@ Error messages include the HTTP status code and never include the response body 
   - Enforces `maxBytes` (default 8 MiB) on the assembled event payload, allowing the SSE `data: ` prefix and optional BOM on the raw line so any NDJSON frame up to `maxBytes` round-trips cleanly.
   - Unlike WHATWG `EventSource`, which silently discards an unterminated event at EOF, `fromSse` throws `StreamInterruptedError(..., "STREAM_INCOMPLETE")` if the stream ends with a partial line or buffered `data:` lines without a terminating blank line.
   - Ignores `id:` for sequence tracking: the receiver always takes its position from the JSON frame's `sequence`, `cursor`, and `epoch`.
-- `toSse(source)` converts NDJSON bytes into SSE bytes. A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`), so the reader reconnects.
+- `toSse(source)` converts NDJSON bytes into SSE bytes. A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`), so the reader reconnects. Bytes that are not UTF-8 raise `INVALID_UTF8`, also in a last line without a line feed, and nobody retries them.
   - Sets `id:` to the frame's `sequence` when present.
   - Replaces any internal `CR` whitespace inside a JSON line with a space so the SSE frame stays intact.
   - Converts blank heartbeat lines into `:\n\n`.
@@ -69,7 +69,7 @@ Error messages include the HTTP status code and never include the response body 
 - Push sources cannot pause upstream delivery, so `fromMessages` bounds its internal queue to `maxBufferedBytes` (default 8 MiB), coalescing small backed-up byte messages into slabs and accounting for queued `Blob` overhead so actual memory stays bounded. If the buffer fills, it clears the queue, closes the port if `close()` exists, and throws `StreamInterruptedError`.
 - An `"error"` event closes the port (when `close()` exists) and throws `StreamInterruptedError`.
 - A `"close"` event ends cleanly only when `wasClean !== false` and the close `code` is absent, `1000` (Normal Closure), or `1005` (No Status Received). An unclean close (`wasClean === false`, such as a dropped TCP connection with code `1006`) or any other close code (such as `1001`, `1011`, `1012`, `1013`) drains already-queued messages and then throws `StreamInterruptedError(..., "STREAM_INCOMPLETE")`.
-- Leaving the consumer loop (`return()`) or aborting `signal` immediately removes all listeners and calls `port.close()` when present (`WebSocket`, `MessagePort`). A `Worker` has `terminate()` and no `close()`, so `fromMessages` detaches its listeners and leaves terminating the `Worker` to the host.
+- Leaving the consumer loop (`return()`) or aborting `signal` immediately ends a waiting `next()`, also one that waits for the bytes of a `Blob`, removes all listeners and calls `port.close()` when present (`WebSocket`, `MessagePort`). A `Worker` has `terminate()` and no `close()`, so `fromMessages` detaches its listeners and leaves terminating the `Worker` to the host.
 
 ## In-Process Objects: `fromFrames`
 

@@ -19,7 +19,7 @@ npm run test:integration
 | `npm run test:compatibility` | wire lines and cursors of 0.1.0 | 5 to 60 s |
 | `npm run test:performance` | `bench.mjs` and `bench-isolation.mjs`. It prints numbers and has no limit. | 10 to 40 s |
 | `npm run stress`, `npm run test:stress` | 100,000 events, 100 streams, 1,000 breaks, a slow consumer, limits of the log | 5 to 30 s |
-| `npm run test:soak` | the same, then 1 million events, 10,000 reconnects and 100 ms of added delay | 30 s to 3 min |
+| `npm run test:soak` | the same, then 1 million events, 10,000 reconnects, 100 ms of added delay, and connections of 100,000 events without a break through the sender, `fetchFrames`, SSE and a session | 1 to 4 min |
 
 The times are from a very busy development machine. A free one is faster. `test:soak` is a long stress run and not hours of real time. How the real soak runs went is in [PERFORMANCE.md](PERFORMANCE.md#memory).
 
@@ -49,6 +49,7 @@ A test name that begins with a letter and a number, for example `R04`, belongs t
 | `dist/`, each file with gzip | 99,496 bytes (the measured size plus 3 %) | `test-pack.sh` |
 | Bytes in front of a ready chat event, next to a 5.8 MB value | 65,536 | `test-log.mjs` |
 | Memory of an acknowledged event after a small collection | 100 bytes | `test-mux.mjs` |
+| Memory that an adapter keeps for each chunk that it gave away | 100 bytes | `test-wire.mjs` |
 | CPU time of an event | not slower than the version before, in the same process or in turn | `bench-compare.mjs`, by hand |
 
 If a needed change passes a size limit, measure again and change the number in the same commit, with the reason.

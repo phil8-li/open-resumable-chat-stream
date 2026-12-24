@@ -31,6 +31,7 @@ A bug in a random test prints its seed. Run it again with that seed.
 - **The empty objects that stay alive** (`#shapes` in `reader.ts`, and the same idea in `multiplexer.ts`). Without them, V8 throws compiled code away after each full collection, and the next events cost two to four times as much. A test watches it.
 - **The fast path of `next()` in `reader.ts`** delivers a frame from memory without the async generator. The order of pulls must stay that of a generator, also for a pull from inside `parse`.
 - **`append()` returns a plain object** with lazy fields. A class would be faster and breaks `{ ...entry }` and `structuredClone`.
+- **`Promise.race` against a promise that lives as long as the connection** keeps the result of every race, so every chunk. Give each wait a promise of its own, as `createGate` in `adapters.ts`, `pending` in `reader.ts` and `session.ts` do. A test counts the bytes, and `npm run test:soak` has connections without a break.
 - **A timer above 2^31 - 1 ms fires at once.** Every delay is capped before `setTimeout`.
 - **Memory:** a slice of a string holds the whole string, and `Buffer.slice()` shares memory. Names and epochs that stay are copied.
 

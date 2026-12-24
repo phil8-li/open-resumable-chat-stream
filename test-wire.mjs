@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { spawnSync } from "node:child_process"
+import { setFlagsFromString } from "node:v8"
 import vm from "node:vm"
 import {
   ChatNdjsonDecoder,
@@ -11,6 +12,7 @@ import {
   classifyStreamError,
   encode,
   encodeBatch,
+  longRunning,
   reader,
   readFrames,
   readResumableFrames,
@@ -1670,6 +1672,105 @@ test("adapters regression: a cut at any byte, also inside a character, is an int
   }
   const bad = Buffer.concat([Buffer.from('data: {"a":"'), Buffer.of(0xff)])
   assert.equal((await read(fromSse(cutAt(bad, bad.length)))).code, "INVALID_UTF8")
+})
+
+test("adapters regression: bad bytes in a last line without LF are INVALID_UTF8 for toSse, however they are cut", async () => {
+  const start = Buffer.from('{"stream":"s","sequence":2,"data":"雨')
+  for (const bad of [[0xff, 0xfe], [0xc3, 0x28], [0xed, 0xa0, 0x80], [0xe9, 0x9b, 0x61]]) {
+    for (const head of [Buffer.alloc(0), start]) {
+      const wire = Buffer.concat([encode({ stream: "s", sequence: 1, data: "🌍" }), head, Buffer.from(bad)])
+      for (const size of [1, 3, 7, wire.length]) {
+        const source = (async function* () { for (let i = 0; i < wire.length; i += size) yield wire.subarray(i, i + size) })()
+        let before = 0
+        await assert.rejects(async () => { for await (const _ of toSse(source)) before++ }, { code: "INVALID_UTF8" }, `${bad}, chunks of ${size}`)
+        assert.equal(before, 1, "the event before it goes out, also when both share a chunk")
+      }
+    }
+  }
+  // The same in the other direction.
+  const sse = Buffer.concat([Buffer.from('data: {"stream":"s","sequence":1,"data":1}\n\ndata: "'), Buffer.of(0xff, 10, 10)])
+  const iterator = fromSse((async function* () { yield sse })())[Symbol.asyncIterator]()
+  assert.equal(DEC.decode((await iterator.next()).value), '{"stream":"s","sequence":1,"data":1}\n')
+  await assert.rejects(iterator.next(), { code: "INVALID_UTF8" })
+  assert.deepEqual(await iterator.next(), { value: undefined, done: true })
+})
+
+test("adapters: no adapter keeps anything of the chunks that it gave away on a long connection", { timeout: 120_000 }, async () => {
+  setFlagsFromString("--expose-gc")
+  const gc = vm.runInNewContext("gc"), count = 50_000, data = "x".repeat(200)
+  const memory = () => { gc(); gc(); const { heapUsed, arrayBuffers } = process.memoryUsage(); return heapUsed + arrayBuffers }
+  async function* frames() {
+    for (let sequence = 1; sequence <= count; sequence++) {
+      // A real source lets other work run.
+      if (sequence % 512 === 0) await new Promise((resolve) => setImmediate(resolve))
+      yield { stream: "s", sequence, data, ...(sequence === count && { end: "completed" }) }
+    }
+  }
+  const lines = async function* () { for await (const frame of frames()) yield encode(frame) }
+  const events = async function* () { for await (const frame of frames()) yield ENC.encode(`data: ${JSON.stringify(frame)}\n\n`) }
+  const body = () => {
+    const source = lines()
+    return new ReadableStream({ async pull(c) { const { done, value } = await source.next(); if (done) c.close(); else c.enqueue(value) } })
+  }
+  const blobs = async function* () {
+    const port = new EventTarget(), source = fromMessages(port)
+    const send = () => port.dispatchEvent(Object.assign(new Event("message"), { data: new Blob([data]) }))
+    let received = 0
+    send()
+    for await (const bytes of source) {
+      yield bytes
+      if (++received === count / 5) return // slower than the others
+      send()
+    }
+  }
+  const http = fetchFrames({ request: () => ({ url: "http://host/" }), fetch: async () => new Response(body(), { headers: { "content-type": "application/x-ndjson" } }) })
+  const consumer = async function* () {
+    for await (const { frame, ack } of readResumableFrames(http, { ...longRunning(), cursor: { stream: "s", afterSequence: 0 }, parse: (v) => v })) { ack(); yield frame }
+  }
+  const alive = setInterval(() => {}, 1000) // reading a Blob does not keep the process alive
+  try {
+    for (const [name, open] of Object.entries({
+      fromReadableStream: () => fromReadableStream(body()), fetchFrames: consumer, fromSse: () => fromSse(events()), toSse: () => toSse(lines()),
+      fromFrames: () => fromFrames(frames()), "fromMessages with Blobs": blobs,
+    })) {
+      const before = memory()
+      const expected = open === blobs ? count / 5 : count
+      let received = 0, kept
+      for await (const _ of open()) if (++received === expected - 1) kept = (memory() - before) / received
+      assert.equal(received, expected, name)
+      assert.ok(kept < 100, `${name} keeps ${Math.round(kept)} bytes of each chunk`)
+    }
+  } finally {
+    clearInterval(alive)
+  }
+})
+
+test("adapters regression: an abort, too many bytes or a bad message end the wait of fromMessages for a Blob that never answers", async () => {
+  const cases = {
+    abort: [(_, controller) => controller.abort(new Error("stop")), (error) => error.message === "stop"],
+    overflow: [(send) => send("x".repeat(200)), { code: "STREAM_INCOMPLETE" }],
+    "wrong type": [(send) => send(7), { code: "INVALID_CHUNK" }],
+  }
+  for (const [name, [act, expected]] of Object.entries(cases)) {
+    const port = new EventTarget(), controller = new AbortController()
+    const send = (data) => port.dispatchEvent(Object.assign(new Event("message"), { data }))
+    const iterator = fromMessages(port, { maxBufferedBytes: 100, signal: controller.signal })[Symbol.asyncIterator]()
+    send({ size: 10, arrayBuffer: () => new Promise(() => {}) })
+    // The second call waits for a message and must not replace the first one.
+    const first = iterator.next(), second = iterator.next()
+    await new Promise((resolve) => setImmediate(resolve))
+    act(send, controller)
+    const late = new Promise((_, reject) => { setTimeout(reject, 5000, new Error(`${name}: next() still waits`)).unref() })
+    await assert.rejects(Promise.race([first, late]), expected, name)
+    assert.deepEqual(await Promise.race([second, late]), { value: undefined, done: true })
+  }
+  const port = new EventTarget(), iterator = fromMessages(port)[Symbol.asyncIterator]()
+  const pulls = [iterator.next(), iterator.next()]
+  for (const data of ["a", "b"]) {
+    port.dispatchEvent(Object.assign(new Event("message"), { data }))
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  assert.equal((await Promise.all(pulls)).map(({ value }) => DEC.decode(value)).join(""), "a\nb\n")
 })
 
 test("adapters regression: fetchFrames bounds 410 notice reads, forwards abort without AbortSignal.any, and caps Retry-After", async () => {

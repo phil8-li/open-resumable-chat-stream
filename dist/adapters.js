@@ -13,6 +13,39 @@ const MESSAGE_SLAB_BYTES = 8192;
 const BLOB_OVERHEAD_BYTES = 256;
 const LF_BYTE = Uint8Array.of(10);
 const CLOSED = Symbol("closed");
+/**
+ * Lets `close()` end every open wait at once. Each wait has a promise of its own. A race against one promise
+ * that lives as long as the connection would keep the result of every race, so every chunk, until the end.
+ */
+function createGate() {
+    const waiting = new Set();
+    let closed = false;
+    return {
+        close() {
+            closed = true;
+            for (const wake of waiting)
+                wake();
+            waiting.clear();
+        },
+        /** The result of `operation`, or CLOSED. After a close, a late result or error is ignored. */
+        wait(operation) {
+            return new Promise((resolve, reject) => {
+                const wake = () => resolve(CLOSED);
+                if (closed)
+                    wake();
+                else
+                    waiting.add(wake);
+                Promise.resolve(operation).then((value) => {
+                    waiting.delete(wake);
+                    resolve(value);
+                }, (error) => {
+                    waiting.delete(wake);
+                    reject(error);
+                });
+            });
+        },
+    };
+}
 function copyBytes(chunk, offset = 0) {
     const view = offset === 0 ? chunk : chunk.subarray(offset);
     const copy = new Uint8Array(view.byteLength);
@@ -96,27 +129,21 @@ async function readBodyPrefix(response, limit, signal) {
     let total = 0;
     let finished = false;
     let stopped = false;
-    let wakeStop;
-    const stopPromise = new Promise((resolve) => {
-        wakeStop = () => resolve(CLOSED);
-    });
+    const gate = createGate();
     const stop = () => {
         if (stopped)
             return;
         stopped = true;
-        wakeStop?.();
+        gate.close();
         void reader.cancel().catch(() => { });
     };
     const timer = setTimeout(stop, NOTICE_BODY_TIMEOUT_MS);
     signal?.addEventListener("abort", stop, { once: true });
     try {
         while (total < limit && !stopped) {
-            const readP = reader.read();
-            const step = await Promise.race([readP, stopPromise]);
-            if (step === CLOSED) {
-                readP.catch(() => { });
+            const step = await gate.wait(reader.read());
+            if (step === CLOSED)
                 break;
-            }
             if (step.done) {
                 finished = true;
                 break;
@@ -264,7 +291,7 @@ export function fetchFrames(options) {
     }
     if (options.maxBytes !== undefined &&
         (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1)) {
-        throw new ChatProtocolError("The chat frame limit is invalid.", "INVALID_OPTIONS");
+        throw new ChatProtocolError("The chat frame limit maxBytes is invalid.", "INVALID_OPTIONS");
     }
     return async (cursor, signal) => {
         const req = await options.request(cursor, signal);
@@ -374,10 +401,7 @@ function createReadableStreamIterable(stream, onCleanup) {
             let closed = false;
             let finished = false;
             let closePromise;
-            let wakeClose;
-            const closedSignal = new Promise((resolve) => {
-                wakeClose = () => resolve(CLOSED);
-            });
+            const gate = createGate();
             const runCleanup = () => {
                 if (onCleanup !== undefined) {
                     const fn = onCleanup;
@@ -389,7 +413,7 @@ function createReadableStreamIterable(stream, onCleanup) {
                 if (closePromise !== undefined)
                     return closePromise;
                 closed = true;
-                wakeClose?.();
+                gate.close();
                 closePromise = (async () => {
                     try {
                         if (!finished) {
@@ -411,20 +435,17 @@ function createReadableStreamIterable(stream, onCleanup) {
             return {
                 async next() {
                     while (!closed) {
-                        const readP = reader.read();
                         let step;
                         try {
-                            step = await Promise.race([readP, closedSignal]);
+                            step = await gate.wait(reader.read());
                         }
                         catch (err) {
                             finished = true;
                             await close();
                             throw err;
                         }
-                        if (step === CLOSED) {
-                            readP.catch(() => { });
+                        if (step === CLOSED)
                             return { value: undefined, done: true };
-                        }
                         if (step.done) {
                             finished = true;
                             await close();
@@ -489,7 +510,7 @@ export function fromMessages(port, options = {}) {
     }
     const maxBufferedBytes = options.maxBufferedBytes ?? CHAT_STREAM_MAX_FRAME_BYTES;
     if (!Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < 1) {
-        throw new ChatProtocolError("The message buffer limit is invalid.", "INVALID_OPTIONS");
+        throw new ChatProtocolError("The message buffer limit maxBufferedBytes is invalid.", "INVALID_OPTIONS");
     }
     const signal = options.signal;
     const queue = [];
@@ -500,17 +521,15 @@ export function fromMessages(port, options = {}) {
     let failure = undefined;
     let immediateFailure = false;
     let detached = false;
-    let waiter;
-    let wakeClosed;
-    const closedSignal = new Promise((resolve) => {
-        wakeClosed = () => resolve(CLOSED);
-    });
+    /** Calls of `next()` that wait for a message, oldest first. */
+    let waiters = [];
+    /** Ends the wait for a Blob, whose bytes may never arrive. */
+    const gate = createGate();
     const wake = () => {
-        const fn = waiter;
-        if (fn !== undefined) {
-            waiter = undefined;
-            fn();
-        }
+        const woken = waiters;
+        waiters = [];
+        for (const resume of woken)
+            resume();
     };
     const closePort = () => {
         if (typeof port.close === "function") {
@@ -546,7 +565,7 @@ export function fromMessages(port, options = {}) {
             closed = true;
             closePort();
         }
-        wakeClosed?.();
+        gate.close();
         wake();
     };
     const failImmediate = (err) => {
@@ -557,6 +576,7 @@ export function fromMessages(port, options = {}) {
         clearQueue();
         detachListeners();
         closePort();
+        gate.close();
         wake();
     };
     const pushBytes = (bytes) => {
@@ -698,7 +718,7 @@ export function fromMessages(port, options = {}) {
                             }
                             let resolved;
                             try {
-                                resolved = await Promise.race([item.promise, closedSignal]);
+                                resolved = await gate.wait(item.promise);
                             }
                             catch {
                                 bufferedBytes = Math.max(0, bufferedBytes - item.charged);
@@ -706,14 +726,9 @@ export function fromMessages(port, options = {}) {
                                 throw new StreamInterruptedError("Failed to read Blob message.", "STREAM_INCOMPLETE");
                             }
                             bufferedBytes = Math.max(0, bufferedBytes - item.charged);
-                            if (resolved === CLOSED || iteratorClosed) {
-                                return { value: undefined, done: true };
-                            }
-                            if (immediateFailure && failure !== undefined) {
-                                const err = failure;
-                                closeIterator();
-                                throw err;
-                            }
+                            // Closed by the consumer, or failed. The loop knows which.
+                            if (resolved === CLOSED || iteratorClosed || immediateFailure)
+                                continue;
                             return { value: resolved, done: false };
                         }
                         if (failure !== undefined) {
@@ -726,7 +741,7 @@ export function fromMessages(port, options = {}) {
                             return { value: undefined, done: true };
                         }
                         await new Promise((resolve) => {
-                            waiter = resolve;
+                            waiters.push(resolve);
                         });
                     }
                     return { value: undefined, done: true };
@@ -753,7 +768,7 @@ export function fromMessages(port, options = {}) {
 export function fromSse(source, options = {}) {
     const maxBytes = options.maxBytes ?? CHAT_STREAM_MAX_FRAME_BYTES;
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
-        throw new ChatProtocolError("The chat frame limit is invalid.", "INVALID_OPTIONS");
+        throw new ChatProtocolError("The chat frame limit maxBytes is invalid.", "INVALID_OPTIONS");
     }
     const maxLineBytes = Math.min(Number.MAX_SAFE_INTEGER, maxBytes + SSE_LINE_PREFIX_ALLOWANCE);
     return {
@@ -762,10 +777,7 @@ export function fromSse(source, options = {}) {
             let closed = false;
             let innerDone = false;
             let closePromise;
-            let wakeClose;
-            const closedSignal = new Promise((resolve) => {
-                wakeClose = () => resolve(CLOSED);
-            });
+            const gate = createGate();
             let lineBuf = new Uint8Array(Math.min(maxLineBytes, INITIAL_SSE_LINE_BUFFER));
             let lineLen = 0;
             let pendingCr = false;
@@ -775,13 +787,16 @@ export function fromSse(source, options = {}) {
             let dataBytes = 0;
             const outQueue = [];
             let outHead = 0;
+            /** Bad data. What came before it in the same chunk goes out first. */
+            let failure;
             const close = () => {
                 if (closePromise !== undefined)
                     return closePromise;
                 closed = true;
+                failure = undefined;
                 outQueue.length = 0;
                 outHead = 0;
-                wakeClose?.();
+                gate.close();
                 closePromise = (async () => {
                     if (!innerDone) {
                         await iter.return?.().catch(() => { });
@@ -922,22 +937,25 @@ export function fromSse(source, options = {}) {
                             }
                             return { value, done: false };
                         }
+                        if (failure !== undefined) {
+                            const { error } = failure;
+                            failure = undefined;
+                            await close();
+                            throw error;
+                        }
                         if (closed)
                             return { value: undefined, done: true };
-                        const nextP = iter.next();
                         let step;
                         try {
-                            step = await Promise.race([nextP, closedSignal]);
+                            step = await gate.wait(iter.next());
                         }
                         catch (err) {
                             innerDone = true;
                             await close();
                             throw err;
                         }
-                        if (step === CLOSED || closed) {
-                            nextP.catch(() => { });
+                        if (step === CLOSED || closed)
                             return { value: undefined, done: true };
-                        }
                         if (step.done) {
                             innerDone = true;
                             closed = true;
@@ -963,9 +981,8 @@ export function fromSse(source, options = {}) {
                         try {
                             processChunk(step.value);
                         }
-                        catch (err) {
-                            await close();
-                            throw err;
+                        catch (error) {
+                            failure = { error };
                         }
                     }
                 },
@@ -994,7 +1011,8 @@ function extractSequenceId(line) {
  * Convert an NDJSON byte stream into Server-Sent Events bytes.
  * Each frame becomes one SSE event with `id:` set to its `sequence` when present.
  * Blank heartbeat lines become SSE comment lines (`:\n\n`).
- * A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`).
+ * A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`). Bad bytes raise
+ * `INVALID_UTF8`, also in a last line without LF.
  */
 export function toSse(source) {
     return {
@@ -1004,25 +1022,42 @@ export function toSse(source) {
             let closed = false;
             let innerDone = false;
             let closePromise;
-            let wakeClose;
-            const closedSignal = new Promise((resolve) => {
-                wakeClose = () => resolve(CLOSED);
-            });
+            const gate = createGate();
             const outQueue = [];
             let outHead = 0;
+            /** Bad data. What came before it in the same chunk goes out first. */
+            let failure;
+            /** Reads the characters of a line that has no LF yet. */
+            let openLine;
             const close = () => {
                 if (closePromise !== undefined)
                     return closePromise;
                 closed = true;
+                failure = undefined;
                 outQueue.length = 0;
                 outHead = 0;
-                wakeClose?.();
+                gate.close();
                 closePromise = (async () => {
                     if (!innerDone) {
                         await iter.return?.().catch(() => { });
                     }
                 })();
                 return closePromise;
+            };
+            /** Finds bad bytes in an open line, so that at the end of the source only a cut character is left. */
+            const checkOpenLine = (chunk) => {
+                const start = chunk.lastIndexOf(10) + 1;
+                if (start > 0)
+                    openLine = undefined;
+                if (start === chunk.byteLength)
+                    return;
+                openLine ??= new TextDecoder("utf-8", { fatal: true });
+                try {
+                    openLine.decode(chunk.subarray(start), { stream: true });
+                }
+                catch {
+                    throw new ChatProtocolError("The chat stream returned invalid UTF-8.", "INVALID_UTF8");
+                }
             };
             const formatLine = (line) => {
                 if (isBlankLine(line)) {
@@ -1047,22 +1082,25 @@ export function toSse(source) {
                             }
                             return { value, done: false };
                         }
+                        if (failure !== undefined) {
+                            const { error } = failure;
+                            failure = undefined;
+                            await close();
+                            throw error;
+                        }
                         if (closed || innerDone)
                             return { value: undefined, done: true };
-                        const nextP = iter.next();
                         let step;
                         try {
-                            step = await Promise.race([nextP, closedSignal]);
+                            step = await gate.wait(iter.next());
                         }
                         catch (err) {
                             innerDone = true;
                             await close();
                             throw err;
                         }
-                        if (step === CLOSED || closed) {
-                            nextP.catch(() => { });
+                        if (step === CLOSED || closed)
                             return { value: undefined, done: true };
-                        }
                         try {
                             if (step.done) {
                                 innerDone = true;
@@ -1086,10 +1124,10 @@ export function toSse(source) {
                             decoder.pushEach(step.value, (line) => {
                                 outQueue.push(formatLine(line));
                             });
+                            checkOpenLine(step.value);
                         }
-                        catch (err) {
-                            await close();
-                            throw err;
+                        catch (error) {
+                            failure = { error };
                         }
                     }
                 },
@@ -1119,15 +1157,12 @@ export function fromFrames(frames) {
             let closed = false;
             let innerDone = false;
             let closePromise;
-            let wakeClose;
-            const closedSignal = new Promise((resolve) => {
-                wakeClose = () => resolve(CLOSED);
-            });
+            const gate = createGate();
             const close = () => {
                 if (closePromise !== undefined)
                     return closePromise;
                 closed = true;
-                wakeClose?.();
+                gate.close();
                 closePromise = (async () => {
                     if (!innerDone) {
                         try {
@@ -1147,12 +1182,9 @@ export function fromFrames(frames) {
                     let step;
                     try {
                         if (isAsync) {
-                            const nextP = iter.next();
-                            step = await Promise.race([nextP, closedSignal]);
-                            if (step === CLOSED || closed) {
-                                nextP.catch(() => { });
+                            step = await gate.wait(iter.next());
+                            if (step === CLOSED || closed)
                                 return { value: undefined, done: true };
-                            }
                         }
                         else {
                             step = iter.next();

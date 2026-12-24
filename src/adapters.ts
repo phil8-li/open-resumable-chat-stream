@@ -26,6 +26,40 @@ const BLOB_OVERHEAD_BYTES = 256
 const LF_BYTE = Uint8Array.of(10)
 const CLOSED = Symbol("closed")
 
+/**
+ * Lets `close()` end every open wait at once. Each wait has a promise of its own. A race against one promise
+ * that lives as long as the connection would keep the result of every race, so every chunk, until the end.
+ */
+function createGate() {
+  const waiting = new Set<() => void>()
+  let closed = false
+  return {
+    close(): void {
+      closed = true
+      for (const wake of waiting) wake()
+      waiting.clear()
+    },
+    /** The result of `operation`, or CLOSED. After a close, a late result or error is ignored. */
+    wait<V>(operation: PromiseLike<V> | V): Promise<V | typeof CLOSED> {
+      return new Promise((resolve, reject) => {
+        const wake = () => resolve(CLOSED)
+        if (closed) wake()
+        else waiting.add(wake)
+        Promise.resolve(operation).then(
+          (value) => {
+            waiting.delete(wake)
+            resolve(value)
+          },
+          (error) => {
+            waiting.delete(wake)
+            reject(error)
+          },
+        )
+      })
+    },
+  }
+}
+
 function copyBytes(chunk: Uint8Array, offset = 0): Uint8Array {
   const view = offset === 0 ? chunk : chunk.subarray(offset)
   const copy = new Uint8Array(view.byteLength)
@@ -110,14 +144,11 @@ async function readBodyPrefix(
   let total = 0
   let finished = false
   let stopped = false
-  let wakeStop: (() => void) | undefined
-  const stopPromise = new Promise<typeof CLOSED>((resolve) => {
-    wakeStop = () => resolve(CLOSED)
-  })
+  const gate = createGate()
   const stop = () => {
     if (stopped) return
     stopped = true
-    wakeStop?.()
+    gate.close()
     void reader.cancel().catch(() => {})
   }
   const timer = setTimeout(stop, NOTICE_BODY_TIMEOUT_MS)
@@ -125,12 +156,8 @@ async function readBodyPrefix(
 
   try {
     while (total < limit && !stopped) {
-      const readP = reader.read()
-      const step = await Promise.race([readP, stopPromise])
-      if (step === CLOSED) {
-        readP.catch(() => {})
-        break
-      }
+      const step = await gate.wait(reader.read())
+      if (step === CLOSED) break
       if (step.done) {
         finished = true
         break
@@ -287,7 +314,7 @@ export function fetchFrames(
     options.maxBytes !== undefined &&
     (!Number.isSafeInteger(options.maxBytes) || options.maxBytes < 1)
   ) {
-    throw new ChatProtocolError("The chat frame limit is invalid.", "INVALID_OPTIONS")
+    throw new ChatProtocolError("The chat frame limit maxBytes is invalid.", "INVALID_OPTIONS")
   }
 
   return async (cursor: Cursor, signal?: AbortSignal): Promise<AsyncIterable<Uint8Array>> => {
@@ -408,10 +435,7 @@ function createReadableStreamIterable(
       let closed = false
       let finished = false
       let closePromise: Promise<void> | undefined
-      let wakeClose: (() => void) | undefined
-      const closedSignal = new Promise<typeof CLOSED>((resolve) => {
-        wakeClose = () => resolve(CLOSED)
-      })
+      const gate = createGate()
 
       const runCleanup = () => {
         if (onCleanup !== undefined) {
@@ -424,7 +448,7 @@ function createReadableStreamIterable(
       const close = (): Promise<void> => {
         if (closePromise !== undefined) return closePromise
         closed = true
-        wakeClose?.()
+        gate.close()
         closePromise = (async () => {
           try {
             if (!finished) {
@@ -445,19 +469,15 @@ function createReadableStreamIterable(
       return {
         async next(): Promise<IteratorResult<Uint8Array>> {
           while (!closed) {
-            const readP = reader.read()
             let step: ReadableStreamReadResult<Uint8Array> | typeof CLOSED
             try {
-              step = await Promise.race([readP, closedSignal])
+              step = await gate.wait(reader.read())
             } catch (err) {
               finished = true
               await close()
               throw err
             }
-            if (step === CLOSED) {
-              readP.catch(() => {})
-              return { value: undefined, done: true }
-            }
+            if (step === CLOSED) return { value: undefined, done: true }
             if (step.done) {
               finished = true
               await close()
@@ -561,7 +581,7 @@ export function fromMessages(
   }
   const maxBufferedBytes = options.maxBufferedBytes ?? CHAT_STREAM_MAX_FRAME_BYTES
   if (!Number.isSafeInteger(maxBufferedBytes) || maxBufferedBytes < 1) {
-    throw new ChatProtocolError("The message buffer limit is invalid.", "INVALID_OPTIONS")
+    throw new ChatProtocolError("The message buffer limit maxBufferedBytes is invalid.", "INVALID_OPTIONS")
   }
   const signal = options.signal
 
@@ -573,18 +593,15 @@ export function fromMessages(
   let failure: unknown = undefined
   let immediateFailure = false
   let detached = false
-  let waiter: (() => void) | undefined
-  let wakeClosed: (() => void) | undefined
-  const closedSignal = new Promise<typeof CLOSED>((resolve) => {
-    wakeClosed = () => resolve(CLOSED)
-  })
+  /** Calls of `next()` that wait for a message, oldest first. */
+  let waiters: Array<() => void> = []
+  /** Ends the wait for a Blob, whose bytes may never arrive. */
+  const gate = createGate()
 
   const wake = () => {
-    const fn = waiter
-    if (fn !== undefined) {
-      waiter = undefined
-      fn()
-    }
+    const woken = waiters
+    waiters = []
+    for (const resume of woken) resume()
   }
 
   const closePort = () => {
@@ -621,7 +638,7 @@ export function fromMessages(
       closed = true
       closePort()
     }
-    wakeClosed?.()
+    gate.close()
     wake()
   }
 
@@ -632,6 +649,7 @@ export function fromMessages(
     clearQueue()
     detachListeners()
     closePort()
+    gate.close()
     wake()
   }
 
@@ -792,21 +810,15 @@ export function fromMessages(
               }
               let resolved: Uint8Array | typeof CLOSED
               try {
-                resolved = await Promise.race([item.promise, closedSignal])
+                resolved = await gate.wait(item.promise)
               } catch {
                 bufferedBytes = Math.max(0, bufferedBytes - item.charged)
                 closeIterator()
                 throw new StreamInterruptedError("Failed to read Blob message.", "STREAM_INCOMPLETE")
               }
               bufferedBytes = Math.max(0, bufferedBytes - item.charged)
-              if (resolved === CLOSED || iteratorClosed) {
-                return { value: undefined, done: true }
-              }
-              if (immediateFailure && failure !== undefined) {
-                const err = failure
-                closeIterator()
-                throw err
-              }
+              // Closed by the consumer, or failed. The loop knows which.
+              if (resolved === CLOSED || iteratorClosed || immediateFailure) continue
               return { value: resolved, done: false }
             }
             if (failure !== undefined) {
@@ -819,7 +831,7 @@ export function fromMessages(
               return { value: undefined, done: true }
             }
             await new Promise<void>((resolve) => {
-              waiter = resolve
+              waiters.push(resolve)
             })
           }
           return { value: undefined, done: true }
@@ -855,7 +867,7 @@ export function fromSse(
 ): AsyncIterable<Uint8Array> {
   const maxBytes = options.maxBytes ?? CHAT_STREAM_MAX_FRAME_BYTES
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
-    throw new ChatProtocolError("The chat frame limit is invalid.", "INVALID_OPTIONS")
+    throw new ChatProtocolError("The chat frame limit maxBytes is invalid.", "INVALID_OPTIONS")
   }
   const maxLineBytes = Math.min(Number.MAX_SAFE_INTEGER, maxBytes + SSE_LINE_PREFIX_ALLOWANCE)
 
@@ -865,10 +877,7 @@ export function fromSse(
       let closed = false
       let innerDone = false
       let closePromise: Promise<void> | undefined
-      let wakeClose: (() => void) | undefined
-      const closedSignal = new Promise<typeof CLOSED>((resolve) => {
-        wakeClose = () => resolve(CLOSED)
-      })
+      const gate = createGate()
 
       let lineBuf = new Uint8Array(Math.min(maxLineBytes, INITIAL_SSE_LINE_BUFFER))
       let lineLen = 0
@@ -879,13 +888,16 @@ export function fromSse(
       let dataBytes = 0
       const outQueue: Uint8Array[] = []
       let outHead = 0
+      /** Bad data. What came before it in the same chunk goes out first. */
+      let failure: { error: unknown } | undefined
 
       const close = (): Promise<void> => {
         if (closePromise !== undefined) return closePromise
         closed = true
+        failure = undefined
         outQueue.length = 0
         outHead = 0
-        wakeClose?.()
+        gate.close()
         closePromise = (async () => {
           if (!innerDone) {
             await iter.return?.().catch(() => {})
@@ -1028,21 +1040,23 @@ export function fromSse(
               }
               return { value, done: false }
             }
+            if (failure !== undefined) {
+              const { error } = failure
+              failure = undefined
+              await close()
+              throw error
+            }
             if (closed) return { value: undefined, done: true }
 
-            const nextP = iter.next()
             let step: IteratorResult<Uint8Array> | typeof CLOSED
             try {
-              step = await Promise.race([nextP, closedSignal])
+              step = await gate.wait(iter.next())
             } catch (err) {
               innerDone = true
               await close()
               throw err
             }
-            if (step === CLOSED || closed) {
-              nextP.catch(() => {})
-              return { value: undefined, done: true }
-            }
+            if (step === CLOSED || closed) return { value: undefined, done: true }
             if (step.done) {
               innerDone = true
               closed = true
@@ -1069,9 +1083,8 @@ export function fromSse(
             }
             try {
               processChunk(step.value)
-            } catch (err) {
-              await close()
-              throw err
+            } catch (error) {
+              failure = { error }
             }
           }
         },
@@ -1101,7 +1114,8 @@ function extractSequenceId(line: string): number | undefined {
  * Convert an NDJSON byte stream into Server-Sent Events bytes.
  * Each frame becomes one SSE event with `id:` set to its `sequence` when present.
  * Blank heartbeat lines become SSE comment lines (`:\n\n`).
- * A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`).
+ * A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`). Bad bytes raise
+ * `INVALID_UTF8`, also in a last line without LF.
  */
 export function toSse(
   source: AsyncIterable<Uint8Array>,
@@ -1113,25 +1127,40 @@ export function toSse(
       let closed = false
       let innerDone = false
       let closePromise: Promise<void> | undefined
-      let wakeClose: (() => void) | undefined
-      const closedSignal = new Promise<typeof CLOSED>((resolve) => {
-        wakeClose = () => resolve(CLOSED)
-      })
+      const gate = createGate()
       const outQueue: Uint8Array[] = []
       let outHead = 0
+      /** Bad data. What came before it in the same chunk goes out first. */
+      let failure: { error: unknown } | undefined
+      /** Reads the characters of a line that has no LF yet. */
+      let openLine: TextDecoder | undefined
 
       const close = (): Promise<void> => {
         if (closePromise !== undefined) return closePromise
         closed = true
+        failure = undefined
         outQueue.length = 0
         outHead = 0
-        wakeClose?.()
+        gate.close()
         closePromise = (async () => {
           if (!innerDone) {
             await iter.return?.().catch(() => {})
           }
         })()
         return closePromise
+      }
+
+      /** Finds bad bytes in an open line, so that at the end of the source only a cut character is left. */
+      const checkOpenLine = (chunk: Uint8Array): void => {
+        const start = chunk.lastIndexOf(10) + 1
+        if (start > 0) openLine = undefined
+        if (start === chunk.byteLength) return
+        openLine ??= new TextDecoder("utf-8", { fatal: true })
+        try {
+          openLine.decode(chunk.subarray(start), { stream: true })
+        } catch {
+          throw new ChatProtocolError("The chat stream returned invalid UTF-8.", "INVALID_UTF8")
+        }
       }
 
       const formatLine = (line: string): Uint8Array => {
@@ -1158,21 +1187,23 @@ export function toSse(
               }
               return { value, done: false }
             }
+            if (failure !== undefined) {
+              const { error } = failure
+              failure = undefined
+              await close()
+              throw error
+            }
             if (closed || innerDone) return { value: undefined, done: true }
 
-            const nextP = iter.next()
             let step: IteratorResult<Uint8Array> | typeof CLOSED
             try {
-              step = await Promise.race([nextP, closedSignal])
+              step = await gate.wait(iter.next())
             } catch (err) {
               innerDone = true
               await close()
               throw err
             }
-            if (step === CLOSED || closed) {
-              nextP.catch(() => {})
-              return { value: undefined, done: true }
-            }
+            if (step === CLOSED || closed) return { value: undefined, done: true }
             try {
               if (step.done) {
                 innerDone = true
@@ -1193,9 +1224,9 @@ export function toSse(
               decoder.pushEach(step.value, (line) => {
                 outQueue.push(formatLine(line))
               })
-            } catch (err) {
-              await close()
-              throw err
+              checkOpenLine(step.value)
+            } catch (error) {
+              failure = { error }
             }
           }
         },
@@ -1228,15 +1259,12 @@ export function fromFrames<T>(
       let closed = false
       let innerDone = false
       let closePromise: Promise<void> | undefined
-      let wakeClose: (() => void) | undefined
-      const closedSignal = new Promise<typeof CLOSED>((resolve) => {
-        wakeClose = () => resolve(CLOSED)
-      })
+      const gate = createGate()
 
       const close = (): Promise<void> => {
         if (closePromise !== undefined) return closePromise
         closed = true
-        wakeClose?.()
+        gate.close()
         closePromise = (async () => {
           if (!innerDone) {
             try {
@@ -1255,12 +1283,8 @@ export function fromFrames<T>(
           let step: IteratorResult<Frame<T>> | typeof CLOSED
           try {
             if (isAsync) {
-              const nextP = (iter as AsyncIterator<Frame<T>>).next()
-              step = await Promise.race([nextP, closedSignal])
-              if (step === CLOSED || closed) {
-                nextP.catch(() => {})
-                return { value: undefined, done: true }
-              }
+              step = await gate.wait((iter as AsyncIterator<Frame<T>>).next())
+              if (step === CLOSED || closed) return { value: undefined, done: true }
             } else {
               step = (iter as Iterator<Frame<T>>).next()
             }

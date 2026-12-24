@@ -4,6 +4,7 @@ import { createServer } from "node:http"
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
+import { pipeline } from "node:stream/promises"
 import { pathToFileURL } from "node:url"
 import * as chatStream from "./dist/index.js"
 
@@ -2301,6 +2302,115 @@ export async function runScenarioRtt100ms(
   }
 }
 
+/**
+ * Scenario G (`--challenge`): connections that never break, over loopback HTTP, through the public server and client
+ * parts: a fair sender, `fetchFrames` with NDJSON and with SSE, and a session with 10 streams. 100,000 events for
+ * each way. Whatever a part keeps for each chunk until its connection ends shows here and nowhere else.
+ */
+export async function runScenarioOneConnection({ events = 100_000 } = {}, mod = chatStream) {
+  const memory = () => {
+    maybeGc()
+    maybeGc()
+    const { heapUsed, arrayBuffers } = process.memoryUsage()
+    return heapUsed + arrayBuffers
+  }
+  const logs = new Map()
+  const senders = new Map()
+  let connections = 0
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1")
+    const requests = JSON.parse(url.searchParams.get("requests"))
+    if (url.pathname === "/requests") {
+      for (const request of requests) senders.get(url.searchParams.get("link"))?.request(request)
+      res.writeHead(204).end()
+      return
+    }
+    connections++
+    const sender = mod.createFairSender({ resolve: (name) => logs.get(name) })
+    senders.set(url.searchParams.get("link"), sender)
+    for (const request of requests) sender.request(request)
+    const sse = url.pathname === "/sse"
+    res.writeHead(200, { "content-type": sse ? "text/event-stream" : "application/x-ndjson" }).flushHeaders()
+    await pipeline(sse ? mod.toSse(sender) : sender, res).catch(() => {})
+  })
+  server.listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const address = (path, requests, link = "") =>
+    `http://127.0.0.1:${server.address().port}${path}?${new URLSearchParams({ link, requests: JSON.stringify(requests) })}`
+  const text = "some words of an answer ".repeat(8)
+
+  /** Each reader takes its events in order. The producer waits for it, so the log never drops one. */
+  async function measure(names, open) {
+    const each = events / names.length
+    const position = new Map(names.map((name) => [name, 0]))
+    let first
+    let last
+    for (const name of names) logs.set(name, mod.createReplayBuffer({ stream: name, epoch: "run-1" }))
+    const produce = async (name) => {
+      for (let i = 1; i < each; i++) {
+        logs.get(name).append({ i, text })
+        if (i % 100 === 0) while (i - position.get(name) > 500) await new Promise((resolve) => setImmediate(resolve))
+      }
+      while (position.get(name) < each - 1) await new Promise((resolve) => setImmediate(resolve))
+    }
+    const consume = async (name) => {
+      for await (const { frame, ack } of open(name)) {
+        const sequence = position.get(name) + 1
+        assert.equal(frame.sequence, sequence)
+        if (sequence < each) assert.equal(frame.data.i, sequence)
+        position.set(name, sequence)
+        ack()
+        if (name === names[0] && sequence === each / 10) first = memory()
+      }
+      assert.equal(position.get(name), each)
+    }
+    const reading = Promise.all(names.map(consume))
+    await Promise.all(names.map(produce))
+    last = memory() // every connection is still open
+    for (const name of names) logs.get(name).end({ last: true })
+    await reading
+    for (const name of names) logs.delete(name)
+    return Math.round((last - first) / (events * 0.9))
+  }
+
+  const reader = (path) => (name) =>
+    mod.readResumableFrames(
+      mod.fetchFrames({ request: (cursor) => ({ url: address(path, [{ type: "open", ...cursor }]) }) }),
+      { ...mod.longRunning(), cursor: { stream: name, afterSequence: 0 }, parse: (value) => value },
+    )
+  const session = mod.createStreamSession({
+    parse: (value) => value,
+    retry: mod.createRetry(),
+    async connect(requests, signal) {
+      const link = String(connections)
+      const { body } = await fetch(address("/session", requests, link), { signal })
+      return {
+        source: mod.fromReadableStream(body),
+        send: async (request) => {
+          const { ok } = await fetch(address("/requests", [request], link), { signal })
+          assert.ok(ok)
+        },
+      }
+    },
+  })
+  try {
+    const bytesPerEvent = {
+      ndjson: await measure(["ndjson"], reader("/ndjson")),
+      sse: await measure(["sse"], reader("/sse")),
+      session: await measure(Array.from({ length: 10 }, (_, i) => `task-${i}`), (name) => session.open({ stream: name, afterSequence: 0 })),
+    }
+    assert.equal(connections, 3, "a connection broke, so this run says nothing about long ones")
+    if (typeof globalThis.gc === "function") {
+      for (const [way, bytes] of Object.entries(bytesPerEvent)) assert.ok(bytes < 60, `${way} keeps ${bytes} bytes of each event`)
+    }
+    return { passed: true, eventsPerWay: events, connections, measuredAfterGc: typeof globalThis.gc === "function", bytesKeptPerEvent: bytesPerEvent }
+  } finally {
+    session.close()
+    server.close()
+    server.closeAllConnections()
+  }
+}
+
 export async function runStressSuite(options = {}) {
   const seed = options.seed !== undefined ? Number(options.seed) >>> 0 : DEFAULT_SEED
   const emitReproPath = options.emitReproPath ?? null
@@ -2313,6 +2423,7 @@ export async function runStressSuite(options = {}) {
   const scenarioD = challenge ? await runScenario1M(seed) : undefined
   const scenarioE = challenge ? await runScenarioConcurrent1M(seed) : undefined
   const scenarioF = challenge ? await runScenarioRtt100ms() : undefined
+  const scenarioG = challenge ? await runScenarioOneConnection() : undefined
 
   return {
     suite: "open-resumable-chat-stream-stress",
@@ -2329,6 +2440,7 @@ export async function runStressSuite(options = {}) {
           scenarioD_1m_frames_slow_oversized_caps: scenarioD,
           scenarioE_100_concurrent_streams_1m_frames_10k_reconnects: scenarioE,
           scenarioF_100ms_rtt_100frame_catchup: scenarioF,
+          scenarioG_connections_without_a_break: scenarioG,
         }
       : {}),
   }
@@ -2396,6 +2508,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       )
       console.log(
         `  Scenario F (100ms RTT catch-up): single-window n=${f.singleWindowHttp.catchupMs.n} p50=${f.singleWindowHttp.catchupMs.p50Ms}ms p95=${f.singleWindowHttp.catchupMs.p95Ms}ms p99=${f.singleWindowHttp.catchupMs.p99Ms}ms max=${f.singleWindowHttp.catchupMs.maxMs}ms | 3x100ms paced chunks n=${f.pacedThreeChunkHttp.catchupMs.n} p50=${f.pacedThreeChunkHttp.catchupMs.p50Ms}ms p95=${f.pacedThreeChunkHttp.catchupMs.p95Ms}ms max=${f.pacedThreeChunkHttp.catchupMs.maxMs}ms`,
+      )
+      const g = report.scenarioG_connections_without_a_break
+      console.log(
+        `  Scenario G (no break): ${g.eventsPerWay.toLocaleString()} events on one HTTP connection each | bytes kept for each event: ndjson=${g.bytesKeptPerEvent.ndjson} sse=${g.bytesKeptPerEvent.sse} session=${g.bytesKeptPerEvent.session}${g.measuredAfterGc ? "" : " (without --expose-gc, so not checked)"}`,
       )
     }
   }

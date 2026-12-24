@@ -57,7 +57,8 @@ export declare function fromSse(source: AsyncIterable<Uint8Array>, options?: Fro
  * Convert an NDJSON byte stream into Server-Sent Events bytes.
  * Each frame becomes one SSE event with `id:` set to its `sequence` when present.
  * Blank heartbeat lines become SSE comment lines (`:\n\n`).
- * A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`).
+ * A source that ends inside a frame raises `StreamInterruptedError` (`STREAM_INCOMPLETE`). Bad bytes raise
+ * `INVALID_UTF8`, also in a last line without LF.
  */
 export declare function toSse(source: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array>;
 /**
