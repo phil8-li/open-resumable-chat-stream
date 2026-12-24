@@ -1697,7 +1697,7 @@ test("adapters regression: bad bytes in a last line without LF are INVALID_UTF8 
 
 test("adapters: no adapter keeps anything of the chunks that it gave away on a long connection", { timeout: 120_000 }, async () => {
   setFlagsFromString("--expose-gc")
-  const gc = vm.runInNewContext("gc"), count = 50_000, data = "x".repeat(200)
+  const gc = vm.runInNewContext("gc"), count = 100_000, data = "x".repeat(200)
   const memory = () => { gc(); gc(); const { heapUsed, arrayBuffers } = process.memoryUsage(); return heapUsed + arrayBuffers }
   async function* frames() {
     for (let sequence = 1; sequence <= count; sequence++) {
@@ -1719,7 +1719,7 @@ test("adapters: no adapter keeps anything of the chunks that it gave away on a l
     send()
     for await (const bytes of source) {
       yield bytes
-      if (++received === count / 5) return // slower than the others
+      if (++received === count) return
       send()
     }
   }
@@ -1733,11 +1733,15 @@ test("adapters: no adapter keeps anything of the chunks that it gave away on a l
       fromReadableStream: () => fromReadableStream(body()), fetchFrames: consumer, fromSse: () => fromSse(events()), toSse: () => toSse(lines()),
       fromFrames: () => fromFrames(frames()), "fromMessages with Blobs": blobs,
     })) {
-      const before = memory()
-      const expected = open === blobs ? count / 5 : count
-      let received = 0, kept
-      for await (const _ of open()) if (++received === expected - 1) kept = (memory() - before) / received
-      assert.equal(received, expected, name)
+      let received = 0, first, last
+      for await (const _ of open()) {
+        received++
+        // The engine takes up to 3 MB once, or takes it and gives it back. So start late and share it by many chunks.
+        if (received === count / 5) first = memory()
+        if (received === count - 1) last = memory()
+      }
+      assert.equal(received, count, name)
+      const kept = (last - first) / (count * 0.8)
       assert.ok(kept < 100, `${name} keeps ${Math.round(kept)} bytes of each chunk`)
     }
   } finally {
