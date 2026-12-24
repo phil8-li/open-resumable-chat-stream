@@ -13,6 +13,8 @@ import {
   type Frame,
 } from "./wire.js"
 
+export type { Cursor, Frame } from "./wire.js"
+
 const UTF8_ENCODER = new TextEncoder()
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
 const NOTICE_BODY_LIMIT_BYTES = 4096

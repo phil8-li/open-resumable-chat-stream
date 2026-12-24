@@ -1,4 +1,5 @@
 import { type Cursor, type Frame } from "./wire.js";
+export type { Cursor, Frame } from "./wire.js";
 export type MemoryTransportFault = {
     stream: string;
     sequence: number;

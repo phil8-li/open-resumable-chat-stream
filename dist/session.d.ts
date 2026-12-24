@@ -2,6 +2,10 @@ import type { StreamDiagnosticEvent } from "./reader.js";
 import { type MultiplexedDelivery, type MultiplexerDiagnosticEvent, type MultiplexerStats } from "./multiplexer.js";
 import type { Priority, Retry, StreamRequest } from "./protocol.js";
 import { type Cursor, type StreamEnd } from "./wire.js";
+export type { MultiplexedDelivery, MultiplexerDiagnosticEvent, MultiplexerStats } from "./multiplexer.js";
+export type { Priority, Retry, StreamRequest } from "./protocol.js";
+export type { StreamDiagnosticEvent } from "./reader.js";
+export type { Cursor, StreamEnd } from "./wire.js";
 export type StreamLink = {
     source: AsyncIterable<Uint8Array>;
     /** Carries one request to the sender. A failure ends the connection, and the next one repeats what matters. */

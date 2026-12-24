@@ -5,6 +5,9 @@ import type { ReplayBuffer } from "./replay.js"
 import type { ReplayExpiryReason } from "./sequence.js"
 import { encodeLineUtf8, isEpoch } from "./wire.js"
 
+export type { StreamRequest } from "./protocol.js"
+export type { ReplayBuffer } from "./replay.js"
+
 const DEFAULT_MAX_STREAMS = 1024
 const DEFAULT_PAGE_BYTES = 32_768
 const DEFAULT_HEARTBEAT_MS = 15_000

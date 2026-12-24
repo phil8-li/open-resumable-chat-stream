@@ -1,5 +1,7 @@
 import type { StreamRequest } from "./protocol.js";
 import type { ReplayBuffer } from "./replay.js";
+export type { StreamRequest } from "./protocol.js";
+export type { ReplayBuffer } from "./replay.js";
 /** The part of a `ReplayBuffer` that a sender reads. A log of any event type fits, because nothing is written here. */
 export type SenderLog = Pick<ReplayBuffer<unknown>, "size" | "epoch" | "ended" | "page" | "subscribe" | "stats">;
 export type FairSenderOptions = {

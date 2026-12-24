@@ -2,6 +2,14 @@
 
 There are no tags and no npm releases. A version is a commit on `main`.
 
+## 0.2.1
+
+Types and documents only. The compiled JavaScript is the same as in 0.2.0.
+
+- Each entry exports the types that its own signatures use, for example `Cursor` from `/replay`, and `StreamRequest` and `Retry` from `/session`. Before, only the root entry had them.
+- The API page says what the fault `stale-cursor` of `createMemoryTransport` does, and how to test an expired window.
+- Each CI job has a time limit.
+
 ## 0.2.0
 
 Long tasks, many tasks on one connection, and a server side. Code for 0.1.0 runs without a change; the new behavior is a set of options. [How to upgrade and go back](docs/MIGRATION.md)

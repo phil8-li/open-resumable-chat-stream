@@ -4,7 +4,7 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 
 - Canonical site: https://phil8-li.github.io/open-resumable-chat-stream/
 - Repository: https://github.com/phil8-li/open-resumable-chat-stream
-- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.0)
+- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1)
 - License: MIT
 - Author: Haoyang (Phil) Li (phil8-li)
 - Agent setup runbook: https://phil8-li.github.io/open-resumable-chat-stream/setup.md
@@ -13,7 +13,7 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 ## Facts
 
 - **Runtime dependencies**: 0. The packed archive has 39 files and 93 kB.
-- **Tests**: 227, on Node.js 22, 24 and 26
+- **Tests**: 228, on Node.js 22, 24 and 26
 - **Entry points**: 11, with 38 runtime names
 - **Measured** (development machine, Apple M5 Pro, Node.js 24.24, under load from other work; 0.1.0 (4d01e6e) against 0.2.0 (e3b549d)):
   - Isolation: 100 % of the events of 98 working streams arrive while one consumer is stopped, and the stopped stream loses 0 of 1,000. A chat event that is ready waits for at most 41,749 bytes behind a 5.8 MB result (node bench-isolation.mjs)

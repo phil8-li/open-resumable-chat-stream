@@ -22,8 +22,8 @@ if (readdirSync('node_modules/@phil8-li').length !== 1 || readdirSync('node_modu
 }
 let bytes = 0
 for (const name of readdirSync(`${root}/dist`)) bytes += gzipSync(readFileSync(`${root}/dist/${name}`), { level: 9 }).length
-console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 99496)`)
-if (bytes > 99496) throw Error(`compiled files grew to ${bytes} compressed bytes`)
+console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 102562)`)
+if (bytes > 102562) throw Error(`compiled files grew to ${bytes} compressed bytes`)
 JS
 cat > private.mjs <<'JS'
 for (const name of ['scanner', 'lane', 'parts', 'wire', 'protocol']) {

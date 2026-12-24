@@ -21,6 +21,9 @@ import {
   type StreamEnd,
 } from "./wire.js"
 
+export type { ReplayExpiryReason } from "./sequence.js"
+export type { Cursor, Frame, StreamEnd } from "./wire.js"
+
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true })
 const REPLAY_DECODE_SCRATCH_BYTES = 65536
 const MIN_REPLAY_MAX_FRAME_BYTES = 1024
