@@ -92,13 +92,13 @@ Values of two runs are their mean. In all these runs, 0 events were missing and 
 
 | Bundle, minified, then with gzip | 0.1.0 | 0.2.0 |
 | --- | --- | --- |
-| `readFrames` | 15.4 kB, 5.2 | 32.7 kB, 11.0 |
-| `createStreamMultiplexer` | 17.9 kB, 5.8 | 37.5 kB, 12.4 |
-| `fetchFrames`, `readResumableFrames`, `longRunning` | | 42.6 kB, 14.0 |
-| `consumeDurable`, `fetchFrames`, `longRunning` | | 44.9 kB, 14.8 |
-| `createStreamSession`, `createRetry` | | 46.0 kB, 15.5 |
+| `readFrames` | 15.4 kB, 5.2 | 32.8 kB, 11.0 |
+| `createStreamMultiplexer` | 17.9 kB, 5.8 | 37.6 kB, 12.4 |
+| `fetchFrames`, `readResumableFrames`, `longRunning` | | 42.7 kB, 14.0 |
+| `consumeDurable`, `fetchFrames`, `longRunning` | | 45.0 kB, 14.8 |
+| `createStreamSession`, `createRetry` | | 46.1 kB, 15.5 |
 | Server: `createReplayBuffer`, `createFairSender`, `parseStreamRequest` | | 37.1 kB, 12.0 |
-| Everything | 41.3 kB, 13.1 | 125.8 kB, 39.8 |
+| Everything | 41.3 kB, 13.1 | 125.9 kB, 39.8 |
 
 Measured with esbuild 0.28.1 (`--bundle --minify --format=esm`). 1 kB is 1,000 bytes.
 
