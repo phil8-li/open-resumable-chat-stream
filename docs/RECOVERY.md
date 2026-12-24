@@ -42,7 +42,7 @@ console.log(stream.ended()) // "completed", "failed" or "cancelled"
 
 | Option | `longRunning()` | Default | Effect |
 | --- | --- | --- | --- |
-| `completion` | `"end"` | `"eof"` | `"end"`: only an event with `end` completes the stream. Any other end of input raises `STREAM_INCOMPLETE` and reconnects. A last line without a line feed counts when it is whole. |
+| `completion` | `"end"` | `"eof"` | `"end"`: only an event with `end` completes the stream. Any other end of input raises `STREAM_INCOMPLETE` and reconnects. A last line without a line feed counts when it is whole. If it has bytes that are not UTF-8, the error is `INVALID_UTF8`, and nobody retries it. A cut inside a character is only a cut. |
 | `retry` | `createRetry()` | none | Decides delays and when to give up. Replaces `maxReconnects` and `backoffMs`; do not set both. |
 | `idleTimeoutMs` | 45,000 | off | Longest time without a byte while the reader waits. A heartbeat (an empty line) counts as a byte. Send one every 15 s. |
 | `connectTimeoutMs` | 15,000 | off | Longest wait for the promise of `connect`. If `connect` is an async generator, the wait for its first byte counts as idle time. |

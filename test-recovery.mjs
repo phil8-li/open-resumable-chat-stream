@@ -567,6 +567,18 @@ test("R04 a last line without LF counts when it is whole, and only a cut line is
     await assert.rejects(readFrames(source([bare(last)]), ending).next(), { code })
   }
   await assert.rejects(readFrames(source([bare(line(1, "x"))]), { ...ending, parse() { throw new SyntaxError("mine") } }).next(), /mine/)
+  // The same for bytes that no character has. A character that was cut is only a cut, wherever the chunks end.
+  const head = text.encode('{"stream":"s","sequence":2,"data":"雨')
+  for (const [last, bad] of [[[0xff, 0xfe], true], [[0xc3, 0x28], true], [[0xed, 0xa0, 0x80], true], [[0xe9, 0x9b], false], [[0xf0, 0x9f, 0x8c], false]]) {
+    for (const start of [new Uint8Array(0), head]) for (const size of [1, 7, 999]) for (const retry of [true, false]) {
+      const wire = Buffer.concat([line(1, "a"), start, Uint8Array.from(last)]), seen = []
+      const chunks = Array.from({ length: Math.ceil(wire.length / size) }, (_, i) => wire.subarray(i * size, (i + 1) * size))
+      let connections = 0
+      const stream = retry ? readResumableFrames(() => { connections++; return source(chunks) }, { ...ending, maxReconnects: 3 }) : readFrames(source(chunks), ending)
+      await assert.rejects(collect(stream, seen), bad ? code("INVALID_UTF8") : interrupted("STREAM_INCOMPLETE"), `${last}, chunks of ${size}`)
+      assert.deepEqual([seen, connections], [["a"], retry ? bad ? 1 : 4 : 0])
+    }
+  }
 })
 
 test("R04 an end finishes the stream while the connection stays open, also for a client that resumes at the end", timed, async () => {

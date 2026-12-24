@@ -143,6 +143,8 @@ export class FrameScanner {
     data;
     /** UTF-8 length of the current line, excluding LF. */
     bytes = 0;
+    /** After INVALID_UTF8: the line has no bad byte, it only stops inside a character. */
+    cut = false;
     maxFrameBytes;
     maxPendingBytes;
     // Partial-line accumulator across chunk boundaries.
@@ -853,6 +855,11 @@ export class FrameScanner {
             return UTF8_DECODER.decode(view);
         }
         catch {
+            try {
+                new TextDecoder("utf-8", { fatal: true }).decode(view, { stream: true });
+                this.cut = true;
+            }
+            catch { /* a bad byte */ }
             this.fail("The chat stream returned invalid UTF-8.", "INVALID_UTF8");
         }
     }

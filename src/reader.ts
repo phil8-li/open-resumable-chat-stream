@@ -498,13 +498,14 @@ function frameStream<T>(
 
     /**
      * A last line without LF counts when it is whole. With `completion: "end"`, a line that was cut is an
-     * interruption: the next connection sends it again. A cut object is never valid JSON.
+     * interruption: the next connection sends it again. A cut object is never valid JSON. Bytes that no
+     * character starts with are not a cut, and the next connection would bring them again.
      */
     function scanTail(current: FrameScanner) {
       try {
         return current.next(true)
       } catch (error) {
-        const cut = error instanceof ChatProtocolError && (error.code === "INVALID_JSON" || error.code === "INVALID_UTF8")
+        const cut = error instanceof ChatProtocolError && (error.code === "INVALID_JSON" || (error.code === "INVALID_UTF8" && current.cut))
         throw cut && completion === "end" ? incomplete() : error
       }
     }

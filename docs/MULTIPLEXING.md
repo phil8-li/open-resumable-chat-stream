@@ -48,7 +48,7 @@ for await (const { frame, cursor, ack } of session.open({ stream: "task-1", afte
   A stream that you open later starts with a fresh budget.
   To stop at once, for example after a 403, throw `new ChatProtocolError("...", "REQUEST_REJECTED")` from `connect`.
 - **Silence.** 45 seconds without a byte count as a dead connection. Let the server send an empty line every 15 seconds.
-- **Lines.** Every line must end with a line feed, also the last one before the connection closes. The next connection asks for a line without one again.
+- **Lines.** Every line must end with a line feed, also the last one before the connection closes. The next connection asks for a line without one again, whatever bytes it had.
 - **State.** `onDiagnostic` reports `connected` with the first bytes of each connection. [What to show](RECOVERY.md#show-the-state-of-the-connection)
 
 After an error or after you leave the loop, open acknowledgements of that stream throw `INVALID_ACK`.

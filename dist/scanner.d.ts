@@ -16,6 +16,8 @@ export declare class FrameScanner {
     data: unknown;
     /** UTF-8 length of the current line, excluding LF. */
     bytes: number;
+    /** After INVALID_UTF8: the line has no bad byte, it only stops inside a character. */
+    cut: boolean;
     private readonly maxFrameBytes;
     private readonly maxPendingBytes;
     private buffer;
