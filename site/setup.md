@@ -14,7 +14,7 @@ Repository: https://github.com/phil8-li/open-resumable-chat-stream
 The package is not on the npm registry. Install one commit:
 
 ```sh
-npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/297ffb5e2ee06488f2eb9e00d25d5fb815d76111
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564
 ```
 
 ## Step 2: Check the installation
