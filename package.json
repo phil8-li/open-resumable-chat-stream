@@ -1,6 +1,6 @@
 {
   "name": "@phil8-li/open-resumable-chat-stream",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -32,11 +32,38 @@
     "./multiplexer": {
       "types": "./dist/multiplexer.d.ts",
       "default": "./dist/multiplexer.js"
+    },
+    "./durable": {
+      "types": "./dist/durable.d.ts",
+      "default": "./dist/durable.js"
+    },
+    "./session": {
+      "types": "./dist/session.d.ts",
+      "default": "./dist/session.js"
+    },
+    "./sender": {
+      "types": "./dist/sender.d.ts",
+      "default": "./dist/sender.js"
+    },
+    "./events": {
+      "types": "./dist/events.d.ts",
+      "default": "./dist/events.js"
+    },
+    "./adapters": {
+      "types": "./dist/adapters.d.ts",
+      "default": "./dist/adapters.js"
     }
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test test.mjs test-robustness.mjs",
+    "test": "npm run build && node --test test*.mjs",
+    "test:smoke": "npm run build && node --test test.mjs",
+    "test:regression": "npm test",
+    "test:integration": "npm run build && node example.mjs && node examples/browser-readable-stream.mjs && node examples/node-async-consumer.mjs && node examples/task-server.mjs --self-test && node examples/multi-agent.mjs && sh test-pack.sh",
+    "test:compatibility": "npm run build && node --test --test-name-pattern=compat test-wire.mjs",
+    "test:performance": "npm run build && node bench.mjs && node bench-isolation.mjs",
+    "test:stress": "npm run stress",
+    "test:soak": "npm run build && node --expose-gc stress.mjs --challenge",
     "stress": "npm run build && node stress.mjs",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit"
@@ -44,7 +71,7 @@
   "devDependencies": {
     "typescript": "5.9.3"
   },
-  "description": "Resume NDJSON chat streams after a disconnect. A dependency-free TypeScript reader handles split UTF-8, skips replayed frames, and detects gaps.",
+  "description": "Carry the events of long AI tasks over any byte stream and continue after every break. Dependency-free TypeScript for servers and browsers.",
   "keywords": [
     "ndjson",
     "typescript",

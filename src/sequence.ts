@@ -14,6 +14,8 @@ export class IncompleteChatStreamError extends ChatProtocolError {
   }
 }
 
+export type ReplayExpiryReason = "evicted" | "ahead" | "epoch"
+
 /** The server can no longer replay from this checkpoint. Obtain a fresh snapshot. */
 export class ReplayWindowExpiredError extends IncompleteChatStreamError {
   override readonly code = "REPLAY_WINDOW_EXPIRED" as const
@@ -22,6 +24,10 @@ export class ReplayWindowExpiredError extends IncompleteChatStreamError {
   readonly requestedAfterSequence: number
   readonly earliestSequence: number
   readonly latestSequence: number
+  /** Why the history is unavailable. "epoch" means that the cursor belongs to another run. */
+  declare readonly reason?: ReplayExpiryReason
+  /** Epoch of the log that answered, when it has one. */
+  declare readonly epoch?: string
 
   constructor(info: {
     stream: string
@@ -29,6 +35,8 @@ export class ReplayWindowExpiredError extends IncompleteChatStreamError {
     earliestSequence: number
     latestSequence: number
     message?: string
+    reason?: ReplayExpiryReason
+    epoch?: string
   }) {
     super(info.message ?? "The requested cursor is outside the replay window.")
     this.name = "ReplayWindowExpiredError"
@@ -36,6 +44,18 @@ export class ReplayWindowExpiredError extends IncompleteChatStreamError {
     this.requestedAfterSequence = info.requestedAfterSequence
     this.earliestSequence = info.earliestSequence
     this.latestSequence = info.latestSequence
+    if (info.reason !== undefined) this.reason = info.reason
+    if (info.epoch !== undefined) this.epoch = info.epoch
+  }
+}
+
+export type StreamInterruptedCode = "CONNECT_TIMEOUT" | "HTTP_STATUS" | "IDLE_TIMEOUT" | "STREAM_INCOMPLETE"
+
+/** The connection ended early. Not a protocol error, so readers classify it as recoverable. */
+export class StreamInterruptedError extends Error {
+  constructor(message: string, readonly code: StreamInterruptedCode, readonly retryAfterMs?: number) {
+    super(message)
+    this.name = "StreamInterruptedError"
   }
 }
 

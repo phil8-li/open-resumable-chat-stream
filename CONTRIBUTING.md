@@ -1,65 +1,49 @@
-# Contributing to Open Resumable Chat Stream
+# Contributing
 
-Thank you for your interest in contributing to `@phil8-li/open-resumable-chat-stream`.
+Bug reports with a failing test are the most useful contribution. A small pull request with one subject comes next.
 
-## Prerequisites
+## Start
 
-- Node.js 24+ (the package targets Node.js 22+; CI runs Node.js 24)
-- npm (matching `package-lock.json`)
-
-## Local setup and verification
-
-Clone the repository and install the single dev dependency (`typescript`):
+You need Node.js 22 or newer and npm.
 
 ```sh
 git clone https://github.com/phil8-li/open-resumable-chat-stream.git
 cd open-resumable-chat-stream
 npm ci
+npm test
 ```
 
-Run the full verification suite before opening a pull request:
+`npm test` builds `dist/` and takes a few minutes. For a quick check, run `npm run test:smoke`.
+
+## Before a pull request
 
 ```sh
-npm run build && npm run typecheck && npm test
-node example.mjs
-node examples/browser-readable-stream.mjs
-node examples/node-async-consumer.mjs
+npm run typecheck
+npm test
+npm run test:integration
 npm run stress
-node bench.mjs
-npm pack --dry-run && sh test-pack.sh
-git diff --exit-code -- dist
+git status --short dist
 ```
 
-- `npm test` builds `dist/` and runs all 70 tests across `test.mjs` (41) and `test-robustness.mjs` (29) covering split UTF-8 decoding, ordered replay, crash-before-ack recovery, abort handling, pull-based `backpressure: "wait"`, payload-free diagnostics, error classification, replay window expiry, deterministic fault transport, live HTTP replay, 50,000-frame ring-buffer eviction, independent per-stream multiplexer cancellation, 100-stream multiplexing, and 200,000-frame random-split stress.
-- `sh test-pack.sh` creates the real npm tarball, installs it offline in a temporary directory, verifies strict `NodeNext` TypeScript declarations (`--exactOptionalPropertyTypes --noUncheckedIndexedAccess`) across all six exports (`.`, `/decoder`, `/sequence`, `/replay`, `/multiplexer`, `/transport`), and runs runtime checks.
-- Tracked `dist/` files are shipped in Git archives; if your change modifies `src/`, rebuild with `npm run build` and commit the updated `dist/` output so `git diff --exit-code -- dist` passes cleanly.
+The last command must show nothing after your commit: `dist/` is part of the repository, because an installation from GitHub does not build. If you changed `src/`, commit the new `dist/` too.
 
-## Landing page and documentation checks
-
-If you update files in `site/`, `DESIGN.md`, or `README.md`, run the static and AEO verification commands:
+If you changed `site/`, `DESIGN.md` or `README.md`, also run the [site checks](docs/TESTING.md#site). To see the page:
 
 ```sh
-node site/aeo-gen.mjs --check
 node site/stage.mjs --out .site
-node site/check.mjs --only static
-node site/aeo-audit.mjs
-```
-
-To preview the staged site locally under the GitHub Pages subpath:
-
-```sh
 node site/serve.mjs --root .site --subpath /open-resumable-chat-stream/
 ```
 
-## Guidelines
+It prints the address. If port 4321 is in use, add `--port <number>`.
 
-- Keep runtime dependencies at zero (`dependencies` must remain empty).
-- Preserve atomic state transitions: protocol, UTF-8, JSON, or callback failures must never advance committed cursors or leak partial state.
-- Keep `stats()` telemetry strictly numeric and payload-free.
-- Keep `package.json#files` limited to `["dist"]` so site and CI tooling never bloat the published package.
-- Add or update regression tests in `test.mjs` for every bug fix or behavior change.
-- Keep pull requests focused and include the verification commands you ran in your PR description.
+## Rules
 
-## License
+- A bug fix starts with a test that fails. Put it into the file for its subject: [which file tests what](docs/TESTING.md#which-file-tests-what). Do not change `test.mjs` and `test-robustness.mjs`.
+- Keep the [invariants](docs/ARCHITECTURE.md#invariants), the defaults and the wire format. New behavior is an option.
+- No runtime dependency, and `files` in `package.json` stays `["dist"]`.
+- Change source, `dist/`, tests, documents and the [changelog](CHANGELOG.md) together. A new public name goes into [docs/API.md](docs/API.md), and a new error code into [docs/LIMITS.md](docs/LIMITS.md). A test checks both.
+- Every JavaScript sample in the documents runs in `test-docs.mjs`.
+- A speed claim needs a command, both versions, and the machine.
+- Use made-up data only.
 
-By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing, you agree that your work is under the [MIT License](LICENSE).

@@ -1,4 +1,5 @@
 import { ChatProtocolError } from "./decoder.js"
+import type { StreamNotice } from "./protocol.js"
 import { createSequenceState } from "./sequence.js"
 
 const UTF8_ENCODER = new TextEncoder()
@@ -134,8 +135,50 @@ function tryDecodeCanonicalStringFrame(line: string, len: number): Frame<unknown
   return cursor === undefined ? { stream, sequence, data } : { stream, sequence, cursor, data }
 }
 
-export type Frame<T> = { stream: string; sequence: number; cursor?: number; data: T }
-export type Cursor = { stream: string; afterSequence: number; cursor?: number }
+export type StreamEnd = "completed" | "failed" | "cancelled"
+
+export type Frame<T> = {
+  stream: string
+  sequence: number
+  cursor?: number
+  /** Identity of the run that numbered this frame. Compared for equality only. */
+  epoch?: string
+  /** Present on the last frame of a stream. */
+  end?: StreamEnd
+  data: T
+}
+export type Cursor = { stream: string; afterSequence: number; cursor?: number; epoch?: string }
+
+/** Any line of the wire: an event, one part of a large event (`data` is JSON text), or a notice. */
+export type RawFrame = Frame<unknown> & { part?: number; parts?: number; notice?: StreamNotice }
+
+const EPOCH_CHAR = new Uint8Array(128)
+for (let c = 48; c <= 57; c++) EPOCH_CHAR[c] = 1 // 0-9
+for (let c = 65; c <= 90; c++) EPOCH_CHAR[c] = 1 // A-Z
+for (let c = 97; c <= 122; c++) EPOCH_CHAR[c] = 1 // a-z
+EPOCH_CHAR[45] = 1 // -
+EPOCH_CHAR[46] = 1 // .
+EPOCH_CHAR[58] = 1 // :
+EPOCH_CHAR[95] = 1 // _
+
+let cachedValidEpoch = ""
+
+export function isEpoch(value: unknown): value is string {
+  if (typeof value !== "string") return false
+  const len = value.length
+  if (len === 0 || len > 64) return false
+  if (value === cachedValidEpoch) return true
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i)
+    if (c >= 128 || EPOCH_CHAR[c] === 0) return false
+  }
+  cachedValidEpoch = len < 13 ? value : JSON.parse(`"${value}"`)
+  return true
+}
+
+export function isStreamEnd(value: unknown): value is StreamEnd {
+  return value === "completed" || value === "failed" || value === "cancelled"
+}
 
 function hasPrototypeEnumerableKeys(): boolean {
   for (const _ in Object.prototype) return true
@@ -339,6 +382,8 @@ function writePrimitiveFrameInto(
   sequence: number,
   cursor: number | undefined,
   data: string | number | boolean | null,
+  epoch?: string,
+  end?: StreamEnd,
 ): number {
   buf.set(prefixBytes, pos)
   pos += prefixBytes.byteLength
@@ -356,6 +401,34 @@ function writePrimitiveFrameInto(
     buf[pos++] = 34
     buf[pos++] = 58
     pos = writeUintAscii(buf, pos, cursor)
+  }
+  if (epoch !== undefined) {
+    // ,"epoch":"
+    buf[pos++] = 44
+    buf[pos++] = 34
+    buf[pos++] = 101
+    buf[pos++] = 112
+    buf[pos++] = 111
+    buf[pos++] = 99
+    buf[pos++] = 104
+    buf[pos++] = 34
+    buf[pos++] = 58
+    buf[pos++] = 34
+    pos = writeAsciiString(buf, pos, epoch)
+    buf[pos++] = 34
+  }
+  if (end !== undefined) {
+    // ,"end":"
+    buf[pos++] = 44
+    buf[pos++] = 34
+    buf[pos++] = 101
+    buf[pos++] = 110
+    buf[pos++] = 100
+    buf[pos++] = 34
+    buf[pos++] = 58
+    buf[pos++] = 34
+    pos = writeAsciiString(buf, pos, end)
+    buf[pos++] = 34
   }
   // ,"data":
   buf[pos++] = 44
@@ -410,11 +483,12 @@ function writePrimitiveFrameInto(
 }
 
 /**
- * Inspect whether `frame` is a plain object with only own enumerable keys
- * `{ stream, sequence, data }` (returns 3) or `{ stream, sequence, cursor, data }` (returns 4),
- * or 0 when fallback to JSON.stringify is required. Never invokes getters.
+ * Inspect whether `frame` is a plain object with only own enumerable keys from
+ * `{ stream, sequence, data, cursor?, epoch?, end? }`. Returns a bitmask with bits
+ * 1=stream, 2=sequence, 4=data, 8=cursor, 16=epoch, 32=end, or 0 when fallback to
+ * JSON.stringify is required. Never invokes getters.
  */
-function inspectPlainFrameShape(frame: object): 0 | 3 | 4 {
+function inspectPlainFrameShape(frame: object): number {
   const proto = Object.getPrototypeOf(frame)
   if (
     (proto !== Object.prototype && proto !== null) ||
@@ -429,6 +503,8 @@ function inspectPlainFrameShape(frame: object): 0 | 3 | 4 {
     else if (k === "sequence") mask |= 2
     else if (k === "data") mask |= 4
     else if (k === "cursor") mask |= 8
+    else if (k === "epoch") mask |= 16
+    else if (k === "end") mask |= 32
     else return 0
   }
   if ((mask & 7) !== 7) return 0
@@ -437,12 +513,14 @@ function inspectPlainFrameShape(frame: object): 0 | 3 | 4 {
       !Object.hasOwn(frame, "stream") ||
       !Object.hasOwn(frame, "sequence") ||
       !Object.hasOwn(frame, "data") ||
-      ((mask & 8) !== 0 && !Object.hasOwn(frame, "cursor"))
+      ((mask & 8) !== 0 && !Object.hasOwn(frame, "cursor")) ||
+      ((mask & 16) !== 0 && !Object.hasOwn(frame, "epoch")) ||
+      ((mask & 32) !== 0 && !Object.hasOwn(frame, "end"))
     ) {
       return 0
     }
   }
-  return (mask & 8) !== 0 ? 4 : 3
+  return mask
 }
 
 function serializePrimitiveFields(
@@ -450,6 +528,8 @@ function serializePrimitiveFields(
   sequence: number,
   cursor: number | undefined,
   data: string | number | boolean | null,
+  epoch?: string,
+  end?: StreamEnd,
 ): string {
   const streamPrefix = getStreamPrefixStr(stream)
   const dataJson =
@@ -466,9 +546,15 @@ function serializePrimitiveFields(
           : data === false
             ? "false"
             : "null"
-  return cursor === undefined
-    ? `${streamPrefix}${sequence},"data":${dataJson}}`
-    : `${streamPrefix}${sequence},"cursor":${cursor},"data":${dataJson}}`
+  if (epoch === undefined && end === undefined) {
+    return cursor === undefined
+      ? `${streamPrefix}${sequence},"data":${dataJson}}`
+      : `${streamPrefix}${sequence},"cursor":${cursor},"data":${dataJson}}`
+  }
+  const curPart = cursor === undefined ? "" : `,"cursor":${cursor}`
+  const epPart = epoch === undefined ? "" : `,"epoch":"${epoch}"`
+  const endPart = end === undefined ? "" : `,"end":"${end}"`
+  return `${streamPrefix}${sequence}${curPart}${epPart}${endPart},"data":${dataJson}}`
 }
 
 function serializeObjectDataEnvelope(
@@ -476,13 +562,26 @@ function serializeObjectDataEnvelope(
   sequence: number,
   cursor: number | undefined,
   data: object,
+  epoch?: string,
+  end?: StreamEnd,
 ): string {
   const prefixLen =
     getStreamPrefixStr(stream).length +
     countPositiveIntDigits(sequence) +
-    (cursor !== undefined ? 10 + countPositiveIntDigits(cursor) : 0)
-  const envelope =
-    cursor === undefined ? { stream, sequence, data } : { stream, sequence, cursor, data }
+    (cursor !== undefined ? 10 + countPositiveIntDigits(cursor) : 0) +
+    (epoch !== undefined ? 11 + epoch.length : 0) +
+    (end !== undefined ? 9 + end.length : 0)
+  let envelope: object
+  if (epoch === undefined && end === undefined) {
+    envelope = cursor === undefined ? { stream, sequence, data } : { stream, sequence, cursor, data }
+  } else {
+    const obj: Record<string, unknown> = { stream, sequence }
+    if (cursor !== undefined) obj.cursor = cursor
+    if (epoch !== undefined) obj.epoch = epoch
+    if (end !== undefined) obj.end = end
+    obj.data = data
+    envelope = obj
+  }
   let json: string
   try {
     json = JSON.stringify(envelope)
@@ -504,8 +603,10 @@ export function serializeValidatedObjectFrame(
   sequence: number,
   cursor: number | undefined,
   data: object,
+  epoch?: string,
+  end?: StreamEnd,
 ): string {
-  return serializeObjectDataEnvelope(stream, sequence, cursor, data)
+  return serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end)
 }
 
 function serializeFallbackFrame(frame: unknown): string {
@@ -516,7 +617,13 @@ function serializeFallbackFrame(frame: unknown): string {
     throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME")
   }
   if (typeof json !== "string") throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME")
-  decodeFrameLine(json)
+  const decoded = decodeFrameLine(json)
+  if (
+    (decoded.epoch !== undefined && !isEpoch(decoded.epoch)) ||
+    (decoded.end !== undefined && !isStreamEnd(decoded.end))
+  ) {
+    throw new ChatProtocolError("Invalid stream frame", "INVALID_FRAME")
+  }
   return json
 }
 
@@ -556,6 +663,49 @@ export function decodeFrameLine(line: string): Frame<unknown> {
   return value
 }
 
+/**
+ * Decode any line of the wire. A line with `data` follows `decodeFrameLine` exactly; an `epoch` or
+ * `end` of another shape is an unknown field and is ignored, as it always was.
+ */
+export function decodeWireLine(line: string): RawFrame {
+  try {
+    const { stream, sequence, cursor, epoch, end, data } = decodeFrameLine(line)
+    return {
+      stream, sequence, data,
+      ...(cursor !== undefined && { cursor }),
+      ...(isEpoch(epoch) && { epoch }),
+      ...(isStreamEnd(end) && { end }),
+    }
+  } catch (error) {
+    if (!(error instanceof ChatProtocolError) || error.code !== "INVALID_FRAME") throw error
+    const value = JSON.parse(line)
+    if (value && typeof value.stream === "string" && value.stream && !Object.hasOwn(value, "data")) {
+      const { stream, sequence, cursor, epoch, end, part, parts, text, notice, reason, requested, earliest, latest } = value
+      const position = (n: unknown, min: number) => Number.isSafeInteger(n) && (n as number) >= min
+      if (position(sequence, 1) && position(part, 1) && position(parts, 2) && part <= parts && typeof text === "string" &&
+          (part === parts || (cursor === undefined && end === undefined)) && (cursor === undefined || position(cursor, 1))) {
+        return {
+          stream, sequence, data: text, part, parts,
+          ...(cursor !== undefined && { cursor }),
+          ...(isEpoch(epoch) && { epoch }),
+          ...(isStreamEnd(end) && { end }),
+        }
+      }
+      if ((notice === "expired" || notice === "refused") && [requested, earliest, latest].every(n => position(n, 0))) {
+        return {
+          stream, sequence: 0, data: undefined,
+          notice: {
+            kind: notice, requested, earliest, latest,
+            ...((reason === "evicted" || reason === "ahead" || reason === "epoch") && { reason }),
+            ...(isEpoch(epoch) && { epoch }),
+          },
+        }
+      }
+    }
+    throw error
+  }
+}
+
 export function isBlankLine(line: string): boolean {
   const len = line.length
   if (len === 0) return true
@@ -571,13 +721,18 @@ export function checkpointCursor(initial: Cursor): Cursor {
     typeof initial.stream !== "string" ||
     !initial.stream ||
     !Number.isSafeInteger(initial.afterSequence) ||
-    initial.afterSequence < 0
+    initial.afterSequence < 0 ||
+    (initial.epoch !== undefined && !isEpoch(initial.epoch))
   ) {
     throw new ChatProtocolError("Invalid cursor", "INVALID_CURSOR")
   }
-  const { stream, afterSequence, cursor } = initial
+  const { stream, afterSequence, cursor, epoch } = initial
   createSequenceState({ lastSequence: afterSequence, lastCursor: cursor })
-  return cursor === undefined ? { stream, afterSequence } : { stream, afterSequence, cursor }
+  return {
+    stream, afterSequence,
+    ...(cursor !== undefined && { cursor }),
+    ...(epoch !== undefined && { epoch }),
+  }
 }
 
 export function serializeFrameLine<T>(frame: Frame<T>): string {
@@ -589,7 +744,9 @@ export function serializeFrameLine<T>(frame: Frame<T>): string {
     // Read each property exactly once so mutating getters cannot bypass validation.
     const stream = frame.stream
     const sequence = frame.sequence
-    const cursor = shape === 4 ? frame.cursor : undefined
+    const cursor = (shape & 8) !== 0 ? frame.cursor : undefined
+    const epoch = (shape & 16) !== 0 ? frame.epoch : undefined
+    const end = (shape & 32) !== 0 ? frame.end : undefined
     const data = frame.data
 
     if (
@@ -598,6 +755,8 @@ export function serializeFrameLine<T>(frame: Frame<T>): string {
       !Number.isSafeInteger(sequence) ||
       sequence < 1 ||
       (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) ||
+      (epoch !== undefined && !isEpoch(epoch)) ||
+      (end !== undefined && !isStreamEnd(end)) ||
       data === undefined ||
       typeof data === "function" ||
       typeof data === "symbol" ||
@@ -612,11 +771,13 @@ export function serializeFrameLine<T>(frame: Frame<T>): string {
         sequence,
         cursor,
         data as string | number | boolean | null,
+        epoch,
+        end,
       )
     }
 
     // Object data may define toJSON(key) expecting key === "data".
-    return serializeObjectDataEnvelope(stream, sequence, cursor, data)
+    return serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end)
   }
 
   return serializeFallbackFrame(frame)
@@ -652,13 +813,16 @@ export function encodeValidatedPrimitiveFrame(
   sequence: number,
   cursor: number | undefined,
   data: string | number | boolean | null,
+  epoch?: string,
+  end?: StreamEnd,
 ): Uint8Array {
   if (
     stream.length <= DIRECT_STRING_MAX_CHARS &&
     (typeof data !== "string" || data.length <= DIRECT_STRING_MAX_CHARS)
   ) {
     const prefixBytes = getStreamPrefixBytes(stream)
-    const worst = prefixBytes.byteLength + 64 + (typeof data === "string" ? data.length * 6 : 32)
+    const extra = (epoch !== undefined ? 11 + epoch.length : 0) + (end !== undefined ? 9 + end.length : 0)
+    const worst = prefixBytes.byteLength + 64 + extra + (typeof data === "string" ? data.length * 6 : 32)
     if (worst <= ENCODE_SCRATCH.byteLength) {
       const pos = writePrimitiveFrameInto(
         ENCODE_SCRATCH,
@@ -667,11 +831,13 @@ export function encodeValidatedPrimitiveFrame(
         sequence,
         cursor,
         data,
+        epoch,
+        end,
       )
       return ENCODE_SCRATCH.slice(0, pos)
     }
   }
-  return encodeLineUtf8(serializePrimitiveFields(stream, sequence, cursor, data))
+  return encodeLineUtf8(serializePrimitiveFields(stream, sequence, cursor, data, epoch, end))
 }
 
 export function encode<T>(frame: Frame<T>): Uint8Array {
@@ -683,7 +849,9 @@ export function encode<T>(frame: Frame<T>): Uint8Array {
     // Read each property exactly once so mutating getters cannot bypass validation.
     const stream = frame.stream
     const sequence = frame.sequence
-    const cursor = shape === 4 ? frame.cursor : undefined
+    const cursor = (shape & 8) !== 0 ? frame.cursor : undefined
+    const epoch = (shape & 16) !== 0 ? frame.epoch : undefined
+    const end = (shape & 32) !== 0 ? frame.end : undefined
     const data = frame.data
 
     if (
@@ -692,6 +860,8 @@ export function encode<T>(frame: Frame<T>): Uint8Array {
       !Number.isSafeInteger(sequence) ||
       sequence < 1 ||
       (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) ||
+      (epoch !== undefined && !isEpoch(epoch)) ||
+      (end !== undefined && !isStreamEnd(end)) ||
       data === undefined ||
       typeof data === "function" ||
       typeof data === "symbol" ||
@@ -706,10 +876,12 @@ export function encode<T>(frame: Frame<T>): Uint8Array {
         sequence,
         cursor,
         data as string | number | boolean | null,
+        epoch,
+        end,
       )
     }
 
-    return encodeLineUtf8(serializeObjectDataEnvelope(stream, sequence, cursor, data))
+    return encodeLineUtf8(serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end))
   }
 
   return encodeLineUtf8(serializeFallbackFrame(frame))
@@ -775,7 +947,9 @@ export function encodeBatch<T>(frames: Iterable<Frame<T>>): Uint8Array {
     if (shape !== 0) {
       const stream = frame.stream
       const sequence = frame.sequence
-      const cursor = shape === 4 ? frame.cursor : undefined
+      const cursor = (shape & 8) !== 0 ? frame.cursor : undefined
+      const epoch = (shape & 16) !== 0 ? frame.epoch : undefined
+      const end = (shape & 32) !== 0 ? frame.end : undefined
       const data = frame.data
 
       if (
@@ -784,6 +958,8 @@ export function encodeBatch<T>(frames: Iterable<Frame<T>>): Uint8Array {
         !Number.isSafeInteger(sequence) ||
         sequence < 1 ||
         (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 1)) ||
+        (epoch !== undefined && !isEpoch(epoch)) ||
+        (end !== undefined && !isStreamEnd(end)) ||
         data === undefined ||
         typeof data === "function" ||
         typeof data === "symbol" ||
@@ -798,8 +974,11 @@ export function encodeBatch<T>(frames: Iterable<Frame<T>>): Uint8Array {
           (typeof data !== "string" || data.length <= DIRECT_STRING_MAX_CHARS)
         ) {
           const prefixBytes = getStreamPrefixBytes(stream)
+          const extra =
+            (epoch !== undefined ? 11 + epoch.length : 0) +
+            (end !== undefined ? 9 + end.length : 0)
           const worst =
-            prefixBytes.byteLength + 64 + (typeof data === "string" ? data.length * 6 : 32)
+            prefixBytes.byteLength + 64 + extra + (typeof data === "string" ? data.length * 6 : 32)
           ensureCapacity(worst)
           pos = writePrimitiveFrameInto(
             buf,
@@ -808,6 +987,8 @@ export function encodeBatch<T>(frames: Iterable<Frame<T>>): Uint8Array {
             sequence,
             cursor,
             data as string | number | boolean | null,
+            epoch,
+            end,
           )
           return
         }
@@ -817,12 +998,14 @@ export function encodeBatch<T>(frames: Iterable<Frame<T>>): Uint8Array {
             sequence,
             cursor,
             data as string | number | boolean | null,
+            epoch,
+            end,
           ),
         )
         return
       }
 
-      writeJsonLine(serializeObjectDataEnvelope(stream, sequence, cursor, data))
+      writeJsonLine(serializeObjectDataEnvelope(stream, sequence, cursor, data, epoch, end))
       return
     }
 

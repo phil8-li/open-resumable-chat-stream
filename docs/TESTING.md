@@ -1,30 +1,69 @@
-# Verification
+# Testing
 
-Use Node 24 and npm from the repository root. The package targets Node 22+; CI uses Node 24.
+You need Node.js 22 or newer and npm. The only development dependency is TypeScript.
 
 ```sh
 npm ci
-npm run build && npm run typecheck && npm test
-node example.mjs
-node examples/browser-readable-stream.mjs
-node examples/node-async-consumer.mjs
-npm run stress
-node bench.mjs
-npm pack --dry-run && sh test-pack.sh
-node site/aeo-gen.mjs --check
-git diff --exit-code -- dist
+npm run typecheck
+npm test
+npm run test:integration
 ```
 
-- **Unit & robustness tests (`npm test`, 77 tests)**:
-  - [test.mjs](../test.mjs) (41 tests) covers ordered replay, protocol error types and unchanged state, partial UTF-8, per-line BOM stripping parity, shared decoder recovery and batch fallback, opt-in pending byte budgets, `encode` mutating-getter / boundary-integer / 65,536-BMP-code-unit / prototype-pollution / standalone-buffer invariants, `encodeBatch` byte parity, `checkNextSequence`, canonical wire fast-path rejection, early iteration exit and buffer release, crash before ack, abort while waiting for bytes or reconnect backoff, `.throw()` consumer-error isolation in `readResumableFrames`, `maxQueuedFrames` and `maxQueuedBytes` backpressure, payload-free `stats()` telemetry, `readResumableFrames` reconnect recovery (unit and live loopback HTTP), `createReplayBuffer` reentrancy guard, primitive fast-path JSON parity, chunked `>64 KiB` replay, mutation isolation, exact cursor recovery and 50,000-frame ring-buffer eviction, `createStreamMultiplexer` callback reentrancy/close checks, stream isolation and 100-stream × 1,000-frame partial-reconnect stress, and a 200,000-frame random-split reconnect stress test.
-  - [test-robustness.mjs](../test-robustness.mjs) (36 tests) covers deterministic `createMemoryTransport` splits (`1byte`, `mid-utf8`, `random`, `fixed`), blank lines, duplicates, one-shot faults (`out-of-order`, `drop`, `stale-cursor`, `oversized`, `invalid-utf8`, `malformed-json`, `disconnect`), `ReplayWindowExpiredError` lower and future boundaries, `createReplayBuffer.replayOrThrow`, default 1,024-frame + dual frame/byte caps, caught-up vs gap distinction, end-to-end snapshot-recovery deduplication (including overlap + concurrent eviction races), `classifyStreamError` / `isRecoverableStreamError` / `isResyncRequiredError`, durable-ack-only cursor advancement, `backpressure: "wait"` frame and byte gating, immediate `QUEUE_BYTE_LIMIT` rejection for oversized frames (`> maxQueuedBytes`) without stalling when `queuedFrames > 0`, exact `maxQueuedBytes` boundary waiting, high-water diagnostics, abort/return/throw wakeup (with and without `AbortSignal`), single-listener abort hoisting, payload-free diagnostic assertions, multiplexer recovery after recoverable `QUEUE_FRAME_LIMIT`/`QUEUE_BYTE_LIMIT`/`PENDING_BYTE_LIMIT`/`PENDING_CHUNK_LIMIT`/`STREAM_LIMIT`/`UNKNOWN_STREAM` errors, terminal wire-error & abort decoder-byte cleanup, independent per-stream multiplexer cancellation (`cancel`, per-stream `AbortSignal`, bounded FIFO tombstones, and undelivered-frame `ack()` protection), and the `answers` integration contract (NDJSON UTF-8 markdown deltas & GenUI surface events across reconnects).
-- **Platform-decoupled examples**:
-  - [examples/browser-readable-stream.mjs](../examples/browser-readable-stream.mjs) runs purely on Web Standards (`ReadableStream`, `TextEncoder`, `AbortController`, zero `node:*` imports / zero `Buffer`).
-  - [examples/node-async-consumer.mjs](../examples/node-async-consumer.mjs) exercises slow atomic temp-file+rename disk checkpoints, reconnect recovery, `replayOrThrow` resync handling, fatal protocol rejection, and mid-write cancellation + resume.
-- **Standalone stress, 1M-frame & 100ms RTT suites (`npm run stress`, `node --expose-gc stress.mjs --challenge`)**:
-  - [stress.mjs](../stress.mjs) runs outside CI to exercise 100,000 fixed-seed frames across 100 concurrent logical streams with 1,000 total interruptions (10 per stream), real 100 ms slow-consumer persistence under `backpressure: "wait"`, multi-stream independent cancellation, out-of-window replay eviction (`ReplayWindowExpiredError`), strict bound checks (`bufferedBytes`, `queuedFrames`, `queuedBytes`), isolated protocol vs wait timings, and raw-byte multi-connection minimal failure reproducer capture & replay (`--emit-repro`). With `--challenge`, it additionally runs the 1,000,000-frame full stress load (dual frame/byte caps, slow consumers, oversized frame rejections, expired-cursor resync), 100 concurrent resumable streams × 10,000 frames (1,000,000 frames / 10,000 total reconnects, 100 per stream), and the loopback HTTP 100 ms RTT 100-frame backlog catch-up benchmark (single-window 100 ms delay and 3×100 ms server-paced chunk delivery).
-- **Alternating benchmarks & identical-event-log parity (`bench-compare.mjs`, `bench.mjs`)**:
-  - [bench-compare.mjs](../bench-compare.mjs) spawns isolated per-group child processes (`--expose-gc`) in ABBA counterbalanced alternating order against a baseline checkout (`--baseline <dir> --candidate <dir> --runs 11 --warmup 2`), reporting warmup, sample size, median, P95, throughput, peak heap, peak ArrayBuffers, RSS, `dist/` & `.tgz` artifact sizes, and running an identical multi-fault event-log parity suite.
-  - [bench.mjs](../bench.mjs) provides a quick local smoke benchmark. Timing and memory are observations, not hard CI thresholds.
-- **Archive verification (`sh test-pack.sh`)**:
-  - [test-pack.sh](../test-pack.sh) builds the real tarball, installs it offline in a new temporary directory, runs `example.mjs` by package name, typechecks installed `.`, `/decoder`, `/sequence`, `/replay`, `/multiplexer`, and `/transport` declarations with `--strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess --module nodenext`, and executes runtime checks across all exports. CI also checks tracked `dist` for drift.
+## Commands
+
+| Command | What it does | Time |
+| --- | --- | --- |
+| `npm run test:smoke` | `test.mjs` alone: decoder, readers, log, multiplexer as in 0.1.0 | 5 to 60 s |
+| `npm test`, `npm run test:regression` | builds, then every `test*.mjs` | 2 to 4 min |
+| `npm run test:integration` | five examples, then the packed archive in an empty project: strict types, every entry point, size limit | 30 s to 4 min |
+| `npm run test:compatibility` | wire lines and cursors of 0.1.0 | 5 to 60 s |
+| `npm run test:performance` | `bench.mjs` and `bench-isolation.mjs`. It prints numbers and has no limit. | 10 to 40 s |
+| `npm run stress`, `npm run test:stress` | 100,000 events, 100 streams, 1,000 breaks, a slow consumer, limits of the log | 5 to 30 s |
+| `npm run test:soak` | the same, then 1 million events, 10,000 reconnects, 100 ms of added delay, and connections of 100,000 events without a break through the sender, `fetchFrames`, SSE and a session | 1 to 4 min |
+
+The times are from a very busy development machine. A free one is faster. `test:soak` is a long stress run and not hours of real time. How the real soak runs went is in [PERFORMANCE.md](PERFORMANCE.md#memory).
+
+More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test test-tasks.mjs`. Each seed is another schedule of breaks, restarts and evictions, and the same seed gives the same schedule.
+
+## Which file tests what
+
+| File | Subject | Method |
+| --- | --- | --- |
+| [test.mjs](../test.mjs), [test-robustness.mjs](../test-robustness.mjs) | Everything that 0.1.0 promised | Unit tests, cuts at each byte, live HTTP. **Do not edit them:** they prove compatibility. |
+| [test-wire.mjs](../test-wire.mjs) | Scanner, encoder, events, adapters | The new scanner against a frozen copy of the old decoder: every cut of a corpus and 20,000 random changes |
+| [test-log.mjs](../test-log.mjs) | Log, parts, `restore`, sender | 50,000 random operations against a plain array |
+| [test-recovery.mjs](../test-recovery.mjs) | Receive rules, readers, retry, `consumeDurable` | Virtual clock for outages. 100 real `SIGKILL` at four points. |
+| [test-mux.mjs](../test-mux.mjs) | Multiplexer and session | 3,000 random schedules of 20 streams against a model. Compiles a strict consumer of 0.1.0. |
+| [test-tasks.mjs](../test-tasks.mjs) | All parts together | The state of each client must equal the state of the server |
+| [test-docs.mjs](../test-docs.mjs) | This documentation | Runs every JavaScript sample. Every public name and error code must be described, and every link must work. |
+
+A test name that begins with a letter and a number, for example `R04`, belongs to a defect that was found before 0.2.0.
+
+[stress.mjs](../stress.mjs) writes a small case with raw bytes when it fails: `node stress.mjs --emit-repro repro.json`.
+
+## Budgets
+
+| Budget | Limit | Check |
+| --- | --- | --- |
+| Runtime dependencies | 0 | `test-pack.sh` |
+| `dist/`, each file with gzip | 99,496 bytes (the measured size plus 3 %) | `test-pack.sh` |
+| Bytes in front of a ready chat event, next to a 5.8 MB value | 65,536 | `test-log.mjs` |
+| Memory of an acknowledged event after a small collection | 100 bytes | `test-mux.mjs` |
+| Memory that an adapter keeps for each chunk that it gave away | 100 bytes | `test-wire.mjs` |
+| CPU time of an event | not slower than the version before, in the same process or in turn | `bench-compare.mjs`, by hand |
+
+If a needed change passes a size limit, measure again and change the number in the same commit, with the reason.
+
+The goal for the archive was 70 kB. It has 39 files and about 93 kB, and nothing was removed to reach the goal.
+
+## Site
+
+```sh
+node site/aeo-gen.mjs --check
+node site/stage.mjs --out .site
+node site/check.mjs --only static
+node site/aeo-audit.mjs
+node site/set-install-pin.mjs --check
+```
+
+`site/entity.json` has the facts. `node site/aeo-gen.mjs` writes the other text files and the numbers on the page.

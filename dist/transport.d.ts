@@ -2,7 +2,8 @@ import { type Cursor, type Frame } from "./wire.js";
 export type MemoryTransportFault = {
     stream: string;
     sequence: number;
-    type: "disconnect" | "duplicate" | "out-of-order" | "drop" | "stale-cursor" | "oversized" | "invalid-utf8" | "malformed-json";
+    /** "silence" sends nothing more and stays open. "close" ends the input cleanly before this frame. */
+    type: "disconnect" | "duplicate" | "out-of-order" | "drop" | "stale-cursor" | "oversized" | "invalid-utf8" | "malformed-json" | "silence" | "close";
     /** Cut position for a disconnect, or minimum line size for an oversized frame. */
     bytes?: number;
 };
@@ -20,6 +21,8 @@ export type MemoryTransportOptions<T> = {
     replayWindowFrames?: number;
     /** One-shot faults in occurrence order. Multiple disconnects at a sequence are allowed. */
     faults?: Iterable<MemoryTransportFault>;
+    /** Identity of this run. It goes on every frame, and a cursor from another run is refused. */
+    epoch?: string;
     /** Simulated delay per emitted chunk, measured independently in stats(). */
     networkDelayMs?: number;
 };

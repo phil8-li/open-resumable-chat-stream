@@ -8,6 +8,7 @@ export type SequenceState = {
 export declare class IncompleteChatStreamError extends ChatProtocolError {
     constructor(message?: string);
 }
+export type ReplayExpiryReason = "evicted" | "ahead" | "epoch";
 /** The server can no longer replay from this checkpoint. Obtain a fresh snapshot. */
 export declare class ReplayWindowExpiredError extends IncompleteChatStreamError {
     readonly code: "REPLAY_WINDOW_EXPIRED";
@@ -16,13 +17,26 @@ export declare class ReplayWindowExpiredError extends IncompleteChatStreamError 
     readonly requestedAfterSequence: number;
     readonly earliestSequence: number;
     readonly latestSequence: number;
+    /** Why the history is unavailable. "epoch" means that the cursor belongs to another run. */
+    readonly reason?: ReplayExpiryReason;
+    /** Epoch of the log that answered, when it has one. */
+    readonly epoch?: string;
     constructor(info: {
         stream: string;
         requestedAfterSequence: number;
         earliestSequence: number;
         latestSequence: number;
         message?: string;
+        reason?: ReplayExpiryReason;
+        epoch?: string;
     });
+}
+export type StreamInterruptedCode = "CONNECT_TIMEOUT" | "HTTP_STATUS" | "IDLE_TIMEOUT" | "STREAM_INCOMPLETE";
+/** The connection ended early. Not a protocol error, so readers classify it as recoverable. */
+export declare class StreamInterruptedError extends Error {
+    readonly code: StreamInterruptedCode;
+    readonly retryAfterMs?: number | undefined;
+    constructor(message: string, code: StreamInterruptedCode, retryAfterMs?: number | undefined);
 }
 export type StreamErrorKind = "recoverable" | "resync_required" | "protocol" | "aborted";
 export type StreamErrorClassification = {

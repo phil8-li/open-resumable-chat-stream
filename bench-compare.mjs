@@ -71,8 +71,8 @@ function sha256Hex(bytes) {
 }
 
 function getMaxRssMiB() {
-  const raw = process.resourceUsage().maxRSS
-  return process.platform === "darwin" ? raw / MIB : raw / 1024
+  // Node reports kilobytes on every platform, macOS included.
+  return process.resourceUsage().maxRSS / 1024
 }
 
 function maybeGc() {

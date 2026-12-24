@@ -9,6 +9,31 @@ cd "$tmp"
 printf '%s\n' '{"private":true,"type":"module"}' > package.json
 npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
 node example.mjs
+
+# Size guard: the measured size of the compiled files plus 3 %. Raise it only together with the reason.
+node - <<'JS'
+const { readFileSync, readdirSync } = require('node:fs')
+const { gzipSync } = require('node:zlib')
+const root = 'node_modules/@phil8-li/open-resumable-chat-stream'
+const manifest = JSON.parse(readFileSync(`${root}/package.json`, 'utf8'))
+if (Object.keys(manifest.dependencies ?? {}).length > 0) throw Error('runtime dependencies')
+if (readdirSync('node_modules/@phil8-li').length !== 1 || readdirSync('node_modules').some(name => !name.startsWith('.') && name !== '@phil8-li')) {
+  throw Error('installed more than the package')
+}
+let bytes = 0
+for (const name of readdirSync(`${root}/dist`)) bytes += gzipSync(readFileSync(`${root}/dist/${name}`), { level: 9 }).length
+console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 99496)`)
+if (bytes > 99496) throw Error(`compiled files grew to ${bytes} compressed bytes`)
+JS
+cat > private.mjs <<'JS'
+for (const name of ['scanner', 'lane', 'parts', 'wire', 'protocol']) {
+  await import(`@phil8-li/open-resumable-chat-stream/${name}`).then(
+    () => { throw Error(`${name} is importable`) },
+    error => { if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error },
+  )
+}
+JS
+node private.mjs
 cat > consumer.mts <<'TS'
 import {
   ChatNdjsonDecoder, ChatProtocolError, applySequence, checkNextSequence, createSequenceState,
@@ -118,5 +143,70 @@ try {
   if (!(err instanceof ChatProtocolError) || err.code !== 'FRAME_BYTE_LIMIT') throw Error('code')
 }
 TS
-"$root/node_modules/.bin/tsc" --noEmit --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess --target es2022 --module nodenext consumer.mts
+cat > tasks.mts <<'TS'
+// A long task from log to stored state, with every entry point added after the first release.
+import * as root from '@phil8-li/open-resumable-chat-stream'
+import {
+  createReplayBuffer, readResumableFrames, type Checkpoint, type CheckpointStore, type FrameReader,
+  type StreamEvent, type UnknownEvent,
+} from '@phil8-li/open-resumable-chat-stream'
+import { consumeDurable } from '@phil8-li/open-resumable-chat-stream/durable'
+import { createStreamSession } from '@phil8-li/open-resumable-chat-stream/session'
+import { createFairSender, parseStreamRequest } from '@phil8-li/open-resumable-chat-stream/sender'
+import { isKnownEvent, parseEvent } from '@phil8-li/open-resumable-chat-stream/events'
+import {
+  fetchFrames, fromFrames, fromMessages, fromReadableStream, fromSse, toSse,
+} from '@phil8-li/open-resumable-chat-stream/adapters'
+
+const subpaths = {
+  consumeDurable, createStreamSession, createFairSender, parseStreamRequest, isKnownEvent, parseEvent,
+  fetchFrames, fromFrames, fromMessages, fromReadableStream, fromSse, toSse,
+}
+for (const [name, value] of Object.entries(subpaths)) {
+  if (typeof value !== 'function' || Reflect.get(root, name) !== value) throw Error(name)
+}
+
+const log = createReplayBuffer<StreamEvent>({ stream: 'task', epoch: 'run-1', maxFrameBytes: 1024 })
+log.append({ type: 'progress', id: 'p', done: 1, total: 2 })
+log.append({ type: 'result.partial', id: 'r', value: 'x'.repeat(5000) })
+log.end({ type: 'result.final', id: 'r', value: 'done' })
+
+const session = createStreamSession<StreamEvent | UnknownEvent>({
+  connect(requests, signal) {
+    const sender = createFairSender({ resolve: name => (name === 'task' ? log : undefined), signal })
+    for (const request of requests) sender.request(parseStreamRequest(JSON.parse(JSON.stringify(request))))
+    return { source: sender, send: request => sender.request(request) }
+  },
+  parse: parseEvent,
+  retry: root.createRetry(),
+})
+const types: string[] = []
+for await (const { frame, cursor, ack } of session.open({ stream: 'task', afterSequence: 0 }, { priority: 'interactive' })) {
+  if (!isKnownEvent(frame.data)) throw Error('event')
+  types.push(frame.data.type)
+  if (ack().afterSequence !== cursor.afterSequence) throw Error('cursor')
+}
+session.close()
+if (types.join() !== 'progress,result.partial,result.final') throw Error(types.join())
+
+let saved: Checkpoint<number> | undefined
+const store: CheckpointStore<number> = { load: async () => saved, save: async (_, checkpoint) => { saved = checkpoint } }
+const connect = fetchFrames({
+  request: cursor => ({ url: `https://example.test/task?after=${cursor.afterSequence}` }),
+  fetch: async input => {
+    const after = Number(new URL(String(input)).searchParams.get('after'))
+    return new Response(log.page(after).bytes as Uint8Array<ArrayBuffer>, { headers: { 'content-type': 'application/x-ndjson' } })
+  },
+})
+const done = await consumeDurable({ stream: 'task', connect, store, parse: parseEvent, initial: () => 0, apply: n => n + 1, ...root.longRunning() })
+if (done.state !== 3 || done.end !== 'completed' || saved?.cursor.epoch !== 'run-1') throw Error('durable')
+
+const reader: FrameReader<StreamEvent | UnknownEvent> = readResumableFrames(connect, {
+  cursor: saved.cursor, parse: parseEvent, ...root.longRunning(),
+})
+for await (const _ of reader) throw Error('a finished stream repeated an event')
+if (reader.ended() !== 'completed') throw Error('ended')
+TS
+"$root/node_modules/.bin/tsc" --noEmit --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess --target es2022 --module nodenext consumer.mts tasks.mts
 node --experimental-strip-types consumer.mts
+node --experimental-strip-types tasks.mts

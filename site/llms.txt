@@ -1,30 +1,31 @@
 # Open Resumable Chat Stream
 
-> Dependency-free MIT TypeScript NDJSON chat stream reader with split UTF-8 decoding, atomic cursor checkpoints, O(1) replay buffer, gap detection, and N-stream multiplexing.
+> Dependency-free MIT TypeScript library that carries the events of long AI tasks over any byte stream, continues after every break, and shares one connection between many tasks.
 
-- Package: `@phil8-li/open-resumable-chat-stream` (v0.1.0, MIT)
+- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.0, MIT)
 - Author: Haoyang (Phil) Li (phil8-li)
 - Website: https://phil8-li.github.io/open-resumable-chat-stream/
 - Repository: https://github.com/phil8-li/open-resumable-chat-stream
 
 ## Core documentation
 
-- [Markdown mirror of landing page](https://phil8-li.github.io/open-resumable-chat-stream/index.md): Concise overview, verified measurements, API entry points, and wire error contract.
-- [Agent setup runbook](https://phil8-li.github.io/open-resumable-chat-stream/setup.md): Prerequisites, install commands, verification commands, minimal integration code, and error handling checklist.
-- [Comparison and FAQ](https://phil8-li.github.io/open-resumable-chat-stream/compare/index.md): Comparison against browser EventSource (SSE), custom WebSockets, and AI SDK stacks plus technical FAQ.
+- [Setup for agents](https://phil8-li.github.io/open-resumable-chat-stream/setup.md): install, a client, a server, and five rules
+- [Overview](https://phil8-li.github.io/open-resumable-chat-stream/index.md): facts, measurements, entry points, errors
+- [Comparison and questions](https://phil8-li.github.io/open-resumable-chat-stream/compare/index.md): EventSource, WebSockets and SDKs
 
-## Verified repository facts
+## Facts
 
 - Runtime dependencies: 0
-- Tests: 77/77 passing (`npm test`)
-- Subpath exports: 6 (`.`, `/decoder`, `/sequence`, `/replay`, `/multiplexer`) exposing 22 runtime symbols
-- Tarball size: 34.7 kB (17 files)
-- Throughput (Node 24 in-memory fixture): 4.24M frames/s (5.79M frames/s in bench.mjs) decoder (16 KiB chunks), 1.66M frames/s (+55.6% throughput, -6.6% peak heap; 100 streams x 1,000 frames)
+- Tests: 227 (`npm test`)
+- Entry points: 11 (`.`, `/durable`, `/session`, `/multiplexer`, `/replay`, `/sender`, `/adapters`, `/events`, `/decoder`, `/sequence`, `/transport`), 38 runtime names
+- Archive: 93 kB, 39 files
+- Isolation: 100 % of the events of 98 working streams arrive while one consumer is stopped, and the stopped stream loses 0 of 1,000. A chat event that is ready waits for at most 41,749 bytes behind a 5.8 MB result (node bench-isolation.mjs)
 
-## Repository source docs
+## Repository
 
-- [README](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/README.md)
-- [Architecture](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/ARCHITECTURE.md)
-- [Requirements](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/REQUIREMENTS.md)
-- [Testing](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/TESTING.md)
-- [Contributing](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/CONTRIBUTING.md)
+- [README with a quick start](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/README.md)
+- [API](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/API.md)
+- [Recovery](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/RECOVERY.md), [many streams](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/MULTIPLEXING.md), [server](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/SERVER.md), [transports](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/TRANSPORTS.md), [events](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/EVENTS.md)
+- [Limits and errors](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/LIMITS.md), [troubleshooting](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/TROUBLESHOOTING.md)
+- [Migration](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/MIGRATION.md), [compatibility](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/COMPATIBILITY.md), [performance](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/PERFORMANCE.md)
+- [Architecture](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/ARCHITECTURE.md), [guide for agents that change the code](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/AGENTS.md)

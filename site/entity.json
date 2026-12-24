@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedDate": "2026-12-23",
+  "updatedDate": "2026-12-24",
   "name": "Open Resumable Chat Stream",
   "packageName": "@phil8-li/open-resumable-chat-stream",
   "siteName": "Open Resumable Chat Stream",
@@ -9,156 +9,196 @@
   "ogImage": "https://phil8-li.github.io/open-resumable-chat-stream/og.jpg",
   "title": "Open Resumable Chat Stream — Dependency-free NDJSON resume reader",
   "description": "Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
-  "githubDescription": "Dependency-free MIT TypeScript NDJSON chat stream reader with split UTF-8 decoding, atomic cursor checkpoints, O(1) replay buffer, gap detection, and N-stream multiplexing.",
-  "disambiguatingDescription": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON chat streams after disconnects. Ships six entry points (root, /decoder, /sequence, /replay, /multiplexer, /transport) with strict split UTF-8 decoding, duplicate suppression, gap and replay-window expiry checks, opt-in pull-based backpressure and payload-free diagnostics, bounded O(1) replay buffers, and N-stream demultiplexing with isolated cancellation while keeping transport, auth, and durable storage in the host.",
+  "githubDescription": "Dependency-free MIT TypeScript library that carries the events of long AI tasks over any byte stream, continues after every break, and shares one connection between many tasks.",
+  "disambiguatingDescription": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.",
   "applicationCategory": "DeveloperApplication",
   "applicationSubCategory": "Streaming protocol library",
   "operatingSystem": "Web, Node.js",
   "softwareRequirements": "Node.js 22+ or ES-module browser",
-  "softwareVersion": "0.1.0",
-  "programmingLanguage": ["TypeScript", "JavaScript"],
-  "runtimePlatform": ["Node.js 22+", "Web browser"],
+  "softwareVersion": "0.2.0",
+  "programmingLanguage": [
+    "TypeScript",
+    "JavaScript"
+  ],
+  "runtimePlatform": [
+    "Node.js 22+",
+    "Web browser"
+  ],
   "license": "https://opensource.org/licenses/MIT",
   "licenseName": "MIT",
   "codeRepository": "https://github.com/phil8-li/open-resumable-chat-stream",
   "issuesUrl": "https://github.com/phil8-li/open-resumable-chat-stream/issues",
-  "installCommand": "npm install github:phil8-li/open-resumable-chat-stream",
+  "installCommand": "npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/cd1dc5c66693121e3b54d7a0cf0b310e0d9cbaac",
   "owner": {
     "type": "Person",
     "name": "Haoyang (Phil) Li",
     "alternateName": "phil8-li",
     "url": "https://github.com/phil8-li",
-    "sameAs": ["https://github.com/phil8-li"]
+    "sameAs": [
+      "https://github.com/phil8-li"
+    ]
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 77,
-    "entryPoints": 6,
-    "runtimeExports": 22,
-    "packedFiles": 17,
-    "packedSizeKb": 34.7,
+    "tests": 227,
+    "entryPoints": 11,
+    "runtimeExports": 38,
+    "packedFiles": 39,
+    "packedSizeKb": 93,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,
     "defaultMaxQueuedFramesPerStream": 64
   },
   "benchmarks": {
-    "environment": "Linux x86_64, Node v24.23.0 isolated ABBA alternating suite (bench-compare.mjs, n=11, warmup=2)",
-    "decoder16kFps": "4.24M frames/s (5.79M frames/s in bench.mjs)",
-    "decoderRandomSplitFps": "1.74M frames/s",
-    "reader16kFps": "1.59M frames/s (+24.4% vs c199ba8e)",
-    "encodeBatchFps": "2.43M frames/s (+189.2% throughput, -34.0% peak heap vs c199ba8e)",
-    "mux100StreamsFps": "1.66M frames/s (+55.6% throughput, -6.6% peak heap; 100 streams x 1,000 frames)",
-    "reconnect10kMs": "49.6 ms (+26.1% vs c199ba8e; 42.8 ms with encodeBatch, 18 forced reconnects)"
+    "environment": "development machine, Apple M5 Pro, Node.js 24.24, under load from other work; 0.1.0 (4d01e6e) against 0.2.0 (e3b549d)",
+    "isolation": "100 % of the events of 98 working streams arrive while one consumer is stopped, and the stopped stream loses 0 of 1,000. A chat event that is ready waits for at most 41,749 bytes behind a 5.8 MB result (node bench-isolation.mjs)",
+    "multiplexerCpu": "0.68 of the CPU time of 0.1.0 for short text and 0.80 to 0.85 for objects, 100 streams",
+    "readerCpu": "0.64 of the CPU time of 0.1.0 for readFrames with short text",
+    "replayStorm": "27 ms of CPU time instead of 669 ms when 1,000 clients reconnect and each reads 1,024 events",
+    "soak": "30 real minutes, 100 streams over loopback HTTP, 2,441,000 events, 0 missing, 0 repeated"
   },
   "entryPoints": [
     {
       "path": "@phil8-li/open-resumable-chat-stream",
-      "exports": "encode, encodeBatch, reader, readFrames, readResumableFrames + all subpath re-exports (22 runtime symbols)",
-      "role": "Direct UTF-8 wire encoder, flat abortable sync/async stream readers, opt-in wait-mode backpressure, payload-free diagnostics & stats()"
+      "exports": "encode, encodeBatch, reader, readFrames, readResumableFrames, createRetry, longRunning, and everything below",
+      "role": "Readers, retry policy and encoders"
     },
     {
-      "path": "@phil8-li/open-resumable-chat-stream/decoder",
-      "exports": "ChatNdjsonDecoder, ChatProtocolError, CHAT_STREAM_MAX_FRAME_BYTES",
-      "role": "Bounded strict UTF-8 NDJSON decoder with zero-copy fast path, optimistic batch decoding, pushEach/nextLine, and stable ChatErrorCode values"
+      "path": "@phil8-li/open-resumable-chat-stream/durable",
+      "exports": "consumeDurable",
+      "role": "Follows one stream and stores your state and its cursor in one write"
     },
     {
-      "path": "@phil8-li/open-resumable-chat-stream/sequence",
-      "exports": "IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence",
-      "role": "Transport-agnostic atomic validation for consecutive sequences, monotonic log cursors, replay suppression, and recoverable/resync/protocol error classification"
+      "path": "@phil8-li/open-resumable-chat-stream/session",
+      "exports": "createStreamSession",
+      "role": "Many streams over one connection that repairs itself, one async iterator for each"
+    },
+    {
+      "path": "@phil8-li/open-resumable-chat-stream/multiplexer",
+      "exports": "createStreamMultiplexer, DEFAULT_MAX_STREAMS, DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM, DEFAULT_MAX_QUEUED_BYTES",
+      "role": "The synchronous core of a session, for hosts that own the connection"
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/replay",
       "exports": "createReplayBuffer, DEFAULT_REPLAY_MAX_FRAMES",
-      "role": "O(1) circular ring buffer storing private pre-encoded NDJSON frames with frame/byte caps, evictedBefore() reporting, and replayOrThrow()"
+      "role": "The bounded log of one stream, with run identity, end, pages, parts and restore"
     },
     {
-      "path": "@phil8-li/open-resumable-chat-stream/multiplexer",
-      "exports": "createStreamMultiplexer, DEFAULT_MAX_STREAMS, DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM",
-      "role": "O(1) N-stream demultiplexer with isolated cursors, bounded per-stream queues, independent per-stream cancellation & FIFO tombstones, and onStreamError"
+      "path": "@phil8-li/open-resumable-chat-stream/sender",
+      "exports": "createFairSender, parseStreamRequest",
+      "role": "One sender for each connection: priorities, fair turns, windows, heartbeats"
+    },
+    {
+      "path": "@phil8-li/open-resumable-chat-stream/adapters",
+      "exports": "fetchFrames, fromReadableStream, fromMessages, fromSse, toSse, fromFrames",
+      "role": "HTTP, SSE, WebSocket, message ports and objects in memory"
+    },
+    {
+      "path": "@phil8-li/open-resumable-chat-stream/events",
+      "exports": "parseEvent, isKnownEvent",
+      "role": "Twelve optional event types for text, tools, tasks, results and patches"
+    },
+    {
+      "path": "@phil8-li/open-resumable-chat-stream/decoder",
+      "exports": "ChatNdjsonDecoder, ChatProtocolError, CHAT_STREAM_MAX_FRAME_BYTES",
+      "role": "Strict UTF-8 line decoder and the error class with stable codes"
+    },
+    {
+      "path": "@phil8-li/open-resumable-chat-stream/sequence",
+      "exports": "StreamInterruptedError, IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence",
+      "role": "The order rule and the error classes"
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/transport",
       "exports": "createMemoryTransport",
-      "role": "Deterministic seeded fault-injecting in-memory NDJSON transport fixture for UTF-8 splits, blank lines, duplicates, gaps, disconnects, and replay window expiry"
+      "role": "A test fixture with a fixed seed that cuts, repeats, drops and breaks a stream"
     }
   ],
   "featureList": [
-    "Strict UTF-8 NDJSON framing across arbitrary byte cuts (down to 1-byte chunks) with per-line BOM parity and an 8 MiB default frame cap",
-    "Atomic sequence and cursor checks that skip replayed frames, throw IncompleteChatStreamError on gaps, and reject cursor regressions with ChatProtocolError",
-    "Crash-safe async delivery via readFrames and readResumableFrames where checkpoints commit only on ordered ack() calls",
-    "O(1) bounded circular ring-buffer replay log (createReplayBuffer) with exact gap and evictedBefore() boundary reporting",
-    "O(1) N-stream demultiplexer (createStreamMultiplexer) with isolated cursors, allowlisting, and bounded per-stream queues",
-    "Zero runtime dependencies and payload-free numeric stats() telemetry targeting Node.js 22+ and ES-module browsers"
+    "Strict UTF-8 NDJSON framing across arbitrary byte cuts, with an 8 MiB default limit for one event",
+    "Order checks that drop repeated events, report gaps, and never move the cursor after a failure",
+    "Recovery for long tasks: growing random delays, limits for silence, an explicit end, run identity, and snapshots when the history is gone",
+    "Durable consumer that stores state and cursor in one write",
+    "Many streams over one connection, where a stopped consumer or a large result does not delay the others",
+    "Bounded replay log and fair sender for the server, with priorities, windows and large values in parts",
+    "Zero runtime dependencies, no telemetry, and no payload in errors and statistics"
   ],
   "comparison": [
     {
       "capability": "Runtime dependencies",
-      "orcs": "0 (pure TypeScript / Web Standards)",
-      "sse": "0 (EventSource built-in, GET-only in browsers)",
-      "ws": "Protocol + framing library / server state",
-      "aiSdk": "Multi-package framework stack"
+      "orcs": "0",
+      "sse": "0 (EventSource is built in, GET only)",
+      "ws": "0 in browsers, a library on most servers",
+      "aiSdk": "The SDK and its packages"
     },
     {
-      "capability": "Split multi-byte UTF-8 + arbitrary chunk cuts",
-      "orcs": "Built-in strict fatal UTF-8 decoder with fail-closed recovery",
-      "sse": "Browser decodes SSE lines; custom POST streams need manual decoder",
-      "ws": "Message-framed by WebSocket protocol",
-      "aiSdk": "Varies by adapter"
+      "capability": "Characters cut between network chunks",
+      "orcs": "Joined, and bad bytes stop with an error",
+      "sse": "The browser decodes the text",
+      "ws": "Each message arrives whole",
+      "aiSdk": "Depends on the SDK"
     },
     {
-      "capability": "Atomic sequence gap & cursor regression detection",
-      "orcs": "Built-in (IncompleteChatStreamError & ChatProtocolError)",
-      "sse": "Last-Event-ID is an opaque string with no gap/order check",
-      "ws": "Application must design & implement",
-      "aiSdk": "Optional or provider-specific"
+      "capability": "Missing or repeated events",
+      "orcs": "Every event has a number. Repeats are dropped, a gap is an error",
+      "sse": "Last-Event-ID is a text without an order check",
+      "ws": "Your application must design it",
+      "aiSdk": "Depends on the SDK"
     },
     {
-      "capability": "Crash-before-ack redelivery boundary",
-      "orcs": "Explicit in-order ack() returning immutable checkpoint",
-      "sse": "Browser advances Last-Event-ID on receipt, not durable commit",
-      "ws": "Application must build ack protocol",
-      "aiSdk": "Typically fire-and-forget UI stream"
+      "capability": "Position after a crash",
+      "orcs": "You store the cursor with your state, before or after any event",
+      "sse": "The browser moves Last-Event-ID when the event arrives",
+      "ws": "Your application must build it",
+      "aiSdk": "Depends on the SDK"
     },
     {
-      "capability": "Bounded O(1) replay ring & N-stream multiplexing",
-      "orcs": "Included (/replay and /multiplexer subpaths)",
-      "sse": "Not included (one stream per HTTP connection)",
-      "ws": "Application must build routing & replay log",
-      "aiSdk": "Not included as standalone primitives"
+      "capability": "Server started again",
+      "orcs": "Another run identity asks for a snapshot",
+      "sse": "Not visible to the browser",
+      "ws": "Your application must build it",
+      "aiSdk": "Depends on the SDK"
     },
     {
-      "capability": "Host ownership of auth, storage & transport",
-      "orcs": "100% host-owned (works over fetch, HTTP/2, sockets, tests)",
-      "sse": "Coupled to HTTP GET EventSource unless polyfilled",
-      "ws": "Coupled to WebSocket upgrade lifecycle",
-      "aiSdk": "Coupled to framework route/provider abstractions"
+      "capability": "Many streams on one connection",
+      "orcs": "Included, with priorities and separate limits",
+      "sse": "One stream for each EventSource",
+      "ws": "Your application must build the routing",
+      "aiSdk": "Depends on the SDK"
+    },
+    {
+      "capability": "Authorization, storage and transport",
+      "orcs": "Yours. Works over fetch, SSE, WebSocket and message ports",
+      "sse": "HTTP GET with cookies",
+      "ws": "WebSocket only",
+      "aiSdk": "Depends on the SDK"
     }
   ],
   "faqs": [
     {
-      "q": "Does Open Resumable Chat Stream provide exactly-once side effects across process crashes?",
-      "a": "No. Delivery is at least once across crashes. Breaking before ack() or crashing before persisting the returned cursor causes redelivery from the last durable checkpoint. Make host side effects idempotent using (stream, sequence) as the key, or store effects and the cursor in the same database transaction."
+      "q": "Can a side effect happen twice after a crash?",
+      "a": "Yes, if it is outside the state that you store. Delivery is at least once. If you store your state and the cursor in one write, for example with consumeDurable, that state has each event once. For an e-mail or a call to another service, use (stream, epoch, sequence) as the idempotency key."
     },
     {
-      "q": "How does it handle multi-byte UTF-8 characters split across network chunks?",
-      "a": "ChatNdjsonDecoder buffers incomplete line bytes and decodes complete lines using strict fatal UTF-8 validation. Multi-byte characters such as emoji split across 1-byte chunks reassemble intact, while invalid UTF-8 byte sequences fail closed with ChatProtocolError without advancing the cursor."
+      "q": "What must the server do so that clients can continue?",
+      "a": "Keep a log for each stream with createReplayBuffer, give each run its own epoch, mark the last event with end(), and send pages after the position that the client names. createFairSender does the last part for many streams."
     },
     {
-      "q": "What is the difference between sequence and cursor fields?",
-      "a": "sequence starts at 1 and must advance by exactly 1 for every delivered frame; a skipped sequence throws IncompleteChatStreamError. cursor is an optional strictly increasing log position that may skip numbers when non-chat events share the underlying log. Omitting cursor preserves monotonic progress using the greater of the prior cursor and the new sequence."
+      "q": "What happens when the server restarts?",
+      "a": "The new run has another epoch, so the client gets ReplayWindowExpiredError with the reason epoch, loads a snapshot and continues from there. If you store each line before you send it, restore() continues the same run and the client notices only a short break. The server guide shows the order: a second log makes the lines, you store them, and then the log that the senders read gets the event."
+    },
+    {
+      "q": "What is the difference between sequence and cursor?",
+      "a": "sequence starts at 1 and grows by 1 for each event of a stream. The checkpoint that you store is called a cursor and holds the stream, the last sequence and the epoch. It can also hold a number of your own log, which may skip."
     },
     {
       "q": "Can I use it in the browser as well as Node.js?",
-      "a": "Yes. The compiled ES modules in dist/ rely only on standard Web APIs (Uint8Array, TextEncoder, TextDecoder, AbortSignal, AsyncIterable) with an optional globalThis.Buffer fast path when running in Node.js or Bun. The interactive labs on the landing page import ./dist/index.js directly in the browser."
-    },
-    {
-      "q": "Does readResumableFrames own authentication, storage, or HTTP retries for protocol errors?",
-      "a": "No. The host supplies a connect(cursor, signal) function and retains full ownership of authorization, replay storage, and durable checkpoints. By default, readResumableFrames retries transient transport failures up to maxReconnects and never retries ChatProtocolError, parser errors, or AbortSignal cancellations."
+      "a": "Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A session and a durable consumer with IndexedDB were checked in headless Chromium 153. Firefox, Safari and phones were not tested."
     },
     {
       "q": "When should I use another tool instead?",
-      "a": "Use standard EventSource if you only need browser GET notifications with opaque Last-Event-ID and no crash-safe acks, or use a full messaging broker (Kafka, NATS, Redis Streams) when you need distributed server-side durable persistence and consumer groups. Open Resumable Chat Stream focuses strictly on the wire framing, sequence/cursor invariants, bounded in-memory replay, and demultiplexing layer."
+      "a": "Use EventSource if you only need notifications from a server to a browser. Use a message broker if several services read one durable log. This package covers the way between one server process and its clients."
     }
   ]
 }
