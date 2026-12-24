@@ -23,7 +23,7 @@ If you only need notifications from a server to a browser, `EventSource` is simp
 The package is not on the npm registry. Install one commit from GitHub. You need Node.js 22 or newer, or a browser with ES modules.
 
 ```sh
-npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/27ba527eda60a08d62259e89ed16fb07646f1fb0
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/cd1dc5c66693121e3b54d7a0cf0b310e0d9cbaac
 ```
 
 ## Quick start
