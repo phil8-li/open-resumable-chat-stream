@@ -111,7 +111,7 @@ A new process counts from 1 again. Without an `epoch`, a client at sequence 3 ta
 
 **WARNING: keep an epoch only if no client can have an event that is not in storage.** If a client received event 9 and storage lost it, the new process gives the number 9 to another event, and the client drops that one as a repeat. Nobody sees an error. If you cannot be sure, start with a new `epoch`.
 
-So a line must be in storage before a client can get it. `append()` wakes every sender at once, so to write its result afterwards is too late. Use a second log with the same options, which no sender reads. It gives you the lines first:
+So store each line before you send it. `append()` wakes every sender at once, so to write its result afterwards is too late. Use a second log with the same options, which no sender reads. It gives you the lines first:
 
 ```js
 const options = { stream: "task-1", epoch: saved.epoch, maxFrames: 2048, maxFrameBytes: 16_384 }
