@@ -5,6 +5,8 @@ import { classifyStreamError, StreamInterruptedError } from "./sequence.js";
 import { checkpointCursor } from "./wire.js";
 /** A longer timer fires at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
+/** A connection that still brings bytes after this time was accepted. A refusal comes at once. */
+const ACCEPTED_AFTER_MS = 500;
 const initialMetrics = {
     backpressureWaits: 0,
     backpressureWaitMs: 0,
@@ -105,7 +107,7 @@ export function readResumableFrames(connect, options) {
 }
 function validateOptions(options, maxReconnects) {
     if (!options || typeof options.parse !== "function") {
-        throw new ChatProtocolError("Invalid resumable stream options", "INVALID_OPTIONS");
+        throw new ChatProtocolError("A reader needs a parse function", "INVALID_OPTIONS");
     }
     if ((!Number.isSafeInteger(maxReconnects) && maxReconnects !== Infinity) || maxReconnects < 0) {
         throw new ChatProtocolError("Invalid maxReconnects limit", "INVALID_OPTIONS");
@@ -114,10 +116,10 @@ function validateOptions(options, maxReconnects) {
         throw new ChatProtocolError("Invalid backpressure strategy", "INVALID_OPTIONS");
     }
     for (const [limit, name] of [
-        [options.maxQueuedFrames, "frame queue limit"],
-        [options.maxQueuedBytes, "frame queue byte limit"],
-        [options.highWaterMarkFrames, "frame high water mark"],
-        [options.highWaterMarkBytes, "byte high water mark"],
+        [options.maxQueuedFrames, "maxQueuedFrames limit"],
+        [options.maxQueuedBytes, "maxQueuedBytes limit"],
+        [options.highWaterMarkFrames, "highWaterMarkFrames"],
+        [options.highWaterMarkBytes, "highWaterMarkBytes"],
     ]) {
         if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
             throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS");
@@ -128,7 +130,7 @@ function validateOptions(options, maxReconnects) {
     }
     const { completion, retry, onResync, idleTimeoutMs, connectTimeoutMs, closeTimeoutMs } = options;
     if (completion !== undefined && completion !== "eof" && completion !== "end") {
-        throw new ChatProtocolError("Invalid completion rule", "INVALID_OPTIONS");
+        throw new ChatProtocolError("Invalid completion", "INVALID_OPTIONS");
     }
     if (retry !== undefined) {
         if (typeof retry?.next !== "function" || typeof retry.progress !== "function" ||
@@ -154,7 +156,7 @@ function validateOptions(options, maxReconnects) {
 }
 function validateDelay(ms) {
     if (!Number.isFinite(ms) || ms < 0) {
-        throw new ChatProtocolError("Invalid reconnect backoff", "INVALID_OPTIONS");
+        throw new ChatProtocolError("Invalid reconnect backoff: backoffMs and retry.next must give milliseconds", "INVALID_OPTIONS");
     }
 }
 const PEEK = Symbol("peek");
@@ -341,6 +343,19 @@ function frameStream(connect, options, resumable) {
             checkOpen();
         }
         /**
+         * A last line without LF counts when it is whole. With `completion: "end"`, a line that was cut is an
+         * interruption: the next connection sends it again. A cut object is never valid JSON.
+         */
+        function scanTail(current) {
+            try {
+                return current.next(true);
+            }
+            catch (error) {
+                const cut = error instanceof ChatProtocolError && (error.code === "INVALID_JSON" || error.code === "INVALID_UTF8");
+                throw cut && completion === "end" ? incomplete() : error;
+            }
+        }
+        /**
          * The next delivery from the bytes in memory. WAIT: the queue is full. Undefined: nothing left, or the
          * stream ended. Synchronous, so that a pull with a frame in memory does not pay for the generator.
          */
@@ -348,7 +363,7 @@ function frameStream(connect, options, resumable) {
             const current = scanner, here = lane;
             const { stream } = here;
             while (!ready) {
-                if (here.end !== undefined || !current.next(eof))
+                if (here.end !== undefined || !(eof ? scanTail(current) : current.next()))
                     return undefined;
                 if (current.stream !== stream)
                     throw new ChatProtocolError("Wrong stream", "WRONG_STREAM");
@@ -553,6 +568,7 @@ function frameStream(connect, options, resumable) {
                     if (unlimited && typeof iterator?.next !== "function")
                         throw notIterable();
                     input = iterator;
+                    const openedAt = performance.now();
                     while (!eof) {
                         // If even one more byte cannot fit, don't pull another chunk yet.
                         if (backpressure === "wait" && full(1))
@@ -561,17 +577,16 @@ function frameStream(connect, options, resumable) {
                         const result = await (idleTimeoutMs === undefined ? pending(iterator.next()) : read(iterator));
                         checkOpen();
                         eof = !!result.done;
-                        if (eof) {
+                        if (eof)
                             input = undefined;
-                            // The unread tail is a cut frame. The next connection sends it again.
-                            if (completion === "end")
-                                throw incomplete();
-                        }
                         else {
                             current.enqueue(result.value);
                             if (silent && result.value?.byteLength > 0) {
                                 silent = false;
                                 progress(false);
+                                if (retry !== undefined)
+                                    emit({ type: "connected", attempt: stats.reconnects });
+                                checkOpen();
                             }
                         }
                         for (let delivery; (delivery = take()) !== undefined;) {
@@ -593,8 +608,11 @@ function frameStream(connect, options, resumable) {
                         }
                         if (lane.end !== undefined)
                             break;
-                        if (eof && lane.held !== undefined)
+                        if (eof && (completion === "end" || lane.held !== undefined))
                             throw incomplete();
+                        // The server took the cursor of the last snapshot. If it starts again now, another one is due.
+                        if (resynced && !silent && performance.now() - openedAt >= ACCEPTED_AFTER_MS)
+                            resynced = false;
                     }
                     recovered(); // A clean EOF after replay-only input also confirms recovery.
                     checkOpen();
@@ -643,7 +661,8 @@ function frameStream(connect, options, resumable) {
                 let failure = reportFailure(error, parser);
                 if (!keep)
                     lane = createLane(committed);
-                // Only a new frame allows another snapshot. A dropped connection in between is no progress.
+                // Only a new frame, or a connection that lived, allows another snapshot. So a server that refuses each
+                // snapshot at once does not get into a loop, and a dropped connection in between is no progress.
                 if (failure.resyncRequired && !parser && onResync !== undefined && !resynced) {
                     // A snapshot that the server refuses at once is a mistake in the host, so that error is thrown.
                     const controller = link = new AbortController();

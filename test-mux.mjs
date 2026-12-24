@@ -1112,6 +1112,69 @@ test('session: a delay longer than a timer can hold waits, and does not become a
   assert.equal(connects, 1)
 })
 
+test('session: a retry policy that returns no delay or throws stops at once, and is not retried', timed, async () => {
+  const run = async (retry, source) => {
+    let connects = 0
+    const session = createStreamSession({
+      connect() { connects++; if (!source) throw new Error('down'); return { source: source(), send() {} } }, parse: v => v, retry,
+    })
+    const error = await session.open({ stream: 'a', afterSequence: 0 }).next().then(() => undefined, reason => reason)
+    session.close()
+    return [connects, error.code ?? error.message]
+  }
+  for (const delay of [NaN, -5, Infinity, '10', null]) {
+    assert.deepEqual(await run({ next: () => delay, progress() {} }), [1, 'INVALID_OPTIONS'], `${delay}`)
+  }
+  for (const fails of [false, true]) {
+    const progress = fresh => { if (fresh === fails) throw new Error('mine') }
+    const source = async function* () { yield text.encode('\n'); yield line('a', 1, 'x'); await new Promise(resolve => setTimeout(resolve, 20)) }
+    const [connects, error] = fails ? await (async () => {
+      let connects = 0
+      const session = createStreamSession({ connect: () => { connects++; return { source: source(), send() {} } }, parse: v => v, retry: { next: () => 0, progress } })
+      const stream = session.open({ stream: 'a', afterSequence: 0 })
+      assert.equal((await stream.next()).value.frame.data, 'x') // it arrived before the policy failed
+      return [connects, await stream.next().then(() => undefined, reason => reason.message)]
+    })() : await run({ next: () => 0, progress }, source)
+    assert.deepEqual([connects, error], [1, 'mine'])
+  }
+  assert.throws(() => createStreamSession({ connect() {}, parse: v => v, retry: { next() {}, progress() {}, wait: 5 } }), { code: 'INVALID_OPTIONS' })
+})
+
+test('session: a finished stream gives its place and bytes back, also without the last ack', timed, async () => {
+  const names = Array.from({ length: 20 }, (_, i) => `t${i}`)
+  const net = network(new Map(names.map(n => [n, numbered(n, 5)])))
+  const session = createStreamSession({ connect: net.connect, parse: v => v, retry: eager(), maxStreams: 2 })
+  for (const stream of names) {
+    const deliveries = []
+    for await (const delivery of session.open({ stream, afterSequence: 0 })) deliveries.push(delivery)
+    const { activeStreams, queuedBytes } = session.stats()
+    assert.deepEqual([deliveries.length, activeStreams, queuedBytes], [5, 0, 0])
+    // A host that acknowledges after the loop still can.
+    assert.deepEqual(deliveries.map(d => d.ack().afterSequence), upTo(5))
+  }
+  session.close()
+})
+
+test('session: the first bytes of a connection are reported, before any event', timed, async () => {
+  const events = []
+  let connects = 0, append
+  const session = createStreamSession({
+    parse: v => v, retry: eager(), onDiagnostic: ({ type, attempt }) => events.push([type, attempt]),
+    connect: () => ({ send() {}, source: (async function* () {
+      yield text.encode('\n')
+      if (++connects === 1) throw new Error('cut')
+      yield new Promise(resolve => { append = resolve })
+    })() }),
+  })
+  const pull = session.open({ stream: 'a', afterSequence: 0 }).next()
+  await until(() => append)
+  assert.deepEqual(events, [['connected', 0], ['recoverable_error', undefined], ['reconnect_scheduled', 1], ['connected', 1]])
+  append(line('a', 1, 'x', { end: 'completed' }))
+  await pull
+  assert.equal(events.at(-1)[0], 'reconnect_succeeded')
+  session.close()
+})
+
 test('session: silence, a hanging connect, a hanging close and a failed send all lead to a new connection', timed, async () => {
   const lines = numbered('a', 3)
   const never = new Promise(() => {})
@@ -1299,7 +1362,7 @@ test('session: a stream that is opened at its end finishes without an event, als
     assert.deepEqual(await a.next(), { done: true, value: undefined })
     assert.equal(a.ended, 'failed')
     if (tail.length > 0) await assert.rejects(b.next(), { code: 'INVALID_JSON' })
-    assert.deepEqual(events, tail.length > 0 ? ['protocol_error'] : [])
+    assert.deepEqual(events, tail.length > 0 ? ['connected', 'protocol_error'] : ['connected'])
     session.close()
   }
 })

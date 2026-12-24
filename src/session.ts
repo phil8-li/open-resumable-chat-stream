@@ -81,7 +81,8 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
     connect, parse, retry, onDiagnostic, signal,
     maxStreams, maxQueuedFramesPerStream, maxQueuedBytes, maxBytes,
   } = options ?? {} as SessionOptions<T>
-  if (typeof connect !== "function" || typeof retry?.next !== "function" || typeof retry.progress !== "function") {
+  if (typeof connect !== "function" || typeof retry?.next !== "function" || typeof retry.progress !== "function" ||
+      (retry.wait !== undefined && typeof retry.wait !== "function")) {
     throw new ChatProtocolError("A stream session needs connect and retry", "INVALID_OPTIONS")
   }
   const limit = (name: "idleTimeoutMs" | "connectTimeoutMs" | "closeTimeoutMs", fallback: number) => {
@@ -116,6 +117,8 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
   let interrupt: ((reason: unknown) => void) | undefined
   /** A failure that came while the loop was not waiting. */
   let broken: { error: unknown } | undefined
+  /** `retry.progress` threw. That is no failure of the connection, so nobody retries it. */
+  let policyFailed = false
   const IDLE = Symbol("no open stream")
 
   function emit(event: StreamDiagnosticEvent | MultiplexerDiagnosticEvent) {
@@ -170,8 +173,18 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
         handle.ended ??= handle.end
         waiter.resolve({ done: true, value: undefined })
       }
-      if (handles.get(handle.stream) === handle) handles.delete(handle.stream)
+      if (handles.get(handle.stream) !== handle) continue
+      handles.delete(handle.stream)
+      if (!failure) finishAcks(handle.stream)
     }
+  }
+
+  /**
+   * Whoever asks for more after the last event is done with all of them. Without this, one missing `ack()` keeps
+   * the place and the bytes of a finished stream until the session closes. A late `ack()` still works.
+   */
+  function finishAcks(stream: string) {
+    while ((mux.stats(stream)?.queuedFrames ?? 0) > 0) mux.ack(stream)
   }
 
   function settle(handle: Handle<T>, failure?: { error: unknown }) {
@@ -302,6 +315,12 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
     }
   }
 
+  function progress(newFrame: boolean) {
+    policyFailed = true
+    retry.progress(newFrame)
+    policyFailed = false
+  }
+
   /** One connection, from the first request to the failure that ends it. */
   async function runConnection() {
     broken = undefined
@@ -319,6 +338,7 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
     let quietSince = 0
     let reading = false
     let first = true
+    let silent = true
     let taken = false
 
     // One timer per connection. It looks at the time of the last byte and arms again for the rest.
@@ -356,7 +376,11 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
         }
         if (result.value?.byteLength === 0) continue
         quietSince = Date.now()
-        if (first) retry.progress(false)
+        if (first) progress(false)
+        if (silent) {
+          silent = false
+          emit({ type: "connected", attempt: reconnects })
+        }
         const held = first ? mux.stats().heldBytes : 0
         let accepted = 0
         try {
@@ -367,7 +391,7 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
         }
         if (first && (accepted > 0 || mux.stats().heldBytes > held)) {
           first = false
-          retry.progress(true)
+          progress(true)
           if (recoveryStart !== undefined) {
             emit({ type: "reconnect_succeeded", attempt: reconnects, recoveryMs: performance.now() - recoveryStart })
             recoveryStart = undefined
@@ -402,7 +426,13 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
       try {
         await runConnection()
       } catch (error) {
+        const fatal = policyFailed
+        policyFailed = false
         if (error === IDLE || !wanted()) continue
+        if (fatal) {
+          giveUp(error)
+          continue
+        }
         if (!report(error).recoverable) {
           giveUp(error)
           continue
@@ -415,6 +445,9 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
           if (delayMs === undefined) {
             giveUp(error)
             continue
+          }
+          if (!Number.isFinite(delayMs) || delayMs < 0) {
+            throw new ChatProtocolError("Invalid reconnect backoff: retry.next must return milliseconds", "INVALID_OPTIONS")
           }
           emit({ type: "reconnect_scheduled", attempt: ++reconnects, delayMs })
           await wait(delayMs)

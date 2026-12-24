@@ -14,7 +14,7 @@ Your code runs without a change. Every default, wire line, stored cursor and ent
 Code that only uses the objects of this package compiles. Two kinds of code need a line:
 
 - Code that **builds** `MultiplexedDelivery`, `MultiplexerStats` or `StreamSlotStats` by hand, for example in a mock: they have new required fields. A mock typed as `typeof readFrames` must return `cursor` and `ended()`.
-- A `switch` over every `ChatErrorCode` without a default: there are three new codes, `STREAM_ENDED`, `INVALID_CHUNK` and `REQUEST_REJECTED`.
+- A `switch` over every `ChatErrorCode` without a default: there are three new codes, `STREAM_ENDED`, `INVALID_CHUNK` and `REQUEST_REJECTED`. The same for a `switch` over every `type` of `StreamDiagnosticEvent`: `connected` is new. It occurs only with `retry` and in a session.
 
 ## Upgrade
 

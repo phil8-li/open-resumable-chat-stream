@@ -332,6 +332,50 @@ test("onResync replaces the state, continues without a delay and refuses a snaps
   }).next(), code("INVALID_CURSOR"))
 })
 
+test("a second restart while the task is quiet asks for a second snapshot, and a server that refuses each one still stops", timed, async t => {
+  let now = 0
+  const clock = performance.now
+  performance.now = () => now
+  t.after(() => { performance.now = clock })
+  for (const [lived, connections, snapshots] of [[499, 2, 1], [500, 11, 10]]) {
+    const calls = { connections: 0, snapshots: 0 }
+    const stream = readResumableFrames(async function* ({ epoch }) {
+      const run = ++calls.connections
+      if (epoch !== `run${run}`) return yield line(9, "x", { epoch: `run${run}` })
+      if (run === 11) return yield line(5, "at last", { epoch, end: "completed" })
+      now += lived
+      yield text.encode("\n") // the server took the snapshot, but the task is quiet
+      yield line(9, "x", { epoch: "another" }) // and then it starts again
+    }, { ...options, ...longRunning(), cursor: at(3, { epoch: "run0" }), onResync: () => at(4, { epoch: `run${++calls.snapshots + 1}` }) })
+    if (snapshots === 1) await assert.rejects(collect(stream), { code: "REPLAY_WINDOW_EXPIRED" })
+    else assert.deepEqual(await collect(stream), ["at last"])
+    assert.deepEqual(calls, { connections, snapshots })
+  }
+})
+
+test("a repaired connection is reported with its first bytes, not with the next event", timed, async () => {
+  const events = [], states = []
+  let connections = 0, append
+  const stream = readResumableFrames(async function* ({ afterSequence }) {
+    if (++connections === 2) throw new Error("ECONNREFUSED")
+    if (connections === 1) { yield line(1, "a"); throw new Error("ECONNRESET") }
+    assert.equal(afterSequence, 1)
+    yield text.encode("\n")
+    yield new Promise(resolve => { append = resolve })
+  }, { ...options, ...longRunning({ wait: async () => {} }), onDiagnostic: event => { events.push(event.type); states.push([event.type, event.attempt]) } })
+  const all = collect(stream)
+  await turns()
+  const quiet = ["connected", "recoverable_error", "reconnect_scheduled", "recoverable_error", "reconnect_scheduled", "connected"]
+  assert.deepEqual(events, quiet)
+  assert.deepEqual(states.filter(([type]) => type === "connected"), [["connected", 0], ["connected", 2]])
+  append(line(2, "b", { end: "completed" }))
+  assert.deepEqual([await all, events], [["a", "b"], [...quiet, "reconnect_succeeded"]])
+  // A reader of 0.1.0 does not know this event, so it needs the new option.
+  const old = []
+  await collect(readResumableFrames(() => source([line(1, "a")]), { ...options, onDiagnostic: event => old.push(event) }))
+  assert.deepEqual(old, [])
+})
+
 test("a resync voids open deliveries, and a snapshot that fails follows the retry policy", timed, async () => {
   let connections = 0, snapshots = 0
   const stream = readResumableFrames(({ afterSequence, epoch }) => {
@@ -488,10 +532,10 @@ test("R04 a clean close is complete only with an end", timed, async () => {
   for (const [log, count, end] of [[all, 3, "completed"], [whole, 4, "failed"]]) {
     for (let cut = 0; cut <= log.length; cut++) {
       const single = readFrames(source([log.subarray(0, cut)]), { ...options, completion: "end" })
-      const seen = []
-      if (cut < log.length) await assert.rejects(collect(single, seen), interrupted("STREAM_INCOMPLETE"))
-      else await collect(single, seen)
-      assert.deepEqual([seen.length === count, single.ended()], [cut === log.length, cut === log.length ? end : undefined])
+      const seen = [], complete = cut >= log.length - 1 // only the last LF is missing: the line is whole
+      if (complete) await collect(single, seen)
+      else await assert.rejects(collect(single, seen), interrupted("STREAM_INCOMPLETE"))
+      assert.deepEqual([seen.length === count, single.ended()], [complete, complete ? end : undefined])
     }
     // The same cuts with reconnects: nothing is missing, nothing repeats.
     for (let cut = 1; cut < log.length; cut += 7) {
@@ -501,9 +545,28 @@ test("R04 a clean close is complete only with an end", timed, async () => {
       const stream = readResumableFrames(({ afterSequence }) => source([log.subarray(offsets[afterSequence], ++connections === 1 ? cut : undefined)]),
         { ...options, completion: "end" })
       assert.equal((await collect(stream)).length, count)
-      assert.deepEqual([connections, stream.stats().reconnects, stream.stats().bufferedBytes], [2, 1, 0])
+      const needed = cut === log.length - 1 ? 1 : 2
+      assert.deepEqual([connections, stream.stats().reconnects, stream.stats().bufferedBytes], [needed, needed - 1, 0])
     }
   }
+})
+
+test("R04 a last line without LF counts when it is whole, and only a cut line is an interruption", timed, async () => {
+  const ending = { ...options, completion: "end" }, bare = bytes => bytes.subarray(0, -1)
+  // A server that joins its lines with LF and closes would otherwise be asked for its last event for an hour.
+  const joined = Buffer.concat([line(1, "a"), bare(line(2, "b", { end: "failed" }))])
+  const stream = readResumableFrames(() => source([joined]), { ...ending, retry: { next: () => assert.fail("no reconnect"), progress() {} } })
+  assert.deepEqual([await collect(stream), stream.ended()], [["a", "b"], "failed"])
+  // Without an end, the event counts and the next connection continues after it.
+  const asked = []
+  const cut = readResumableFrames(cursor => { asked.push(cursor.afterSequence); return source([asked.length === 1 ? bare(line(1, "a")) : line(2, "b", { end: "completed" })]) },
+    { ...ending, maxReconnects: 1 })
+  assert.deepEqual([await collect(cut), asked], [["a", "b"], [0, 1]])
+  // Bad data does not become good by asking again.
+  for (const [last, code] of [[line(5, "x"), "SEQUENCE_GAP"], [text.encode('{"stream":"t","sequence":1,"data":1}\n'), "WRONG_STREAM"], [text.encode('{"stream":"s"}\n'), "INVALID_FRAME"]]) {
+    await assert.rejects(readFrames(source([bare(last)]), ending).next(), { code })
+  }
+  await assert.rejects(readFrames(source([bare(line(1, "x"))]), { ...ending, parse() { throw new SyntaxError("mine") } }).next(), /mine/)
 })
 
 test("R04 an end finishes the stream while the connection stays open, also for a client that resumes at the end", timed, async () => {

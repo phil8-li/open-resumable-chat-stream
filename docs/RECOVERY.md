@@ -42,7 +42,7 @@ console.log(stream.ended()) // "completed", "failed" or "cancelled"
 
 | Option | `longRunning()` | Default | Effect |
 | --- | --- | --- | --- |
-| `completion` | `"end"` | `"eof"` | `"end"`: only an event with `end` completes the stream. Any other end of input raises `STREAM_INCOMPLETE` and reconnects. |
+| `completion` | `"end"` | `"eof"` | `"end"`: only an event with `end` completes the stream. Any other end of input raises `STREAM_INCOMPLETE` and reconnects. A last line without a line feed counts when it is whole. |
 | `retry` | `createRetry()` | none | Decides delays and when to give up. Replaces `maxReconnects` and `backoffMs`; do not set both. |
 | `idleTimeoutMs` | 45,000 | off | Longest time without a byte while the reader waits. A heartbeat (an empty line) counts as a byte. Send one every 15 s. |
 | `connectTimeoutMs` | 15,000 | off | Longest wait for the promise of `connect`. If `connect` is an async generator, the wait for its first byte counts as idle time. |
@@ -69,6 +69,18 @@ The object keeps state. Create one for each stream.
 
 `parse` errors, errors in your loop and protocol errors are never retried.
 
+### Show the state of the connection
+
+`onDiagnostic` reports each change, so an interface can say "reconnecting" and stop saying it at the right time:
+
+| Event | Show |
+| --- | --- |
+| `recoverable_error`, `reconnect_scheduled` | The connection is broken. The next attempt starts after `delayMs`. |
+| `connected` | Bytes arrive again, also when they are only a heartbeat. With `retry`, and in a session. |
+| `reconnect_succeeded` | The first new event after the break is here. A quiet task can take minutes for it, and `recoveryMs` and `lastRecoveryMs` count until then. |
+
+A sender gives its first heartbeat after 15 seconds. If the server writes one empty line right after its headers, `connected` comes at once.
+
 ## A new run or a lost history
 
 `ReplayWindowExpiredError` means that the server cannot continue from this cursor. `reason` says why:
@@ -79,7 +91,7 @@ The object keeps state. Create one for each stream.
 | `"ahead"` | The cursor is past the last event. The server lost events, or it is another log. |
 | `"epoch"` | The cursor belongs to another run, or the server stopped sending an epoch. |
 
-With `onResync`, fetch a snapshot, replace your state, and return the cursor that the snapshot covers. The reader connects again at once. Deliveries that are still open become invalid. If the server refuses the new cursor too, before one new event, the error is thrown. Dropped connections and heartbeats in between do not count as an event, so two refusals never become an endless loop of snapshots. If the hook itself fails with a transport error, that error follows the retry policy, and the hook runs again after the next refusal.
+With `onResync`, fetch a snapshot, replace your state, and return the cursor that the snapshot covers. The reader connects again at once. Deliveries that are still open become invalid. If the server refuses the new cursor too, the error is thrown, so a server that refuses every snapshot does not cause an endless loop. Another snapshot is allowed after a new event, or after a connection that still brought bytes, such as a heartbeat, 500 ms after it opened. So a quiet task survives any number of server restarts. A connection that only opened and dropped does not count. If the hook itself fails with a transport error, that error follows the retry policy, and the hook runs again after the next refusal.
 
 A cursor without an epoch accepts any run. It takes the epoch of the first new event. A cursor with an epoch refuses events without one. To go back to a server without epochs, delete `epoch` from the stored cursor.
 

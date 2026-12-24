@@ -38,6 +38,7 @@ for await (const { frame, cursor, ack } of session.open({ stream: "task-1", afte
 - **Connect.** Streams that you open in the same turn share the first connection. The session closes the connection when no stream needs it.
   It never holds two connections at once.
 - **Acknowledge every event, in order.** The sender waits after 64 open events of one stream. A reader that stops costs only its own stream.
+  When the iterator says `done`, the session frees the stream, also if an `ack()` is missing. A late one still returns its cursor.
 - **The end.** A stream is done after the event with `end`. A connection that closes earlier is an interruption, so the server must mark the last event.
 - **Errors.** An error of one stream rejects its `next()` once. The other streams go on. Events that arrived before the error come first,
   also when they share a chunk with the line that failed.
@@ -47,6 +48,8 @@ for await (const { frame, cursor, ack } of session.open({ stream: "task-1", afte
   A stream that you open later starts with a fresh budget.
   To stop at once, for example after a 403, throw `new ChatProtocolError("...", "REQUEST_REJECTED")` from `connect`.
 - **Silence.** 45 seconds without a byte count as a dead connection. Let the server send an empty line every 15 seconds.
+- **Lines.** Every line must end with a line feed, also the last one before the connection closes. The next connection asks for a line without one again.
+- **State.** `onDiagnostic` reports `connected` with the first bytes of each connection. [What to show](RECOVERY.md#show-the-state-of-the-connection)
 
 After an error or after you leave the loop, open acknowledgements of that stream throw `INVALID_ACK`.
 

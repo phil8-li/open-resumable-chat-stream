@@ -17,6 +17,8 @@ const stream = readResumableFrames(connect, {
 | A finished task connects again and again | The server never marks the end, or answers 204, or serves with `replayAfter()` | Call `log.end()`. Serve with `page()` or a sender, which repeat the last line. |
 | `CONNECT_TIMEOUT` on a quiet task | The server sends its headers with the first event | Call `res.flushHeaders()` after `writeHead`. |
 | `IDLE_TIMEOUT` every 45 seconds | No heartbeat arrives | A sender sends one every 15 seconds. If you write pages yourself, write `"\n"` when it is quiet. Check that no proxy holds small writes back. |
+| The interface says "reconnecting" although the connection works | `reconnect_succeeded` waits for the next new event | Use the diagnostic [`connected`](RECOVERY.md#show-the-state-of-the-connection). |
+| `append` throws `FRAME_BYTE_LIMIT` | The value is larger than `maxValueBytes`, 8 MiB in a log with an `epoch` | Send a reference to the file, or raise the limit in the log and `maxBytes` in every reader. |
 | Events arrive in bursts | Something between server and client buffers or compresses the response | Turn that off for this route. |
 | Old and new text are mixed after a server restart | The log has no `epoch`, or a new run uses an old one | Give each run its own. [Rules](SERVER.md#restart-the-server) |
 | `ReplayWindowExpiredError` after a short break | The log is too small for the pause: with `maxFrames: 1024`, 100 events a second last 10 seconds | Raise `maxFrames`. Parts count too: 1 MB in lines of 16 KiB takes about 70. Add `onResync`. |

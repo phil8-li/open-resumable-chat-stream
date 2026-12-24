@@ -15,6 +15,11 @@ export type StreamDiagnosticEvent = {
     waitMs: number;
 } | {
     type: "recoverable_error" | "cancelled";
+}
+/** The first bytes of a connection arrived, also if they are only a heartbeat. Only with `retry`, and in a session. */
+ | {
+    type: "connected";
+    attempt: number;
 } | {
     type: "reconnect_scheduled";
     attempt: number;
