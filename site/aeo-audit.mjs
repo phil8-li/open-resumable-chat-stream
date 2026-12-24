@@ -102,6 +102,7 @@ const requiredFiles = [
   "compare/index.md",
   "setup.md",
   "llms.txt",
+  "llms-full.txt",
   "robots.txt",
   "sitemap.xml",
 ];
@@ -160,7 +161,11 @@ check("robots-sitemap", robots.includes(`Sitemap: ${BASE}sitemap.xml`));
 
 // 5. sitemap.xml canonicals
 const sitemap = fs.readFileSync(path.join(SITE, "sitemap.xml"), "utf8");
-check("sitemap-urls", sitemap.includes(`<loc>${BASE}</loc>`) && sitemap.includes(`<loc>${BASE}compare/</loc>`) && sitemap.includes(`<loc>${BASE}setup.md</loc>`) && sitemap.includes(`<loc>${BASE}llms.txt</loc>`));
+check("sitemap-urls", sitemap.includes(`<loc>${BASE}</loc>`) && sitemap.includes(`<loc>${BASE}compare/</loc>`) && sitemap.includes(`<loc>${BASE}setup.md</loc>`) && sitemap.includes(`<loc>${BASE}llms.txt</loc>`) && sitemap.includes(`<loc>${BASE}llms-full.txt</loc>`));
+const llmsTxt = fs.readFileSync(path.join(SITE, "llms.txt"), "utf8");
+const llmsFull = fs.readFileSync(path.join(SITE, "llms-full.txt"), "utf8");
+check("llms-txt-links-full", llmsTxt.includes(`${BASE}llms-full.txt`));
+check("llms-full-combined", llmsFull.includes(`# ${ENTITY.name}`) && llmsFull.includes("# Agent Setup Runbook") && llmsFull.includes(`# Compare ${ENTITY.name}`));
 
 // 6. README alignment with landing page & setup.md
 const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
@@ -182,6 +187,8 @@ async function auditLive() {
     "compare/index.md",
     "setup.md",
     "llms.txt",
+    "llms-full.txt",
+    "favicon.ico",
     "robots.txt",
     "sitemap.xml",
     "og.jpg",
