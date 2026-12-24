@@ -2331,6 +2331,7 @@ export async function runScenarioOneConnection({ events = 100_000 } = {}, mod = 
     for (const request of requests) sender.request(request)
     const sse = url.pathname === "/sse"
     res.writeHead(200, { "content-type": sse ? "text/event-stream" : "application/x-ndjson" }).flushHeaders()
+    res.on("close", () => sender.close())
     await pipeline(sse ? mod.toSse(sender) : sender, res).catch(() => {})
   })
   server.listen(0, "127.0.0.1")

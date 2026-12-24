@@ -55,7 +55,8 @@ export const server = createServer(async (req, res) => {
   for (const request of requests) sender.request(request)
   res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
   res.write("\n") // a first heartbeat, so that the client knows at once that the connection works
-  await pipeline(sender, res).catch(() => {}) // waits for a slow client, and closes the sender at the end
+  res.on("close", () => sender.close()) // without it, the sender stays until its next line, up to 15 seconds
+  await pipeline(sender, res).catch(() => {}) // waits for a slow client
   senders.delete(link)
 })
 ```
