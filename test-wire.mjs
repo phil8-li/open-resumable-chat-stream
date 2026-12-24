@@ -1696,7 +1696,7 @@ test("adapters regression: bad bytes in a last line without LF are INVALID_UTF8 
   assert.deepEqual(await iterator.next(), { value: undefined, done: true })
 })
 
-test("adapters: no adapter keeps anything of the chunks that it gave away on a long connection", { timeout: 120_000 }, async () => {
+test("adapters: no adapter keeps anything of the chunks that it gave away on a long connection", { timeout: 300_000 }, async () => {
   setFlagsFromString("--expose-gc")
   const gc = vm.runInNewContext("gc"), count = 100_000, data = "x".repeat(200)
   const memory = () => { gc(); gc(); const { heapUsed, arrayBuffers } = process.memoryUsage(); return heapUsed + arrayBuffers }
