@@ -7,7 +7,7 @@ Three states: **tested** by the test suite or a repeated check, **checked once**
 | | State | What ran |
 | --- | --- | --- |
 | Node.js 22.24, 24.24 and 26.8, macOS 27 on Apple silicon | tested | All tests, all examples, the installed package, from a clean clone |
-| Node.js 22, 24 and 26 on Linux, 24 on macOS | in the CI file | See the badge in the [README](../README.md). Version 0.2.0 did not run there before this text was written. |
+| Node.js 22, 24 and 26 on Linux, 24 on macOS | tested in CI | All tests, the examples and the installed package, for 0.2.1 |
 | Node.js 20 and older | not supported | `engines` asks for 22 |
 | Chromium 153, headless, macOS | checked once | A session over HTTP with 8 streams and 12 cuts. `consumeDurable` with IndexedDB, 5,000 events, the browser killed 10 times. Each event arrived once. |
 | Firefox, Safari, other browsers | not tested | The code uses `ReadableStream`, `TextDecoder`, `AbortController` and `fetch`. `fromReadableStream` does not need async iteration of streams. |
