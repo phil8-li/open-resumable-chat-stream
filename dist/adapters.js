@@ -520,7 +520,6 @@ export function fromMessages(port, options = {}) {
     let iteratorClosed = false;
     let failure = undefined;
     let immediateFailure = false;
-    let detached = false;
     /** Calls of `next()` that wait for a message, oldest first. */
     let waiters = [];
     /** Ends the wait for a Blob, whose bytes may never arrive. */
@@ -531,7 +530,14 @@ export function fromMessages(port, options = {}) {
         for (const resume of woken)
             resume();
     };
+    /** Takes nothing more from the port. What it already sent stays in the queue. */
     const closePort = () => {
+        port.removeEventListener("message", onMessage);
+        port.removeEventListener("close", onClose);
+        port.removeEventListener("error", onError);
+        if (closed)
+            return;
+        closed = true;
         if (typeof port.close === "function") {
             try {
                 port.close();
@@ -546,36 +552,26 @@ export function fromMessages(port, options = {}) {
         queueHead = 0;
         bufferedBytes = 0;
     };
-    const detachListeners = () => {
-        if (detached)
-            return;
-        detached = true;
-        port.removeEventListener("message", onMessage);
-        port.removeEventListener("close", onClose);
-        port.removeEventListener("error", onError);
-        signal?.removeEventListener("abort", onAbort);
-    };
     const closeIterator = () => {
         if (iteratorClosed)
             return;
         iteratorClosed = true;
         clearQueue();
-        detachListeners();
-        if (!closed) {
-            closed = true;
-            closePort();
-        }
+        closePort();
+        // Not when the port closes: an abort must also end the wait for what the port left behind.
+        signal?.removeEventListener("abort", onAbort);
         gate.close();
         wake();
     };
     const failImmediate = (err) => {
-        if (failure !== undefined)
+        // A failure of the port comes after its messages, so this one goes before it.
+        if (immediateFailure)
             return;
         failure = err;
         immediateFailure = true;
         clearQueue();
-        detachListeners();
         closePort();
+        signal?.removeEventListener("abort", onAbort);
         gate.close();
         wake();
     };
@@ -664,14 +660,13 @@ export function fromMessages(port, options = {}) {
             const detail = typeof code === "number" ? ` (code ${code})` : "";
             failure = new StreamInterruptedError(`Message source closed before completion${detail}.`, "STREAM_INCOMPLETE");
         }
-        detachListeners();
+        closePort();
         wake();
     };
     const onError = () => {
         if (failure === undefined) {
             failure = new StreamInterruptedError("Message source emitted an error.", "STREAM_INCOMPLETE");
         }
-        detachListeners();
         closePort();
         wake();
     };
@@ -681,7 +676,6 @@ export function fromMessages(port, options = {}) {
     if (signal?.aborted) {
         failure = createAbortError(signal);
         immediateFailure = true;
-        detached = true;
     }
     else {
         port.addEventListener("message", onMessage);

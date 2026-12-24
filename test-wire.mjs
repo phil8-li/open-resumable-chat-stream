@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { spawnSync } from "node:child_process"
+import { getEventListeners } from "node:events"
 import { setFlagsFromString } from "node:v8"
 import vm from "node:vm"
 import {
@@ -1767,6 +1768,33 @@ test("adapters regression: an abort, too many bytes or a bad message end the wai
     const late = new Promise((_, reject) => { setTimeout(reject, 5000, new Error(`${name}: next() still waits`)).unref() })
     await assert.rejects(Promise.race([first, late]), expected, name)
     assert.deepEqual(await Promise.race([second, late]), { value: undefined, done: true })
+  }
+  // The port can end before the abort: what it left behind waits in the queue, or for the bytes of a Blob.
+  for (const [type, fields, own] of [["close", { code: 1000, wasClean: true }], ["close", { code: 1006, wasClean: false }, "STREAM_INCOMPLETE"], ["error", {}, "STREAM_INCOMPLETE"]]) {
+    for (const waits of [true, false]) {
+      const port = new EventTarget(), controller = new AbortController(), name = `${type} ${fields.code}, ${waits ? "Blob" : "queue"}`
+      const emit = (type, fields) => port.dispatchEvent(Object.assign(new Event(type), fields))
+      const source = fromMessages(port, { signal: controller.signal })[Symbol.asyncIterator]()
+      emit("message", { data: "first" })
+      emit("message", { data: waits ? { size: 10, arrayBuffer: () => new Promise(() => {}) } : new Uint8Array(9000) })
+      emit(type, fields)
+      assert.equal(DEC.decode((await source.next()).value), "first\n", "an ending of the port comes after its messages")
+      const next = waits ? source.next() : undefined
+      await new Promise((resolve) => setImmediate(resolve))
+      controller.abort(new Error("stop"))
+      const late = new Promise((_, reject) => { setTimeout(reject, 5000, new Error(`${name}: next() still waits`)).unref() })
+      await assert.rejects(Promise.race([next ?? source.next(), late]), { message: "stop" }, name)
+      assert.deepEqual(await source.next(), { value: undefined, done: true })
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0)
+    }
+    // Without an abort, the port's own ending still comes last, and no listener stays.
+    const port = new EventTarget(), controller = new AbortController(), source = fromMessages(port, { signal: controller.signal })[Symbol.asyncIterator]()
+    port.dispatchEvent(Object.assign(new Event("message"), { data: "only" }))
+    port.dispatchEvent(Object.assign(new Event(type), fields))
+    assert.equal(DEC.decode((await source.next()).value), "only\n")
+    if (own) await assert.rejects(source.next(), { code: own })
+    else assert.deepEqual(await source.next(), { value: undefined, done: true })
+    assert.equal(getEventListeners(controller.signal, "abort").length, 0)
   }
   const port = new EventTarget(), iterator = fromMessages(port)[Symbol.asyncIterator]()
   const pulls = [iterator.next(), iterator.next()]
