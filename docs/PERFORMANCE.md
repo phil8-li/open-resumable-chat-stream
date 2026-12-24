@@ -10,6 +10,8 @@
 | Runtime | Node.js 24.24.0, V8 13.6. No dependency. Load average 80 to 175 from other work. |
 | Networks | Loopback only, or no network at all |
 
+**Energy was not measured.** The CPU time below is the nearest value that we have.
+
 "n" is the number of measured rounds. With n = 1 the value is one run, without percentiles. A ratio below 1 is better.
 
 ## One task does not hold back the others
@@ -88,13 +90,13 @@ Values of two runs are their mean. In all these runs, 0 events were missing and 
 
 | Bundle, minified, then with gzip | 0.1.0 | 0.2.0 |
 | --- | --- | --- |
-| `readFrames` | 15.4 kB, 5.2 | 32.4 kB, 10.8 |
-| `createStreamMultiplexer` | 17.9 kB, 5.8 | 37.4 kB, 12.4 |
-| `fetchFrames`, `readResumableFrames`, `longRunning` | | 42.1 kB, 13.8 |
-| `consumeDurable`, `fetchFrames`, `longRunning` | | 44.2 kB, 14.6 |
-| `createStreamSession`, `createRetry` | | 45.5 kB, 15.3 |
-| Server: `createReplayBuffer`, `createFairSender`, `parseStreamRequest` | | 36.8 kB, 11.9 |
-| Everything | 41.3 kB, 13.1 | 124.2 kB, 39.3 |
+| `readFrames` | 15.4 kB, 5.2 | 32.7 kB, 11.0 |
+| `createStreamMultiplexer` | 17.9 kB, 5.8 | 37.5 kB, 12.4 |
+| `fetchFrames`, `readResumableFrames`, `longRunning` | | 42.6 kB, 14.0 |
+| `consumeDurable`, `fetchFrames`, `longRunning` | | 44.9 kB, 14.8 |
+| `createStreamSession`, `createRetry` | | 46.0 kB, 15.5 |
+| Server: `createReplayBuffer`, `createFairSender`, `parseStreamRequest` | | 37.1 kB, 12.0 |
+| Everything | 41.3 kB, 13.1 | 125.8 kB, 39.8 |
 
 Measured with esbuild 0.28.1 (`--bundle --minify --format=esm`). 1 kB is 1,000 bytes.
 
@@ -108,7 +110,7 @@ Measured with esbuild 0.28.1 (`--bundle --minify --format=esm`). 1 kB is 1,000 b
 | 100,000 reconnects: 0.75 | 0.73 to 1.22 | Depends on the load. |
 | Reconnect at 100 ms: p95 130 ms | 601 ms | Depends on the load. |
 | Growth of the resident memory: 5 MB per hour | 28 | See the soak above. |
-| Package archive: 70 kB | about 91 kB, 34.7 kB before | Five new entry points and a scanner. |
+| Package archive: 70 kB | about 93 kB, 34.7 kB before | Five new entry points and a scanner. |
 
 ## Measure it yourself
 

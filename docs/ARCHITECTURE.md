@@ -61,6 +61,7 @@ A client sends [`StreamRequest`](API.md#shared-types) objects back, as JSON, ove
 | Decoded and validated | the envelope is right and `parse` returned | you get a delivery |
 | Applied | your code ran | `onState(…, "applied")` of `consumeDurable` |
 | Acknowledged | the position in memory moved | the result of `ack()` |
+| Persisted | the same moment as "committed", because state and cursor are one write. There is no state in which only one of them is stored. | |
 | Committed | your store has the state and its cursor | `onState(…, "committed")` |
 
 Delivery is at least once. A state that is stored together with its cursor has the effect of each event once. An effect somewhere else can repeat: use `(stream, epoch, sequence)` as its idempotency key.
@@ -72,7 +73,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 3. A frame is checked in this order: epoch, repeat, end, gap and cursor, order of parts. A stream takes the first epoch that it sees.
 4. A cursor with an epoch never accepts a frame without one. A cursor without an epoch accepts any.
 5. Nothing follows `end`. A new event raises `STREAM_ENDED`. A repeated one does not.
-6. Every byte that waits is counted once: in the decoder, in held parts, or in a queue. Each of them has a limit.
+6. Every byte that waits is counted once: in the decoder, in held parts, or in a queue. Each of them has a limit. Nothing keeps a chunk that it gave away.
 7. A parked stream loses no event. It opens again from its own position, or it reports `ReplayWindowExpiredError`.
 8. `detach` never stops a producer. Only `cancel` does.
 9. Statistics, diagnostics and error messages hold no payload.

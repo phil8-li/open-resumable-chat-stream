@@ -54,7 +54,7 @@ A test name that begins with a letter and a number, for example `R04`, belongs t
 
 If a needed change passes a size limit, measure again and change the number in the same commit, with the reason.
 
-The goal for the archive was 70 kB. It has 39 files and about 91 kB, and nothing was removed to reach the goal.
+The goal for the archive was 70 kB. It has 39 files and about 93 kB, and nothing was removed to reach the goal.
 
 ## Site
 

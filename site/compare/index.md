@@ -40,7 +40,7 @@ Keep a log for each stream with createReplayBuffer, give each run its own epoch,
 
 ### What happens when the server restarts?
 
-The new run has another epoch, so the client gets ReplayWindowExpiredError with the reason epoch, loads a snapshot and continues from there. If you stored the lines before you sent them, restore() continues the same run and the client notices only a short break.
+The new run has another epoch, so the client gets ReplayWindowExpiredError with the reason epoch, loads a snapshot and continues from there. If you store each line before you send it, restore() continues the same run and the client notices only a short break. The server guide shows the order: a second log makes the lines, you store them, and then the log that the senders read gets the event.
 
 ### What is the difference between sequence and cursor?
 

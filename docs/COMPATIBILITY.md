@@ -12,6 +12,7 @@ Three states: **tested** by the test suite or a repeated check, **checked once**
 | Chromium 153, headless, macOS | checked once | A session over HTTP with 8 streams and 12 cuts. `consumeDurable` with IndexedDB, 5,000 events, the browser killed 10 times. Each event arrived once. |
 | Firefox, Safari, other browsers | not tested | The code uses `ReadableStream`, `TextDecoder`, `AbortController` and `fetch`. `fromReadableStream` does not need async iteration of streams. |
 | Phones, background tabs, device sleep | not tested | |
+| Energy, on any device | not measured | It needs the power tools of the system with administrator rights, or a phone |
 | Windows, Bun, Deno, edge runtimes | not tested | |
 | TypeScript 5.9 with `strict`, `exactOptionalPropertyTypes`, `noUncheckedIndexedAccess`, `module: nodenext` | tested | The installed package |
 | CommonJS `require()` | checked once | Works in Node.js 22.24 and 24.24, which can load ES modules this way. The package has ES modules only. |

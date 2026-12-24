@@ -97,4 +97,4 @@ npm test
 npm run test:integration
 ```
 
-Expected: 0 type errors, 211 tests pass, and the packed archive works in an empty project. Then read https://github.com/phil8-li/open-resumable-chat-stream/blob/main/AGENTS.md
+Expected: 0 type errors, 225 tests pass, and the packed archive works in an empty project. Then read https://github.com/phil8-li/open-resumable-chat-stream/blob/main/AGENTS.md

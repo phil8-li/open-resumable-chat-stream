@@ -40,11 +40,11 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 211,
+    "tests": 225,
     "entryPoints": 11,
     "runtimeExports": 38,
     "packedFiles": 39,
-    "packedSizeKb": 90.9,
+    "packedSizeKb": 92.9,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,
@@ -186,7 +186,7 @@
     },
     {
       "q": "What happens when the server restarts?",
-      "a": "The new run has another epoch, so the client gets ReplayWindowExpiredError with the reason epoch, loads a snapshot and continues from there. If you stored the lines before you sent them, restore() continues the same run and the client notices only a short break."
+      "a": "The new run has another epoch, so the client gets ReplayWindowExpiredError with the reason epoch, loads a snapshot and continues from there. If you store each line before you send it, restore() continues the same run and the client notices only a short break. The server guide shows the order: a second log makes the lines, you store them, and then the log that the senders read gets the event."
     },
     {
       "q": "What is the difference between sequence and cursor?",
