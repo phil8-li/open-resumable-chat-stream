@@ -15,7 +15,7 @@ npm run test:integration
 | --- | --- | --- |
 | `npm run test:smoke` | `test.mjs` alone: decoder, readers, log, multiplexer as in 0.1.0 | 5 to 60 s |
 | `npm test`, `npm run test:regression` | builds, then every `test*.mjs` | 2 to 4 min |
-| `npm run test:integration` | five examples, then the packed archive in an empty project: strict types, every entry point, size limit | 30 s to 4 min |
+| `npm run test:integration` | six examples, then the packed archive in an empty project: strict types, every entry point, size limit | 30 s to 4 min |
 | `npm run test:compatibility` | wire lines and cursors of 0.1.0 | 5 to 60 s |
 | `npm run test:performance` | `bench.mjs` and `bench-isolation.mjs`. It prints numbers and has no limit. | 10 to 40 s |
 | `npm run stress`, `npm run test:stress` | 100,000 events, 100 streams, 1,000 breaks, a slow consumer, limits of the log | 5 to 30 s |
@@ -34,6 +34,7 @@ More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test t
 | [test-log.mjs](../test-log.mjs) | Log, parts, `restore`, sender | 50,000 random operations against a plain array |
 | [test-recovery.mjs](../test-recovery.mjs) | Receive rules, readers, retry, `consumeDurable` | Virtual clock for outages. 100 real `SIGKILL` at four points. |
 | [test-two-phase.mjs](../test-two-phase.mjs) | Two-phase effects and bounded replay checks | Failures before and after a write, interrupted transports, snapshots, replay mismatches and callback rejections |
+| [test-adversarial.mjs](../test-adversarial.mjs) | Multi-stream epoch swaps, tail cuts, weather station faults and equivalence | Seeded fault schedules (10,000 events × 100 schedules), negative controls, and session abort checks; see also [examples/weather-two-phase.mjs](../examples/weather-two-phase.mjs) and [bench-two-phase.mjs](../bench-two-phase.mjs) |
 | [test-mux.mjs](../test-mux.mjs) | Multiplexer and session | 3,000 random schedules of 20 streams against a model. Compiles a strict consumer of 0.1.0. |
 | [test-tasks.mjs](../test-tasks.mjs) | All parts together | The state of each client must equal the state of the server |
 | [test-docs.mjs](../test-docs.mjs) | This documentation | Runs every JavaScript sample. Every public name and error code must be described, and every link must work. |
@@ -47,7 +48,7 @@ A test name that begins with a letter and a number, for example `R04`, belongs t
 | Budget | Limit | Check |
 | --- | --- | --- |
 | Runtime dependencies | 0 | `test-pack.sh` |
-| `dist/`, each file with gzip | 106,625 bytes (103,519 measured with two-phase consumption and bounded replay checks, plus 3 %) | `test-pack.sh` |
+| `dist/`, each file with gzip | 106,673 bytes (103,566 measured with two-phase consumption, bounded replay checks and session abort fix, plus 3 %) | `test-pack.sh` |
 | Bytes in front of a ready chat event, next to a 5.8 MB value | 65,536 | `test-log.mjs` |
 | Memory of an acknowledged event after a small collection | 100 bytes | `test-mux.mjs` |
 | Memory that an adapter keeps for each chunk that it gave away | 100 bytes | `test-wire.mjs` |

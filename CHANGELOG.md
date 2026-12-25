@@ -15,6 +15,7 @@ All 0.1.0 and 0.2.1 defaults, wire lines, stored cursors and `applySequence` beh
 ### Fixed
 
 - **Unhandled promise rejections from synchronous callbacks.** Rejected promises returned where a synchronous value is expected are drained before failing in `consumeDurable` (`apply`), `reader` (`accept`), `eventId`, `replay.check`, `replay.reset` and `onReplayMismatch`, and drained and ignored in the `onCommit` observer.
+- **`session.open` abort signal after stream end arrives.** Keeping the per-stream `signal` listener active until buffered deliveries finish draining ensures aborting while an earlier event is still in flight stops remaining queued events and invalidates pending acknowledgements.
 
 ## 0.2.1
 

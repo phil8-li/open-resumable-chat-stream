@@ -114,9 +114,14 @@ export function createStreamSession(options) {
             if (handles.get(handle.stream) !== handle)
                 continue;
             handles.delete(handle.stream);
+            release(handle);
             if (!failure)
                 finishAcks(handle.stream);
         }
+    }
+    function release(handle) {
+        handle.release?.();
+        handle.release = undefined;
     }
     /**
      * Whoever asks for more after the last event is done with all of them. Without this, one missing `ack()` keeps
@@ -131,8 +136,6 @@ export function createStreamSession(options) {
             return;
         handle.settled = true;
         handle.failure = failure;
-        handle.release?.();
-        handle.release = undefined;
         open--;
         flush(handle);
         checkWanted();
@@ -140,10 +143,13 @@ export function createStreamSession(options) {
     /** The host leaves the stream: nothing that waits is of use any more. */
     function leave(handle, failure) {
         handle.queue.length = 0;
+        release(handle);
         if (handles.get(handle.stream) === handle)
             handles.delete(handle.stream);
-        if (handle.settled)
+        if (handle.settled) {
             handle.failure = failure;
+            flush(handle);
+        }
         else
             settle(handle, failure);
     }
@@ -482,8 +488,11 @@ export function createStreamSession(options) {
         if (priority !== undefined && !PRIORITIES.has(priority)) {
             throw new ChatProtocolError("Invalid stream priority", "INVALID_OPTIONS");
         }
-        if (handles.get(stream)?.settled !== false) {
+        const prior = handles.get(stream);
+        if (prior?.settled !== false) {
             // An earlier use of this name is over. Its open acknowledgements end here.
+            if (prior)
+                release(prior);
             mux.unregister(stream);
             handles.delete(stream);
         }
@@ -505,7 +514,10 @@ export function createStreamSession(options) {
         function stop(reason, failure) {
             if (handles.get(stream) !== handle || closed)
                 return;
-            mux.cancel(stream, reason);
+            if (handle.settled)
+                mux.unregister(stream);
+            else
+                mux.cancel(stream, reason);
             leave(handle, failure);
         }
         return {

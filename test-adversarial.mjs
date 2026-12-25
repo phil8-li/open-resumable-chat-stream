@@ -420,20 +420,21 @@ for (const [name, status, written, hook, stop] of STOPS) {
 const ABORTS = [
   ["reader", [1, 2, 3], "the user left"],
   ["session", [1, 2, 3], "INVALID_ACK"],
-  // The signal of one stream counts until the session has received its last event, so here that one never comes.
   ["session stream", [1, 2], "the user left"],
+  ["session stream (ended)", [1, 2, 3], "INVALID_ACK"],
 ]
 
 for (const [owner, targets, expected] of ABORTS) {
   test(`weather f: an abort of a ${owner} during a pending write never publishes its position`, limits, async t => {
     const leaks = watchRejections(t)
+    const isStreamSignal = owner.startsWith("session stream")
     for (const target of targets) {
       const controller = new AbortController(), { signal } = controller
       const started = Promise.withResolvers(), receipt = Promise.withResolvers(), commits = [], calls = []
       const log = owner === "session stream" ? createReplayBuffer({ stream: "station-a", epoch: "run-1" }) : stationLog()
       if (owner === "session stream") for (const [id, cursor] of READINGS) log.append({ id }, cursor)
       const session = owner === "reader" ? undefined : sessionOver({ "station-a": log }, owner === "session" ? { signal } : {}).session
-      const source = session?.open(positions[0], owner === "session stream" ? { signal } : {}) ??
+      const source = session?.open(positions[0], isStreamSignal ? { signal } : {}) ??
         readResumableFrames(cursor => bytes(serve(log, cursor)), { cursor: positions[0], parse, signal, shouldReconnect: () => true })
       const result = consumeTwoPhase(source, {
         cursor: positions[0], onCommit: cursor => commits.push(cursor),

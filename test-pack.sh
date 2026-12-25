@@ -10,7 +10,7 @@ printf '%s\n' '{"private":true,"type":"module"}' > package.json
 npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
 node example.mjs
 
-# Size guard: 103,519 bytes with two-phase consumption and bounded replay checks, plus 3 %.
+# Size guard: 103,566 bytes with two-phase consumption, bounded replay checks and session abort fix, plus 3 %.
 # Raise it only together with the reason.
 node - <<'JS'
 const { readFileSync, readdirSync } = require('node:fs')
@@ -23,8 +23,8 @@ if (readdirSync('node_modules/@phil8-li').length !== 1 || readdirSync('node_modu
 }
 let bytes = 0
 for (const name of readdirSync(`${root}/dist`)) bytes += gzipSync(readFileSync(`${root}/dist/${name}`), { level: 9 }).length
-console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 106625)`)
-if (bytes > 106625) throw Error(`compiled files grew to ${bytes} compressed bytes`)
+console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 106673)`)
+if (bytes > 106673) throw Error(`compiled files grew to ${bytes} compressed bytes`)
 JS
 cat > private.mjs <<'JS'
 for (const name of ['scanner', 'lane', 'parts', 'wire', 'protocol']) {

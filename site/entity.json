@@ -40,7 +40,7 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 259,
+    "tests": 300,
     "entryPoints": 11,
     "runtimeExports": 41,
     "packedFiles": 39,
