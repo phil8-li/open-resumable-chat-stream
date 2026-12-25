@@ -17,8 +17,8 @@ Every buffer has a limit, and every limit has an answer. Nothing is dropped with
 | Reconnects without `retry` | `maxReconnects` | 3 for the life of the stream | throws the last error |
 | Outage with `createRetry()` | `giveUpAfterMs` | 60 minutes without one byte | throws the last error |
 | Silence, connect, close | `idleTimeoutMs`, `connectTimeoutMs`, `closeTimeoutMs` | off, off, 500 ms; `longRunning()` sets 45 s and 15 s | reconnects |
-| Event IDs in `createReplayCheck` | `maxEntries` | 1,024 | forgets the oldest position; a repeat outside the window is unverified |
-| Length of an `eventId` | none | 1 to 1,024 UTF-16 code units | `INVALID_CALLBACK` outside this range |
+| Event IDs in `createReplayCheck` | `maxEntries` | 1,024 | Evicts the oldest position and advances `evictedThrough`; repeats outside the window return `"evicted"` (unverified) |
+| Length of an `eventId` | none | 1 to 1,024 UTF-16 code units | `INVALID_CALLBACK` outside this range (or when not a string) |
 | Events that `consumeDurable` applied and did not save | 2 x `saveEveryFrames` | 128 | the reader waits for the save |
 | **Session and multiplexer** | | | with `isolate`, which a session always uses |
 | Events without `ack()`, each stream | `maxQueuedFramesPerStream` | 64 | the stream parks |
@@ -56,7 +56,7 @@ Every timer waits at most 2^31 - 1 ms (24.8 days), because a longer one fires at
 | `protocol` | other `ChatProtocolError` | throw, never retry | See the code below. Never skip the bad event. |
 | `aborted` | your `signal`, `AbortError` | stop | Nothing. |
 
-Errors of your `parse`, `apply`, `save` and loop body reach you unchanged. Nobody retries them. The function does not know them, so `classifyStreamError` calls them `recoverable`: test for your own errors first.
+Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are thrown to you unchanged. Nobody retries them. (In `consumeTwoPhase`, errors from `eventId`, `validate`, `apply` and `ack()` are returned in `result.error` instead of thrown.) The function does not know them, so `classifyStreamError` calls them `recoverable`: test for your own errors first.
 
 ### Interruptions
 
@@ -71,8 +71,8 @@ Errors of your `parse`, `apply`, `save` and loop body reach you unchanged. Nobod
 
 | Code | Meaning | What you do |
 | --- | --- | --- |
-| `REPLAY_CONFLICT` | A repeated position has a different event ID | Stop and check the history. |
-| `REPLAY_UNVERIFIED` | A repeat cannot be compared, including after restart or for a value in parts | Check the history or obtain a snapshot. |
+| `REPLAY_CONFLICT` | A repeated position carries a different `eventId` (or a different `epoch` when calling `createReplayCheck` directly or reusing it across runs without `reset()`; in a reader, normal epoch changes raise `REPLAY_WINDOW_EXPIRED` first) | Stops the reader before `shouldReconnect` (never retried). A conflict never sets `end`, even if `onReplayMismatch` returns `"continue"`. Check the history, or resync and reset on a new run. |
+| `REPLAY_UNVERIFIED` | A repeat cannot be compared: evicted from the window, after a restart with an empty window, or a repeated value in parts | Stops the reader before `shouldReconnect` (never retried). Restarting exactly at the end of a finished stream with an empty window triggers this on the repeated final frame; return `"continue"` from `onReplayMismatch` (for `outcome: "evicted"` and `dropped: true`) to accept that `end` marker, or load a snapshot. Unacknowledged redeliveries (`dropped: false`) always stop even when returning `"continue"`. |
 | `REPLAY_WINDOW_EXPIRED` | The history after the cursor is gone. `reason`: `evicted`, `ahead` or `epoch` | Snapshot. If `evicted` is frequent, keep more in the log. |
 | `REQUEST_REJECTED` | The server refused: a 4xx, or a `refused` notice | Sign in again, or tell the user. A retry does not help. |
 | `SEQUENCE_GAP` | An event is missing (`IncompleteChatStreamError`) | The sender skipped one. Load a snapshot, and repair the sender. |
@@ -86,7 +86,7 @@ Errors of your `parse`, `apply`, `save` and loop body reach you unchanged. Nobod
 | `INVALID_ACK` | Out of order, or the connection or stream of this event is over | Acknowledge in order. Use `keepDeliveries` to acknowledge across a reconnect. |
 | `INVALID_CHUNK` | The source gives text or another type | Use an [adapter](TRANSPORTS.md). |
 | `INVALID_OPTIONS` | A wrong option, or `connect` returned no source | Repair the call. The message names the option. |
-| `INVALID_CALLBACK` | `accept` returned a value, or `apply` a promise | Make the callback synchronous. |
+| `INVALID_CALLBACK` | `accept` returned a value, durable `apply` or `replay.reset` returned a promise, `eventId` did not return 1 to 1,024 characters, or `replay.check` / two-phase `apply` returned an invalid value | Keep `accept`, durable `apply`, `eventId`, `replay.check` and `replay.reset` synchronous; return a valid value (two-phase `apply` may be async and must resolve to `"accepted"`, `"rejected"` or `"unknown"`). |
 | `STREAM_LIMIT` | More live streams than `maxStreams` | Close some, or raise the limit. |
 | `UNKNOWN_STREAM` | A name that is not registered | `register()` it, or it ended. |
 | `STREAM_CANCELLED` | You cancelled this stream. `kind` is `aborted`. | Nothing. |
@@ -101,6 +101,10 @@ Errors of your `parse`, `apply`, `save` and loop body reach you unchanged. Nobod
 
 - **A restart is invisible without an `epoch`.** Two runs with the same numbers look like one.
 - **Delivery is at least once.** An effect outside the state that you store with the cursor can repeat. [States](ARCHITECTURE.md#states-of-an-event)
+- **`replay` works only in `readFrames` and `readResumableFrames`.** `createStreamSession` and `createStreamMultiplexer` do not accept `replay` because they drop repeats earlier.
+- **Repeated values in parts are not re-joined.** With `replay`, a repeated multi-part value reports `"evicted"` without calling `parse` or `replay.check`.
+- **Keep `maxEntries` at least as large as unacknowledged queued frames.** If an unacknowledged event leaves `createReplayCheck` before a reconnect redelivers it (`dropped: false`), the reader stops with `REPLAY_UNVERIFIED` and `onReplayMismatch` cannot override it.
+- **`consumeTwoPhase` awaits `apply` even after abort.** It has no `signal` option; enforce a host timeout inside `apply` and return `"unknown"` if the call can hang.
 - **The log is in the memory of one process.** Several server processes need one owner for each stream, or shared storage that you write.
 - **One consumer for each stream and store.** Two `consumeDurable` calls with one store overwrite each other.
 - **Two refusals in a row stop the reader.** If the server refuses the cursor of a snapshot, `ReplayWindowExpiredError` reaches you also with `onResync` or `snapshot`. This prevents endless snapshots. A second restart is no such case when the connection in between brought an event, or stayed open for 500 ms, also without a byte. If the server restarts faster than that, start the call again.

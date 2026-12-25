@@ -62,3 +62,58 @@ Undo the steps in the reverse order: 4, 3, 2, 1. Each is one option. Nothing in 
 - **Checkpoints of `consumeDurable`** are `{ state, cursor, end? }`. Code for 0.1.0 can read `state` and `cursor`.
 
 The fields `epoch`, `end`, `part`, `parts`, `text` and `notice` belong to the wire format now. If your own server added a field with one of these names next to `data`, move it into `data`.
+
+## Adopting two-phase consumption and replay checks
+
+**Existing 0.1.0 and 0.2.1 callers run without changes** (see [Types for the new options](#types-for-the-new-options) if you have an exhaustive `switch` over `ChatErrorCode` without a `default`). `applySequence`, `readFrames`, `readResumableFrames`, `consumeDurable` and `classifyStreamError` keep all existing defaults, wire lines and stored cursors.
+
+- `readResumableFrames` still reconnects on non-protocol, non-parser errors by default (including a failed `connect`), as in 0.1.0. Pass `shouldReconnect: error => error instanceof StreamInterruptedError` when you want reconnects only on explicit transport interruptions.
+- Adopt `consumeTwoPhase` and `settlePending` (from the root entry or `/durable`) when an event drives an external effect outside a shared database transaction. Existing `consumeDurable` and `for await` loops need no change.
+- Adopt `createReplayCheck` (from the root entry or `/sequence`) via `replay` (and optionally `onReplayMismatch`) on `readFrames` or `readResumableFrames` to compare repeated positions by a host-provided `eventId`.
+
+### Types for the new options
+
+- `FrameReader.committed` is optional (`committed?: () => Cursor`), so existing hand-written `FrameReader` fakes continue to compile unchanged. `readFrames` and `readResumableFrames` always set it at runtime.
+- An exhaustive `switch` over `ChatErrorCode` without a `default` needs two new codes: `REPLAY_CONFLICT` and `REPLAY_UNVERIFIED`.
+- In strict TypeScript, annotate an async `apply` handler with `: Promise<Acceptance>` (or return `"accepted" as const`) so its return type does not widen to `Promise<string>`.
+
+```js
+import {
+  StreamInterruptedError,
+  applySequence,
+  consumeTwoPhase,
+  createReplayCheck,
+  createSequenceState,
+  readResumableFrames,
+  settlePending,
+} from "@phil8-li/open-resumable-chat-stream"
+
+// Existing 0.1.0 / 0.2.1 consumer: unchanged defaults and helpers.
+const legacyState = createSequenceState()
+for await (const { frame, ack } of readResumableFrames(connect, { cursor, parse })) {
+  if (applySequence(frame, legacyState)) recordLegacy(frame.data)
+  ack()
+}
+
+// Opt-in two-phase consumer with bounded replay checks and explicit-transport-only reconnects.
+const replay = createReplayCheck({ eventId: frame => frame.data.id })
+const open = start => readResumableFrames(connect, {
+  cursor: start,
+  parse,
+  replay,
+  shouldReconnect: error => error instanceof StreamInterruptedError,
+})
+const twoPhaseOptions = {
+  eventId: frame => frame.data.id,
+  apply: async (frame, pending) => await sendToCounter(pending, frame.data),
+}
+let result = await consumeTwoPhase(open(cursor), twoPhaseOptions)
+if (result.status === "unknown") {
+  // Confirm the outcome independently before resuming; leave `result` pending if still unresolved.
+  const outcome = await lookupCounterReceipt(result.pending) // "applied" | "not_applied" | "unresolved"
+  if (outcome === "applied" || outcome === "not_applied") {
+    const next = settlePending(result.pending, outcome)
+    result = await consumeTwoPhase(open(next), twoPhaseOptions)
+  }
+}
+```

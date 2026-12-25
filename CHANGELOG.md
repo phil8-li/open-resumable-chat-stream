@@ -2,6 +2,20 @@
 
 There are no tags and no npm releases. A version is a commit on `main`.
 
+## Unreleased
+
+All 0.1.0 and 0.2.1 defaults, wire lines, stored cursors and `applySequence` behavior remain unchanged. Every addition is opt-in.
+
+### Added
+
+- **`/durable`: `consumeTwoPhase` and `settlePending`.** Optional `validate -> apply -> ack()` consumer for effects outside a shared atomic store. Separates transport retries (handled by the reader or session) from `rejected`, `unknown` and `stale` outcomes, returns a plain-JSON `PendingEvent` for reconciliation before reopening the same run, passes deep-cloned nested cursors to `apply`, and exports `Acceptance`, `PendingEvent`, `TwoPhaseResult`, `TwoPhaseSource` and `TwoPhaseOptions`. [Two-phase consumption](docs/RECOVERY.md#two-phase-consumption-without-a-database)
+- **`/sequence` and readers: `createReplayCheck`, `replay` and `onReplayMismatch`.** Optional bounded replay consistency check for `readFrames` and `readResumableFrames`, keyed by a synchronous host `eventId` (1 to 1,024 UTF-16 code units, default `maxEntries` 1,024). Distinguishes `"new"`, `"duplicate"`, `"conflict"` and `"evicted"`, adds `ChatProtocolError` codes `REPLAY_CONFLICT` and `REPLAY_UNVERIFIED` (thrown before `shouldReconnect` in strict mode), and exports `ReplayCheck`, `ReplayCheckOptions`, `ReplayCheckStats`, `ReplayOutcome` and `ReplayMismatch`. [Bounded replay consistency](docs/RECOVERY.md#bounded-replay-consistency)
+- **`FrameReader.committed()`.** Returns a copy of the starting cursor, last acknowledgement or latest snapshot cursor. Optional on `FrameReader<T>` (`committed?: () => Cursor`) so existing hand-written fakes keep compiling; always set on `readFrames` and `readResumableFrames`.
+
+### Fixed
+
+- **Unhandled promise rejections from synchronous callbacks.** Rejected promises returned where a synchronous value is expected are drained before failing in `consumeDurable` (`apply`), `reader` (`accept`), `eventId`, `replay.check`, `replay.reset` and `onReplayMismatch`, and drained and ignored in the `onCommit` observer.
+
 ## 0.2.1
 
 Types and documents only. The compiled JavaScript is the same as in 0.2.0.
