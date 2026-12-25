@@ -2,10 +2,18 @@
 
 > Dependency-free MIT TypeScript library that carries the events of long AI tasks over any byte stream, continues after every break, and shares one connection between many tasks.
 
-- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1, MIT)
-- Author: Haoyang (Phil) Li (phil8-li)
+- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1, active 0.x release, MIT)
+- Author: [Phil Li (Haoyang Li)](https://www.haoyangli.com) (`phil8-li`)
 - Website: https://phil8-li.github.io/open-resumable-chat-stream/
 - Repository: https://github.com/phil8-li/open-resumable-chat-stream
+
+## Install
+
+Pinned GitHub tarball (not on the npm registry):
+
+```sh
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564
+```
 
 ## Core documentation
 

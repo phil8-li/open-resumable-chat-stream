@@ -1,12 +1,12 @@
 # Open Resumable Chat Stream
 
-Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.
+Open-source (MIT) dependency-free TypeScript library v0.2.1 (@phil8-li/open-resumable-chat-stream) by Phil Li (Haoyang Li, phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.
 
 - Canonical site: https://phil8-li.github.io/open-resumable-chat-stream/
 - Repository: https://github.com/phil8-li/open-resumable-chat-stream
-- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1)
+- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1, active 0.x release)
 - License: MIT
-- Author: Haoyang (Phil) Li (phil8-li)
+- Author: [Phil Li (Haoyang Li)](https://www.haoyangli.com) (`phil8-li`)
 - Agent setup runbook: https://phil8-li.github.io/open-resumable-chat-stream/setup.md
 - Comparison & FAQ: https://phil8-li.github.io/open-resumable-chat-stream/compare/
 

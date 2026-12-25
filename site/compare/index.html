@@ -5,20 +5,30 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Compare Open Resumable Chat Stream — NDJSON vs SSE &amp; WebSockets</title>
   <meta name="description" content="Compare Open Resumable Chat Stream against browser EventSource (SSE), custom WebSockets, and full AI SDK stacks across UTF-8 framing, acks, replay, and muxing.">
+  <meta name="robots" content="index,follow,max-image-preview:large">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#090d12">
   <link rel="canonical" href="https://phil8-li.github.io/open-resumable-chat-stream/compare/">
   <link rel="icon" href="../favicon.ico" sizes="any">
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="alternate" type="text/markdown" href="./index.md" title="Markdown mirror">
+  <link rel="alternate" type="text/plain" href="../llms.txt" title="Agent index">
   <link rel="preload" href="../fonts/InstrumentSans-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="../fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
   <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Open Resumable Chat Stream">
   <meta property="og:title" content="Compare Open Resumable Chat Stream — NDJSON vs SSE &amp; WebSockets">
   <meta property="og:description" content="Compare Open Resumable Chat Stream against EventSource, custom WebSockets, and AI SDK stacks across split UTF-8, crash-safe acks, replay rings, and multiplexing.">
   <meta property="og:url" content="https://phil8-li.github.io/open-resumable-chat-stream/compare/">
   <meta property="og:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Open Resumable Chat Stream hero showing live NDJSON byte-chunk decoding, cursor-locked frame sequence, and duplicate suppression.">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Compare Open Resumable Chat Stream — NDJSON vs SSE &amp; WebSockets">
+  <meta name="twitter:description" content="Compare Open Resumable Chat Stream against EventSource, custom WebSockets, and AI SDK stacks across split UTF-8, crash-safe acks, replay rings, and multiplexing.">
+  <meta name="twitter:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
+  <meta name="twitter:image:alt" content="Open Resumable Chat Stream hero showing live NDJSON byte-chunk decoding, cursor-locked frame sequence, and duplicate suppression.">
   <script>
     try {
       const saved = localStorage.getItem("orcs-theme");
@@ -43,11 +53,91 @@
     .cmp-table tbody tr:last-child th, .cmp-table tbody tr:last-child td { border-bottom: 0; }
     .cmp-foot { padding: 36px 0 56px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; align-items: center; font-size: 0.875rem; color: var(--text-2); }
     .cmp-foot a { color: var(--accent-text); text-decoration: none; }
+    .cmp-foot span a { text-decoration: underline; text-underline-offset: 2px; }
   </style>
   <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@graph": [
+    {
+      "@type": "Person",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author",
+      "name": "Phil Li",
+      "alternateName": "Haoyang Li",
+      "url": "https://www.haoyangli.com",
+      "sameAs": [
+        "https://github.com/phil8-li",
+        "https://www.linkedin.com/in/haoyang-li/"
+      ]
+    },
+    {
+      "@type": "WebSite",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#website",
+      "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
+      "name": "Open Resumable Chat Stream",
+      "description": "Open Resumable Chat Stream by Phil Li (Haoyang Li): MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
+      "publisher": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      },
+      "inLanguage": "en"
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software",
+      "name": "Open Resumable Chat Stream",
+      "alternateName": "@phil8-li/open-resumable-chat-stream",
+      "description": "Open-source (MIT) dependency-free TypeScript library v0.2.1 (@phil8-li/open-resumable-chat-stream) by Phil Li (Haoyang Li, phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.",
+      "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
+      "codeRepository": "https://github.com/phil8-li/open-resumable-chat-stream",
+      "license": "https://opensource.org/licenses/MIT",
+      "version": "0.2.1",
+      "programmingLanguage": [
+        "TypeScript",
+        "JavaScript"
+      ],
+      "runtimePlatform": [
+        "Node.js 22+",
+        "Web browser"
+      ],
+      "author": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      },
+      "creator": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      },
+      "image": "https://phil8-li.github.io/open-resumable-chat-stream/og.jpg"
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#app",
+      "name": "Open Resumable Chat Stream",
+      "applicationCategory": "DeveloperApplication",
+      "applicationSubCategory": "Streaming protocol library",
+      "operatingSystem": "Web, Node.js",
+      "softwareRequirements": "Node.js 22+ or ES-module browser",
+      "softwareVersion": "0.2.1",
+      "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
+      "license": "https://opensource.org/licenses/MIT",
+      "isAccessibleForFree": true,
+      "featureList": [
+        "Strict UTF-8 NDJSON framing across arbitrary byte cuts, with an 8 MiB default limit for one event",
+        "Order checks that drop repeated events, report gaps, and never move the cursor after a failure",
+        "Recovery for long tasks: growing random delays, limits for silence, an explicit end, run identity, and snapshots when the history is gone",
+        "Durable consumer that stores state and cursor in one write",
+        "Many streams over one connection, where a stopped consumer or a large result does not delay the others",
+        "Bounded replay log and fair sender for the server, with priorities, windows and large values in parts",
+        "Zero runtime dependencies, no telemetry, and no payload in errors and statistics"
+      ],
+      "author": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      },
+      "image": "https://phil8-li.github.io/open-resumable-chat-stream/og.jpg",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD"
+      }
+    },
     {
       "@type": "WebPage",
       "@id": "https://phil8-li.github.io/open-resumable-chat-stream/compare/#webpage",
@@ -57,11 +147,40 @@
       "isPartOf": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#website"
       },
-      "about": {
-        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
+      "about": [
+        {
+          "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
+        },
+        {
+          "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#app"
+        }
+      ],
+      "author": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
       },
-      "dateModified": "2026-12-24",
+      "breadcrumb": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/compare/#breadcrumb"
+      },
+      "dateModified": "2026-12-25",
       "inLanguage": "en"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "@id": "https://phil8-li.github.io/open-resumable-chat-stream/compare/#breadcrumb",
+      "itemListElement": [
+        {
+          "@type": "ListItem",
+          "position": 1,
+          "name": "Open Resumable Chat Stream",
+          "item": "https://phil8-li.github.io/open-resumable-chat-stream/"
+        },
+        {
+          "@type": "ListItem",
+          "position": 2,
+          "name": "Compare",
+          "item": "https://phil8-li.github.io/open-resumable-chat-stream/compare/"
+        }
+      ]
     },
     {
       "@type": "FAQPage",
@@ -113,6 +232,38 @@
           "acceptedAnswer": {
             "@type": "Answer",
             "text": "Use EventSource if you only need notifications from a server to a browser. Use a message broker if several services read one durable log. This package covers the way between one server process and its clients."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How do I install Open Resumable Chat Stream v0.2.1?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "The package is not published on the npm registry. Install v0.2.1 from the pinned GitHub tarball URL listed in README.md and setup.md using Node.js 22+ or any ES-module browser; it ships 11 entry points with zero runtime dependencies."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "Which transports and runtimes have been verified?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; Chromium 153 with IndexedDB and WebSocket disconnects were checked once. Firefox, Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "How does multiplexing keep a slow consumer or large payload from blocking other streams?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "Each stream has its own cursor, queue cap (64 frames by default), and priority lane in createFairSender. In bench-isolation.mjs, 100% of events for 98 active streams arrived while one consumer was stopped with 0 lost events, and a ready chat event waited at most 41,749 bytes behind a 5.8 MB result."
+          }
+        },
+        {
+          "@type": "Question",
+          "name": "What are the default frame, replay, and silence limits?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "By default, one event is capped at 8 MiB, an in-memory replay log keeps 1,024 frames, a multiplexer tracks up to 1,024 streams with 64 queued frames per stream, and longRunning() stops reconnecting after 60 minutes without receiving a byte."
           }
         }
       ]
@@ -252,13 +403,29 @@
             <h3>When should I use another tool instead?</h3>
             <p>Use EventSource if you only need notifications from a server to a browser. Use a message broker if several services read one durable log. This package covers the way between one server process and its clients.</p>
           </article>
+          <article class="arch-card">
+            <h3>How do I install Open Resumable Chat Stream v0.2.1?</h3>
+            <p>The package is not published on the npm registry. Install v0.2.1 from the pinned GitHub tarball URL listed in README.md and setup.md using Node.js 22+ or any ES-module browser; it ships 11 entry points with zero runtime dependencies.</p>
+          </article>
+          <article class="arch-card">
+            <h3>Which transports and runtimes have been verified?</h3>
+            <p>Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; Chromium 153 with IndexedDB and WebSocket disconnects were checked once. Firefox, Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested.</p>
+          </article>
+          <article class="arch-card">
+            <h3>How does multiplexing keep a slow consumer or large payload from blocking other streams?</h3>
+            <p>Each stream has its own cursor, queue cap (64 frames by default), and priority lane in createFairSender. In bench-isolation.mjs, 100% of events for 98 active streams arrived while one consumer was stopped with 0 lost events, and a ready chat event waited at most 41,749 bytes behind a 5.8 MB result.</p>
+          </article>
+          <article class="arch-card">
+            <h3>What are the default frame, replay, and silence limits?</h3>
+            <p>By default, one event is capped at 8 MiB, an in-memory replay log keeps 1,024 frames, a multiplexer tracks up to 1,024 streams with 64 queued frames per stream, and longRunning() stops reconnecting after 60 minutes without receiving a byte.</p>
+          </article>
         </div>
       </div>
     </section>
   </main>
 
   <footer class="wrap cmp-foot">
-    <span>Open Resumable Chat Stream · MIT License · Haoyang (Phil) Li (phil8-li)</span>
+    <span>Open Resumable Chat Stream v0.2.1 · MIT License · <a href="https://www.haoyangli.com">Phil Li (Haoyang Li)</a></span>
     <div style="display:flex;gap:16px;flex-wrap:wrap;">
       <a href="../">Home</a>
       <a href="../setup.md">setup.md</a>

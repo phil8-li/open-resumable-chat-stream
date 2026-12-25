@@ -360,6 +360,12 @@ select:focus-visible,
   text-wrap: pretty;
 }
 
+.section-sub a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 h1 {
   font-family: var(--display);
   font-size: clamp(2.125rem, 5.2vw, 4.125rem);
@@ -2404,6 +2410,78 @@ html:not(.js-ready) .footer-stage {
 
 html:not(.js-ready) .site-footer {
   min-height: 0;
+}
+
+/* ---------- Compatibility & Limits ---------- */
+
+.compat-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-frame);
+  background: var(--surface);
+}
+
+.compat-table {
+  width: 100%;
+  min-width: 40rem;
+  border-collapse: collapse;
+  font-size: 0.9375rem;
+  text-align: left;
+}
+
+.compat-table th,
+.compat-table td {
+  padding: 14px 18px;
+  vertical-align: top;
+  color: var(--text-2);
+}
+
+.compat-table thead th {
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: var(--display);
+  font-weight: 600;
+  border-bottom: 1px solid var(--line);
+}
+
+.compat-table tbody th {
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.compat-table tbody tr + tr {
+  border-top: 1px solid var(--line);
+}
+
+.limits-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding-left: 18px;
+  list-style: disc;
+  color: var(--text-2);
+  font-size: 0.9375rem;
+}
+
+.limits-list strong {
+  color: var(--text);
+}
+
+.doc-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 14px;
+  padding: 0;
+  list-style: none;
+  font-size: 0.9375rem;
+}
+
+.doc-links a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 /* ---------- Reduced Motion ---------- */

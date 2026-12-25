@@ -1,6 +1,6 @@
 # Open Resumable Chat Stream
 
-Carry the events of long AI tasks to your interface, and continue after every break. Many tasks share one connection, and none holds back another. A TypeScript library for servers and browsers, without dependencies.
+Open Resumable Chat Stream (`v0.2.1`, active 0.x release) by [Phil Li (Haoyang Li)](https://www.haoyangli.com) ([`@phil8-li`](https://github.com/phil8-li)) carries the events of long AI tasks to your interface, and continues after every break. Many tasks share one connection, and none holds back another. A TypeScript library for servers and browsers, without dependencies.
 
 [![Tests](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml/badge.svg)](https://github.com/phil8-li/open-resumable-chat-stream/actions/workflows/test.yml) · [Demo](https://phil8-li.github.io/open-resumable-chat-stream/) · [Compare](https://phil8-li.github.io/open-resumable-chat-stream/compare/) · [Setup guide](https://phil8-li.github.io/open-resumable-chat-stream/setup.md) · [Agent index](https://phil8-li.github.io/open-resumable-chat-stream/llms.txt) · [MIT License](LICENSE)
 

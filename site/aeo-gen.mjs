@@ -24,61 +24,70 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;");
 }
 
+function buildEntityNodes() {
+  return [
+    {
+      "@type": "Person",
+      "@id": `${BASE}#author`,
+      name: ENTITY.owner.name,
+      alternateName: ENTITY.owner.alternateName,
+      url: ENTITY.owner.url,
+      sameAs: ENTITY.owner.sameAs,
+    },
+    {
+      "@type": "WebSite",
+      "@id": `${BASE}#website`,
+      url: BASE,
+      name: ENTITY.siteName,
+      description: ENTITY.description,
+      publisher: { "@id": `${BASE}#author` },
+      inLanguage: "en",
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": `${BASE}#software`,
+      name: ENTITY.name,
+      alternateName: ENTITY.packageName,
+      description: ENTITY.disambiguatingDescription,
+      url: BASE,
+      codeRepository: ENTITY.codeRepository,
+      license: ENTITY.license,
+      version: ENTITY.softwareVersion,
+      programmingLanguage: ENTITY.programmingLanguage,
+      runtimePlatform: ENTITY.runtimePlatform,
+      author: { "@id": `${BASE}#author` },
+      creator: { "@id": `${BASE}#author` },
+      image: ENTITY.ogImage,
+    },
+    {
+      "@type": "SoftwareApplication",
+      "@id": `${BASE}#app`,
+      name: ENTITY.name,
+      applicationCategory: ENTITY.applicationCategory,
+      applicationSubCategory: ENTITY.applicationSubCategory,
+      operatingSystem: ENTITY.operatingSystem,
+      softwareRequirements: ENTITY.softwareRequirements,
+      softwareVersion: ENTITY.softwareVersion,
+      url: BASE,
+      license: ENTITY.license,
+      isAccessibleForFree: true,
+      featureList: ENTITY.featureList,
+      author: { "@id": `${BASE}#author` },
+      image: ENTITY.ogImage,
+      offers: {
+        "@type": "Offer",
+        price: "0",
+        priceCurrency: "USD",
+      },
+    },
+  ];
+}
+
 function buildHomeJsonLd() {
   const graph = {
     "@context": "https://schema.org",
     "@graph": [
-      {
-        "@type": "Person",
-        "@id": `${BASE}#author`,
-        name: ENTITY.owner.name,
-        alternateName: ENTITY.owner.alternateName,
-        url: ENTITY.owner.url,
-        sameAs: ENTITY.owner.sameAs,
-      },
-      {
-        "@type": "WebSite",
-        "@id": `${BASE}#website`,
-        url: BASE,
-        name: ENTITY.siteName,
-        description: ENTITY.description,
-        publisher: { "@id": `${BASE}#author` },
-        inLanguage: "en",
-      },
-      {
-        "@type": "SoftwareSourceCode",
-        "@id": `${BASE}#software`,
-        name: ENTITY.name,
-        alternateName: ENTITY.packageName,
-        description: ENTITY.disambiguatingDescription,
-        url: BASE,
-        codeRepository: ENTITY.codeRepository,
-        license: ENTITY.license,
-        version: ENTITY.softwareVersion,
-        programmingLanguage: ENTITY.programmingLanguage,
-        runtimePlatform: ENTITY.runtimePlatform,
-        author: { "@id": `${BASE}#author` },
-        creator: { "@id": `${BASE}#author` },
-      },
-      {
-        "@type": "SoftwareApplication",
-        "@id": `${BASE}#app`,
-        name: ENTITY.name,
-        applicationCategory: ENTITY.applicationCategory,
-        applicationSubCategory: ENTITY.applicationSubCategory,
-        operatingSystem: ENTITY.operatingSystem,
-        softwareRequirements: ENTITY.softwareRequirements,
-        softwareVersion: ENTITY.softwareVersion,
-        url: BASE,
-        license: ENTITY.license,
-        featureList: ENTITY.featureList,
-        author: { "@id": `${BASE}#author` },
-        offers: {
-          "@type": "Offer",
-          price: "0",
-          priceCurrency: "USD",
-        },
-      },
+      ...buildEntityNodes(),
       {
         "@type": "WebPage",
         "@id": `${BASE}#webpage`,
@@ -86,8 +95,9 @@ function buildHomeJsonLd() {
         name: ENTITY.title,
         description: ENTITY.description,
         isPartOf: { "@id": `${BASE}#website` },
-        about: { "@id": `${BASE}#software` },
+        about: [{ "@id": `${BASE}#software` }, { "@id": `${BASE}#app` }],
         mainEntity: { "@id": `${BASE}#software` },
+        author: { "@id": `${BASE}#author` },
         dateModified: ENTITY.updatedDate,
         inLanguage: "en",
       },
@@ -100,6 +110,7 @@ function buildCompareJsonLd() {
   const graph = {
     "@context": "https://schema.org",
     "@graph": [
+      ...buildEntityNodes(),
       {
         "@type": "WebPage",
         "@id": `${ENTITY.compareUrl}#webpage`,
@@ -107,9 +118,19 @@ function buildCompareJsonLd() {
         name: `Compare ${ENTITY.name} — NDJSON vs SSE, WebSockets, and AI SDKs`,
         description: `Honest comparison of ${ENTITY.name} against browser EventSource (SSE), custom WebSockets, and full AI SDK stacks, plus technical FAQ.`,
         isPartOf: { "@id": `${BASE}#website` },
-        about: { "@id": `${BASE}#software` },
+        about: [{ "@id": `${BASE}#software` }, { "@id": `${BASE}#app` }],
+        author: { "@id": `${BASE}#author` },
+        breadcrumb: { "@id": `${ENTITY.compareUrl}#breadcrumb` },
         dateModified: ENTITY.updatedDate,
         inLanguage: "en",
+      },
+      {
+        "@type": "BreadcrumbList",
+        "@id": `${ENTITY.compareUrl}#breadcrumb`,
+        itemListElement: [
+          { "@type": "ListItem", position: 1, name: ENTITY.name, item: BASE },
+          { "@type": "ListItem", position: 2, name: "Compare", item: ENTITY.compareUrl },
+        ],
       },
       {
         "@type": "FAQPage",
@@ -149,20 +170,30 @@ function buildCompareHtml() {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Compare ${escapeHtml(ENTITY.name)} — NDJSON vs SSE &amp; WebSockets</title>
   <meta name="description" content="Compare ${escapeHtml(ENTITY.name)} against browser EventSource (SSE), custom WebSockets, and full AI SDK stacks across UTF-8 framing, acks, replay, and muxing.">
+  <meta name="robots" content="index,follow,max-image-preview:large">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#090d12">
   <link rel="canonical" href="${escapeHtml(ENTITY.compareUrl)}">
   <link rel="icon" href="../favicon.ico" sizes="any">
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="alternate" type="text/markdown" href="./index.md" title="Markdown mirror">
+  <link rel="alternate" type="text/plain" href="../llms.txt" title="Agent index">
   <link rel="preload" href="../fonts/InstrumentSans-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="../fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
   <meta property="og:type" content="website">
+  <meta property="og:site_name" content="${escapeHtml(ENTITY.siteName)}">
   <meta property="og:title" content="Compare ${escapeHtml(ENTITY.name)} — NDJSON vs SSE &amp; WebSockets">
   <meta property="og:description" content="Compare ${escapeHtml(ENTITY.name)} against EventSource, custom WebSockets, and AI SDK stacks across split UTF-8, crash-safe acks, replay rings, and multiplexing.">
   <meta property="og:url" content="${escapeHtml(ENTITY.compareUrl)}">
   <meta property="og:image" content="${escapeHtml(ENTITY.ogImage)}">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="${escapeHtml(ENTITY.ogImageAlt)}">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Compare ${escapeHtml(ENTITY.name)} — NDJSON vs SSE &amp; WebSockets">
+  <meta name="twitter:description" content="Compare ${escapeHtml(ENTITY.name)} against EventSource, custom WebSockets, and AI SDK stacks across split UTF-8, crash-safe acks, replay rings, and multiplexing.">
+  <meta name="twitter:image" content="${escapeHtml(ENTITY.ogImage)}">
+  <meta name="twitter:image:alt" content="${escapeHtml(ENTITY.ogImageAlt)}">
   <script>
     try {
       const saved = localStorage.getItem("orcs-theme");
@@ -187,6 +218,7 @@ function buildCompareHtml() {
     .cmp-table tbody tr:last-child th, .cmp-table tbody tr:last-child td { border-bottom: 0; }
     .cmp-foot { padding: 36px 0 56px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; align-items: center; font-size: 0.875rem; color: var(--text-2); }
     .cmp-foot a { color: var(--accent-text); text-decoration: none; }
+    .cmp-foot span a { text-decoration: underline; text-underline-offset: 2px; }
   </style>
   <script type="application/ld+json">
 ${buildCompareJsonLd()}
@@ -258,7 +290,7 @@ ${faqItems}
   </main>
 
   <footer class="wrap cmp-foot">
-    <span>${escapeHtml(ENTITY.name)} · MIT License · Haoyang (Phil) Li (phil8-li)</span>
+    <span>${escapeHtml(ENTITY.name)} v${escapeHtml(ENTITY.softwareVersion)} · MIT License · <a href="${escapeHtml(ENTITY.owner.url)}">${escapeHtml(ENTITY.owner.name)} (${escapeHtml(ENTITY.owner.alternateName)})</a></span>
     <div style="display:flex;gap:16px;flex-wrap:wrap;">
       <a href="../">Home</a>
       <a href="../setup.md">setup.md</a>
@@ -318,9 +350,9 @@ ${ENTITY.disambiguatingDescription}
 
 - Canonical site: ${BASE}
 - Repository: ${ENTITY.codeRepository}
-- Package: \`${ENTITY.packageName}\` (v${ENTITY.softwareVersion})
+- Package: \`${ENTITY.packageName}\` (v${ENTITY.softwareVersion}, active 0.x release)
 - License: ${ENTITY.licenseName}
-- Author: ${ENTITY.owner.name} (${ENTITY.owner.alternateName})
+- Author: [${ENTITY.owner.name} (${ENTITY.owner.alternateName})](${ENTITY.owner.url}) (\`${ENTITY.owner.handle}\`)
 - Agent setup runbook: ${BASE}setup.md
 - Comparison & FAQ: ${ENTITY.compareUrl}
 
@@ -476,10 +508,18 @@ function buildLlmsTxt() {
 
 > ${ENTITY.githubDescription}
 
-- Package: \`${ENTITY.packageName}\` (v${ENTITY.softwareVersion}, ${ENTITY.licenseName})
-- Author: ${ENTITY.owner.name} (${ENTITY.owner.alternateName})
+- Package: \`${ENTITY.packageName}\` (v${ENTITY.softwareVersion}, active 0.x release, ${ENTITY.licenseName})
+- Author: [${ENTITY.owner.name} (${ENTITY.owner.alternateName})](${ENTITY.owner.url}) (\`${ENTITY.owner.handle}\`)
 - Website: ${BASE}
 - Repository: ${ENTITY.codeRepository}
+
+## Install
+
+Pinned GitHub tarball (not on the npm registry):
+
+\`\`\`sh
+${ENTITY.installCommand}
+\`\`\`
 
 ## Core documentation
 
@@ -536,6 +576,7 @@ function buildLlmsFullTxt() {
 - Site: ${BASE}
 - Repository: ${ENTITY.codeRepository}
 - Package: \`${ENTITY.packageName}\` (v${ENTITY.softwareVersion}, ${ENTITY.licenseName})
+- Author: ${ENTITY.owner.name} (${ENTITY.owner.alternateName}) — ${ENTITY.owner.url}
 - Index: ${BASE}llms.txt
 
 ---

@@ -113,12 +113,18 @@ for (const rel of requiredFiles) {
 
 // 2. Home HTML JSON-LD & first 60 words of <main>
 const homeHtml = fs.readFileSync(path.join(SITE, "index.html"), "utf8");
+check("home-meta-tags", homeHtml.includes('name="robots"') && homeHtml.includes('property="og:site_name"') && homeHtml.includes('name="twitter:image:alt"') && homeHtml.includes('rel="alternate" type="text/plain" href="./llms.txt"'), "robots + og:site_name + twitter:image:alt + llms.txt alternate");
 const homeJsonLd = extractJsonLd(homeHtml);
 check("home-jsonld-present", homeJsonLd.length === 1);
 if (homeJsonLd[0]) {
   const graph = homeJsonLd[0]["@graph"] || [];
+  const byType = (t) => graph.find((n) => n["@type"] === t);
   const types = new Set(graph.map((n) => n["@type"]));
-  check("home-jsonld-types", types.has("Person") && types.has("WebSite") && types.has("SoftwareSourceCode") && types.has("WebPage"), [...types].join(","));
+  check("home-jsonld-types", types.has("Person") && types.has("WebSite") && types.has("SoftwareSourceCode") && types.has("SoftwareApplication") && types.has("WebPage"), [...types].join(","));
+  const person = byType("Person");
+  check("home-person-entity", person?.name === ENTITY.owner.name && person?.alternateName === ENTITY.owner.alternateName && person?.url === ENTITY.owner.url && JSON.stringify(person?.sameAs) === JSON.stringify(ENTITY.owner.sameAs), person?.url || "missing");
+  check("home-software-version", byType("SoftwareSourceCode")?.version === ENTITY.softwareVersion && !("softwareVersion" in (byType("SoftwareSourceCode") || {})) && byType("SoftwareApplication")?.softwareVersion === ENTITY.softwareVersion, ENTITY.softwareVersion);
+  check("home-webpage-date", byType("WebPage")?.dateModified === ENTITY.updatedDate, byType("WebPage")?.dateModified || "missing");
   check("home-no-faq", !types.has("FAQPage"), "FAQPage reserved for /compare/");
   check("home-no-fabricated", findFabricated(homeJsonLd[0]).length === 0);
 }
@@ -134,19 +140,23 @@ const first60 = mainText.split(" ").slice(0, 65).join(" ");
 check(
   "home-first-60-words",
   first60.includes("Open Resumable Chat Stream") &&
-    first60.includes("Haoyang (Phil) Li") &&
-    first60.includes("phil8-li") &&
+    first60.includes(ENTITY.owner.name) &&
+    first60.includes(ENTITY.owner.alternateName) &&
+    first60.includes(ENTITY.owner.handle) &&
     /\bMIT\b/.test(first60) &&
     /NDJSON/i.test(first60),
-  "name, author, phil8-li, MIT, category in first 60 words",
+  "name, author, alternateName, phil8-li, MIT, category in first 60 words",
 );
 
 // 3. Compare HTML 1:1 visible FAQ parity with FAQPage JSON-LD
 const cmpHtml = fs.readFileSync(path.join(SITE, "compare/index.html"), "utf8");
+check("compare-meta-tags", cmpHtml.includes('name="robots"') && cmpHtml.includes('property="og:site_name"') && cmpHtml.includes('name="twitter:image:alt"') && cmpHtml.includes('rel="alternate" type="text/plain" href="../llms.txt"'), "robots + og:site_name + twitter:image:alt + llms.txt alternate");
 const cmpJsonLd = extractJsonLd(cmpHtml);
 const cmpGraph = cmpJsonLd[0]?.["@graph"] || [];
+const cmpTypes = new Set(cmpGraph.map((n) => n["@type"]));
+check("compare-jsonld-types", cmpTypes.has("Person") && cmpTypes.has("WebSite") && cmpTypes.has("SoftwareSourceCode") && cmpTypes.has("SoftwareApplication") && cmpTypes.has("WebPage") && cmpTypes.has("BreadcrumbList") && cmpTypes.has("FAQPage"), [...cmpTypes].join(","));
 const faqNode = cmpGraph.find((n) => n["@type"] === "FAQPage");
-check("compare-faq-jsonld", Boolean(faqNode && Array.isArray(faqNode.mainEntity) && faqNode.mainEntity.length === ENTITY.faqs.length));
+check("compare-faq-jsonld", Boolean(faqNode && Array.isArray(faqNode.mainEntity) && faqNode.mainEntity.length >= 10 && faqNode.mainEntity.length === ENTITY.faqs.length));
 if (faqNode) {
   const strippedCmp = cmpHtml.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
   const allVisible = faqNode.mainEntity.every((q) => strippedCmp.includes(q.name) && strippedCmp.includes(q.acceptedAnswer.text));
@@ -164,13 +174,13 @@ const sitemap = fs.readFileSync(path.join(SITE, "sitemap.xml"), "utf8");
 check("sitemap-urls", sitemap.includes(`<loc>${BASE}</loc>`) && sitemap.includes(`<loc>${BASE}compare/</loc>`) && sitemap.includes(`<loc>${BASE}setup.md</loc>`) && sitemap.includes(`<loc>${BASE}llms.txt</loc>`) && sitemap.includes(`<loc>${BASE}llms-full.txt</loc>`));
 const llmsTxt = fs.readFileSync(path.join(SITE, "llms.txt"), "utf8");
 const llmsFull = fs.readFileSync(path.join(SITE, "llms-full.txt"), "utf8");
-check("llms-txt-links-full", llmsTxt.includes(`${BASE}llms-full.txt`));
+check("llms-txt-links-full", llmsTxt.includes(`${BASE}llms-full.txt`) && llmsTxt.includes(ENTITY.installCommand) && llmsTxt.includes(ENTITY.softwareVersion));
 check("llms-full-combined", llmsFull.includes(`# ${ENTITY.name}`) && llmsFull.includes("# Agent Setup Runbook") && llmsFull.includes(`# Compare ${ENTITY.name}`));
 
 // 6. README alignment with landing page & setup.md
 const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
 check("readme-title-line1", readme.trimStart().startsWith(`# ${ENTITY.name}`));
-check("readme-site-links", readme.includes(BASE) && readme.includes(`${BASE}setup.md`) && readme.includes(`${BASE}llms.txt`));
+check("readme-site-links", readme.includes(BASE) && readme.includes(`${BASE}setup.md`) && readme.includes(`${BASE}llms.txt`) && readme.includes(ENTITY.softwareVersion));
 
 // 7. Hygiene across AEO files
 const allAeoText = [...requiredFiles.map((r) => fs.readFileSync(path.join(SITE, r), "utf8")), readme].join("\n");

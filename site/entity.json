@@ -1,16 +1,17 @@
 {
   "schemaVersion": 1,
-  "updatedDate": "2026-12-24",
+  "updatedDate": "2026-12-25",
   "name": "Open Resumable Chat Stream",
   "packageName": "@phil8-li/open-resumable-chat-stream",
   "siteName": "Open Resumable Chat Stream",
   "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
   "compareUrl": "https://phil8-li.github.io/open-resumable-chat-stream/compare/",
   "ogImage": "https://phil8-li.github.io/open-resumable-chat-stream/og.jpg",
+  "ogImageAlt": "Open Resumable Chat Stream hero showing live NDJSON byte-chunk decoding, cursor-locked frame sequence, and duplicate suppression.",
   "title": "Open Resumable Chat Stream — Dependency-free NDJSON resume reader",
-  "description": "Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
+  "description": "Open Resumable Chat Stream by Phil Li (Haoyang Li): MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
   "githubDescription": "Dependency-free MIT TypeScript library that carries the events of long AI tasks over any byte stream, continues after every break, and shares one connection between many tasks.",
-  "disambiguatingDescription": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.",
+  "disambiguatingDescription": "Open-source (MIT) dependency-free TypeScript library v0.2.1 (@phil8-li/open-resumable-chat-stream) by Phil Li (Haoyang Li, phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.",
   "applicationCategory": "DeveloperApplication",
   "applicationSubCategory": "Streaming protocol library",
   "operatingSystem": "Web, Node.js",
@@ -31,11 +32,13 @@
   "installCommand": "npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564",
   "owner": {
     "type": "Person",
-    "name": "Haoyang (Phil) Li",
-    "alternateName": "phil8-li",
-    "url": "https://github.com/phil8-li",
+    "name": "Phil Li",
+    "alternateName": "Haoyang Li",
+    "handle": "phil8-li",
+    "url": "https://www.haoyangli.com",
     "sameAs": [
-      "https://github.com/phil8-li"
+      "https://github.com/phil8-li",
+      "https://www.linkedin.com/in/haoyang-li/"
     ]
   },
   "counts": {
@@ -199,6 +202,22 @@
     {
       "q": "When should I use another tool instead?",
       "a": "Use EventSource if you only need notifications from a server to a browser. Use a message broker if several services read one durable log. This package covers the way between one server process and its clients."
+    },
+    {
+      "q": "How do I install Open Resumable Chat Stream v0.2.1?",
+      "a": "The package is not published on the npm registry. Install v0.2.1 from the pinned GitHub tarball URL listed in README.md and setup.md using Node.js 22+ or any ES-module browser; it ships 11 entry points with zero runtime dependencies."
+    },
+    {
+      "q": "Which transports and runtimes have been verified?",
+      "a": "Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; Chromium 153 with IndexedDB and WebSocket disconnects were checked once. Firefox, Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested."
+    },
+    {
+      "q": "How does multiplexing keep a slow consumer or large payload from blocking other streams?",
+      "a": "Each stream has its own cursor, queue cap (64 frames by default), and priority lane in createFairSender. In bench-isolation.mjs, 100% of events for 98 active streams arrived while one consumer was stopped with 0 lost events, and a ready chat event waited at most 41,749 bytes behind a 5.8 MB result."
+    },
+    {
+      "q": "What are the default frame, replay, and silence limits?",
+      "a": "By default, one event is capped at 8 MiB, an in-memory replay log keeps 1,024 frames, a multiplexer tracks up to 1,024 streams with 64 queued frames per stream, and longRunning() stops reconnecting after 60 minutes without receiving a byte."
     }
   ]
 }

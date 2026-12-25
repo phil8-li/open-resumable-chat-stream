@@ -4,13 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Open Resumable Chat Stream — Dependency-free NDJSON resume reader</title>
-  <meta name="description" content="Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.">
+  <meta name="description" content="Open Resumable Chat Stream by Phil Li (Haoyang Li): MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.">
+  <meta name="robots" content="index,follow,max-image-preview:large">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#090d12">
   <link rel="canonical" href="https://phil8-li.github.io/open-resumable-chat-stream/">
   <link rel="icon" href="./favicon.ico" sizes="any">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="alternate" type="text/markdown" href="./index.md" title="Markdown mirror">
+  <link rel="alternate" type="text/plain" href="./llms.txt" title="Agent index">
   <link rel="preload" href="./fonts/InstrumentSans-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="./fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
   <meta property="og:type" content="website">
@@ -26,6 +28,7 @@
   <meta name="twitter:title" content="Open Resumable Chat Stream — Dependency-free NDJSON resume reader">
   <meta name="twitter:description" content="Resume NDJSON chat streams after disconnects with strict split UTF-8 decoding, atomic cursor commits, O(1) replay buffers, and N-stream multiplexing.">
   <meta name="twitter:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
+  <meta name="twitter:image:alt" content="Open Resumable Chat Stream hero showing live NDJSON byte-chunk decoding, cursor-locked frame sequence, and duplicate suppression.">
   <script>
     document.documentElement.classList.add("js-ready");
     try {
@@ -48,11 +51,12 @@
     {
       "@type": "Person",
       "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author",
-      "name": "Haoyang (Phil) Li",
-      "alternateName": "phil8-li",
-      "url": "https://github.com/phil8-li",
+      "name": "Phil Li",
+      "alternateName": "Haoyang Li",
+      "url": "https://www.haoyangli.com",
       "sameAs": [
-        "https://github.com/phil8-li"
+        "https://github.com/phil8-li",
+        "https://www.linkedin.com/in/haoyang-li/"
       ]
     },
     {
@@ -60,7 +64,7 @@
       "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#website",
       "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
       "name": "Open Resumable Chat Stream",
-      "description": "Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
+      "description": "Open Resumable Chat Stream by Phil Li (Haoyang Li): MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
       "publisher": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
       },
@@ -71,7 +75,7 @@
       "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software",
       "name": "Open Resumable Chat Stream",
       "alternateName": "@phil8-li/open-resumable-chat-stream",
-      "description": "Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.",
+      "description": "Open-source (MIT) dependency-free TypeScript library v0.2.1 (@phil8-li/open-resumable-chat-stream) by Phil Li (Haoyang Li, phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.",
       "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
       "codeRepository": "https://github.com/phil8-li/open-resumable-chat-stream",
       "license": "https://opensource.org/licenses/MIT",
@@ -89,7 +93,8 @@
       },
       "creator": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
-      }
+      },
+      "image": "https://phil8-li.github.io/open-resumable-chat-stream/og.jpg"
     },
     {
       "@type": "SoftwareApplication",
@@ -102,6 +107,7 @@
       "softwareVersion": "0.2.1",
       "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
       "license": "https://opensource.org/licenses/MIT",
+      "isAccessibleForFree": true,
       "featureList": [
         "Strict UTF-8 NDJSON framing across arbitrary byte cuts, with an 8 MiB default limit for one event",
         "Order checks that drop repeated events, report gaps, and never move the cursor after a failure",
@@ -114,6 +120,7 @@
       "author": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
       },
+      "image": "https://phil8-li.github.io/open-resumable-chat-stream/og.jpg",
       "offers": {
         "@type": "Offer",
         "price": "0",
@@ -125,17 +132,25 @@
       "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#webpage",
       "url": "https://phil8-li.github.io/open-resumable-chat-stream/",
       "name": "Open Resumable Chat Stream — Dependency-free NDJSON resume reader",
-      "description": "Open Resumable Chat Stream by Haoyang (Phil) Li: MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
+      "description": "Open Resumable Chat Stream by Phil Li (Haoyang Li): MIT TypeScript NDJSON stream reader with split UTF-8, replay buffer, gap checks, and N-stream muxing.",
       "isPartOf": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#website"
       },
-      "about": {
-        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
-      },
+      "about": [
+        {
+          "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
+        },
+        {
+          "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#app"
+        }
+      ],
       "mainEntity": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#software"
       },
-      "dateModified": "2026-12-24",
+      "author": {
+        "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
+      },
+      "dateModified": "2026-12-25",
       "inLanguage": "en"
     }
   ]
@@ -209,7 +224,7 @@
       <div class="hero-inner">
         <div class="hero-copy" data-act="1">
           <h1 id="hero-heading"><span class="hero-brand">Open Resumable Chat Stream</span> for NDJSON chat over flaky links</h1>
-          <p class="visually-hidden">Open Resumable Chat Stream (@phil8-li/open-resumable-chat-stream) is an MIT-licensed, dependency-free TypeScript NDJSON stream reader, replay buffer, and multiplexer by Haoyang (Phil) Li (phil8-li) for resuming chat streams after disconnects.</p>
+          <p class="visually-hidden">Open Resumable Chat Stream v0.2.1 (@phil8-li/open-resumable-chat-stream) is an MIT-licensed, dependency-free TypeScript NDJSON stream reader, replay buffer, and multiplexer by Phil Li (Haoyang Li, phil8-li) for resuming chat streams after disconnects.</p>
           <p class="hero-sub">Decode split UTF-8 frames, skip replayed sequences, detect gaps, buffer replay windows in O(1), and reconnect from the last acknowledged cursor with zero runtime dependencies.</p>
           <div class="hero-actions" data-act="2">
             <a class="btn btn-primary" href="#demo">Try the stream lab</a>
@@ -468,6 +483,73 @@
       </div>
     </section>
 
+    <section class="section" id="compatibility" aria-labelledby="compat-heading">
+      <div class="wrap">
+        <div class="section-head reveal">
+          <h2 id="compat-heading">Compatibility, limits and maturity</h2>
+          <p class="section-sub">Test results for v0.2.1 (active 0.x release; programs and cursors written for 0.1.0 remain wire-compatible), from <a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/COMPATIBILITY.md">docs/COMPATIBILITY.md</a>. Page updated 2026-12-25.</p>
+        </div>
+
+        <div class="compat-wrap reveal" tabindex="0" role="region" aria-labelledby="compat-heading">
+          <table class="compat-table">
+            <thead>
+              <tr>
+                <th scope="col">Runtime / transport</th>
+                <th scope="col">Status</th>
+                <th scope="col">What was tested</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Node.js 22, 24, 26</th>
+                <td>Tested</td>
+                <td>228 automated tests on macOS and Linux, examples, packed archive, and TS 5.9 strict consumers</td>
+              </tr>
+              <tr>
+                <th scope="row">HTTP, SSE &amp; MessageChannel</th>
+                <td>Tested</td>
+                <td>Loopback HTTP with <code>fetch</code>, bidirectional SSE cut at arbitrary bytes, and <code>MessageChannel</code></td>
+              </tr>
+              <tr>
+                <th scope="row">Chromium 153 &amp; WebSocket</th>
+                <td>Checked once</td>
+                <td>8-stream HTTP session across 12 cuts, <code>consumeDurable</code> with IndexedDB across 10 kills, WebSocket disconnect recovery</td>
+              </tr>
+              <tr>
+                <th scope="row">Not tested</th>
+                <td>Untested</td>
+                <td>Firefox, Safari, phones/background tabs, Windows, Bun, Deno, TLS/HTTP/2 proxies, and device energy</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="arch-grid reveal" style="margin-top: 22px;">
+          <article class="arch-card">
+            <h3>Honest limitations</h3>
+            <ul class="limits-list">
+              <li><strong>At-least-once delivery:</strong> Store state and <code>delivery.cursor</code> in one write; deduplicate external side effects with <code>(stream, epoch, sequence)</code>.</li>
+              <li><strong>Host owns auth, transport &amp; durable storage:</strong> In-memory replay logs default to 1,024 frames and do not replicate across server processes.</li>
+              <li><strong>Bounded defaults:</strong> 8 MiB max frame size, 1,024 streams × 64 queued frames, and 60-minute silence timeout under <code>longRunning()</code>.</li>
+            </ul>
+          </article>
+          <article class="arch-card">
+            <h3>Documentation</h3>
+            <p>Full contracts, error codes, migration notes, and benchmarks live in <code>docs/</code>:</p>
+            <ul class="doc-links">
+              <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/API.md" target="_blank" rel="noopener">API</a></li>
+              <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/COMPATIBILITY.md" target="_blank" rel="noopener">Compatibility</a></li>
+              <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/LIMITS.md" target="_blank" rel="noopener">Limits &amp; codes</a></li>
+              <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/RECOVERY.md" target="_blank" rel="noopener">Recovery</a></li>
+              <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/MULTIPLEXING.md" target="_blank" rel="noopener">Multiplexing</a></li>
+              <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/SERVER.md" target="_blank" rel="noopener">Server</a></li>
+              <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/PERFORMANCE.md" target="_blank" rel="noopener">Performance</a></li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
     <section class="section" id="start" aria-labelledby="start-heading">
       <div class="wrap">
         <div class="section-head reveal">
@@ -687,10 +769,10 @@
             <li><a href="https://github.com/phil8-li/open-resumable-chat-stream" target="_blank" rel="noopener">Repository</a></li>
             <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a></li>
             <li><a href="https://github.com/phil8-li/open-resumable-chat-stream/issues" target="_blank" rel="noopener">Issues</a></li>
-            <li><a href="https://github.com/phil8-li/open-answer-markdown" target="_blank" rel="noopener">Open Answer Markdown</a></li>
-            <li><a href="https://github.com/phil8-li/open-genui-protocol" target="_blank" rel="noopener">Open GenUI Protocol</a></li>
-            <li><a href="https://github.com/phil8-li/open-ios-web-shell" target="_blank" rel="noopener">Open iOS Web Shell</a></li>
-            <li><a href="https://github.com/phil8-li/open-local-voice-runtime" target="_blank" rel="noopener">Open Local Voice Runtime</a></li>
+            <li><a href="https://phil8-li.github.io/open-answer-markdown/" target="_blank" rel="noopener">Open Answer Markdown</a></li>
+            <li><a href="https://phil8-li.github.io/open-genui-protocol/" target="_blank" rel="noopener">Open GenUI Protocol</a></li>
+            <li><a href="https://phil8-li.github.io/open-ios-web-shell/" target="_blank" rel="noopener">Open iOS Web Shell</a></li>
+            <li><a href="https://phil8-li.github.io/open-local-voice-runtime/" target="_blank" rel="noopener">Open Local Voice Runtime</a></li>
           </ul>
         </div>
         <div>
@@ -707,7 +789,7 @@
 
       <details class="footer-notices">
         <summary>Licenses and font attributions</summary>
-        <p>Open Resumable Chat Stream and its landing page shaders are © 2026 Haoyang (Phil) Li (phil8-li) under the MIT License. Self-hosted typography uses Instrument Sans and Inter Variable under the SIL Open Font License 1.1 (see <code>fonts/LICENSE-OFL.txt</code> and <code>fonts/LICENSE-Inter.txt</code>).</p>
+        <p>Open Resumable Chat Stream v0.2.1 and its landing page shaders are © 2026 <a href="https://www.haoyangli.com">Phil Li (Haoyang Li)</a> (phil8-li) under the MIT License. Self-hosted typography uses Instrument Sans and Inter Variable under the SIL Open Font License 1.1 (see <code>fonts/LICENSE-OFL.txt</code> and <code>fonts/LICENSE-Inter.txt</code>).</p>
       </details>
     </div>
   </footer>
