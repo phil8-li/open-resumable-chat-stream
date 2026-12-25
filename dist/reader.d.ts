@@ -1,6 +1,6 @@
 import { type ChatErrorCode } from "./decoder.js";
-import type { Retry } from "./protocol.js";
-import { type ReplayWindowExpiredError } from "./sequence.js";
+import { type Retry } from "./protocol.js";
+import { type ReplayCheck, type ReplayWindowExpiredError } from "./sequence.js";
 import { type Cursor, type Frame, type StreamEnd } from "./wire.js";
 export type BackpressureStrategy = "error" | "wait";
 /** Observer events intentionally contain no frames, payloads, errors, or messages. */
@@ -68,6 +68,8 @@ export type FrameReader<T> = AsyncGenerator<Required<FrameDelivery<T>>, void, un
     stats: () => StreamStats;
     /** How the stream ended, once its last frame arrived. */
     ended: () => StreamEnd | undefined;
+    /** The last acknowledged position, or that of the last snapshot. */
+    committed?: () => Cursor;
 };
 export type ReadFramesOptions<T> = {
     cursor: Cursor;
@@ -92,6 +94,21 @@ export type ReadFramesOptions<T> = {
     idleTimeoutMs?: number;
     /** Longest wait for the source to close (default 500). */
     closeTimeoutMs?: number;
+    /** Compare repeated events. They go through `parse` too. One check for each stream. */
+    replay?: ReplayCheck<T>;
+    /**
+     * A mismatch stops the reader with `REPLAY_CONFLICT` or `REPLAY_UNVERIFIED`. Returning "continue"
+     * overrides this only when the reader was already dropping the repeat.
+     */
+    onReplayMismatch?: (mismatch: ReplayMismatch) => "continue" | "stop";
+};
+export type ReplayMismatch = {
+    outcome: "conflict" | "evicted";
+    /** False on redelivery of an unacknowledged event. A mismatch there always stops the reader. */
+    dropped: boolean;
+    stream: string;
+    sequence: number;
+    epoch?: string;
 };
 export type ResumableConnect = (cursor: Cursor, signal?: AbortSignal) => AsyncIterable<Uint8Array> | Promise<AsyncIterable<Uint8Array>>;
 export type ResumableReconnectInfo = {

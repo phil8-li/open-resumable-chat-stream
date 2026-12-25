@@ -251,7 +251,7 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
   const calls = {
     readFrames: [{ cursor, parse }, o => lib.readFrames((async function* () { yield new Uint8Array(1) })(), o).next(), {
       parse: undefined, maxBytes: 0, maxPendingBytes: 0, maxQueuedFrames: 0, maxQueuedBytes: 1.5, highWaterMarkFrames: 0, highWaterMarkBytes: -1,
-      backpressure: "drop", completion: "done", idleTimeoutMs: 0, closeTimeoutMs: -1,
+      backpressure: "drop", completion: "done", idleTimeoutMs: 0, closeTimeoutMs: -1, replay: { check: hook }, onReplayMismatch: null,
     }],
     readResumableFrames: [{ cursor, parse }, o => lib.readResumableFrames(connect, o).next(), {
       parse: 1, maxReconnects: -1, backoffMs: NaN, retry: {}, connectTimeoutMs: "1", onResync: 1,
@@ -260,6 +260,11 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
     consumeDurable: [{ stream: "s", connect, parse, store, initial: hook, apply: hook }, lib.consumeDurable, {
       store: {}, initial: 0, apply: undefined, saveEveryFrames: 0, saveEveryMs: -1,
     }],
+    consumeTwoPhase: [{ source: (async function* () {})(), cursor, apply: hook }, ({ source, ...o }) => lib.consumeTwoPhase(source, o), {
+      source: {}, cursor: undefined, apply: undefined, validate: null, eventId: null, onCommit: null,
+    }],
+    settlePending: [{}, o => lib.settlePending({ cursor, committed: cursor }, o.outcome), { outcome: "maybe" }],
+    createReplayCheck: [{ eventId: hook }, lib.createReplayCheck, { eventId: null, maxEntries: 0 }],
     createStreamSession: [{ connect, parse, retry }, lib.createStreamSession, {
       connect: undefined, retry: {}, parse: undefined, idleTimeoutMs: 0, connectTimeoutMs: NaN, closeTimeoutMs: "1", maxStreams: 0,
       maxQueuedFramesPerStream: 0, maxQueuedBytes: 0, maxBytes: 0,

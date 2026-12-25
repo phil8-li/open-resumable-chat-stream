@@ -1,5 +1,6 @@
 import { CHAT_STREAM_MAX_FRAME_BYTES, ChatProtocolError } from "./decoder.js";
 import { advance, checkFrame, createLane, dropHeld, HELD, laneCheckpoint, laneCursor, noticeError, payloadOf, } from "./lane.js";
+import { drained } from "./protocol.js";
 import { FrameScanner } from "./scanner.js";
 import { classifyStreamError, StreamInterruptedError } from "./sequence.js";
 import { checkpointCursor } from "./wire.js";
@@ -60,7 +61,9 @@ export function reader(initial, parse, maxBytes, signal) {
             if (value !== HELD) {
                 const frame = frameOf(scanner, stream, parse(value));
                 signal?.throwIfAborted();
-                if (accept(frame) !== undefined) {
+                const result = accept(frame);
+                if (result !== undefined) {
+                    drained(result);
                     throw new ChatProtocolError("Expected synchronous callback returning undefined", "INVALID_CALLBACK");
                 }
                 signal?.throwIfAborted();
@@ -128,6 +131,12 @@ function validateOptions(options, maxReconnects) {
     if (options.backoffMs !== undefined && typeof options.backoffMs !== "function") {
         validateDelay(options.backoffMs);
     }
+    if (options.replay !== undefined && (typeof options.replay?.check !== "function" || typeof options.replay.reset !== "function")) {
+        throw new ChatProtocolError("Invalid replay check", "INVALID_OPTIONS");
+    }
+    if (options.onReplayMismatch !== undefined && typeof options.onReplayMismatch !== "function") {
+        throw new ChatProtocolError("Invalid onReplayMismatch", "INVALID_OPTIONS");
+    }
     const { completion, retry, onResync, idleTimeoutMs, connectTimeoutMs, closeTimeoutMs } = options;
     if (completion !== undefined && completion !== "eof" && completion !== "end") {
         throw new ChatProtocolError("Invalid completion", "INVALID_OPTIONS");
@@ -186,6 +195,7 @@ function frameStream(connect, options, resumable) {
         framesDelivered: 0, duplicatesSuppressed: 0, bytesDecoded: 0, bufferedBytes: 0,
         queuedFrames: 0, queuedBytes: 0, peakQueuedFrames: 0, peakQueuedBytes: 0, reconnects: 0,
     };
+    let committed;
     let lane;
     let scanner;
     let input;
@@ -282,11 +292,10 @@ function frameStream(connect, options, resumable) {
     }
     async function* generate() {
         const maxReconnects = resumable ? options?.maxReconnects ?? 3 : 0;
-        const { parse, maxQueuedFrames = 1, maxQueuedBytes = Infinity, backpressure = "error", highWaterMarkFrames = Infinity, highWaterMarkBytes = Infinity, completion = "eof", idleTimeoutMs, closeTimeoutMs = 500, maxBytes = CHAT_STREAM_MAX_FRAME_BYTES, } = options ?? {};
+        const { parse, maxQueuedFrames = 1, maxQueuedBytes = Infinity, backpressure = "error", highWaterMarkFrames = Infinity, highWaterMarkBytes = Infinity, completion = "eof", idleTimeoutMs, closeTimeoutMs = 500, maxBytes = CHAT_STREAM_MAX_FRAME_BYTES, replay, onReplayMismatch, } = options ?? {};
         const { shouldReconnect, backoffMs = 0, onReconnect, retry, connectTimeoutMs, keepDeliveries: keep = false, onResync, } = resumable && options ? options : {};
         const unlimited = retry !== undefined || maxReconnects === Infinity;
         const linked = resumable && (retry ?? idleTimeoutMs ?? connectTimeoutMs) !== undefined;
-        let committed;
         /** Deliveries of an older generation cannot be acknowledged. */
         let generation = 0;
         let high = false;
@@ -356,6 +365,39 @@ function frameStream(connect, options, resumable) {
                 throw cut && completion === "end" ? incomplete() : error;
             }
         }
+        /** A repeated value in parts has no frame: the reader never joins its text again. */
+        function compare(current, frame, lastSequence) {
+            const { stream, sequence, epoch } = current;
+            // A failure of host code is not a transport failure, so nobody retries it.
+            consumer = true;
+            const outcome = frame === undefined ? "evicted" : replay.check(frame, lastSequence);
+            if (outcome !== "new" && outcome !== "duplicate") {
+                if (outcome !== "conflict" && outcome !== "evicted") {
+                    drained(outcome);
+                    throw new ChatProtocolError("Expected a synchronous replay.check outcome", "INVALID_CALLBACK");
+                }
+                const dropped = lastSequence > 0;
+                const answer = onReplayMismatch?.({ outcome, dropped, stream, sequence, ...(epoch !== undefined && { epoch }) });
+                if (!dropped || answer !== "continue") {
+                    drained(answer);
+                    const error = outcome === "conflict"
+                        ? new ChatProtocolError("A repeated position has another event.", "REPLAY_CONFLICT")
+                        : new ChatProtocolError("A repeated event cannot be compared.", "REPLAY_UNVERIFIED");
+                    reportFailure(error, false);
+                    throw error;
+                }
+            }
+            consumer = false;
+            checkOpen();
+            return outcome;
+        }
+        function parsed(value) {
+            parser = true;
+            const data = parse(value);
+            parser = false;
+            checkOpen();
+            return data;
+        }
         /**
          * The next delivery from the bytes in memory. WAIT: the queue is full. Undefined: nothing left, or the
          * stream ended. Synchronous, so that a pull with a frame in memory does not pay for the generator.
@@ -370,9 +412,22 @@ function frameStream(connect, options, resumable) {
                     throw new ChatProtocolError("Wrong stream", "WRONG_STREAM");
                 if (current.notice !== undefined)
                     throw noticeError(stream, current.notice);
+                const prevEnd = here.end;
                 next = checkFrame(here, current);
                 if (next === -1) {
-                    stats.duplicatesSuppressed++;
+                    if (replay !== undefined && current.part === current.parts) {
+                        // A continued evicted repeat can be the only end marker after restart. A conflict never is.
+                        const nextEnd = here.end;
+                        here.end = prevEnd;
+                        const frame = current.part === undefined ? frameOf(current, stream, parsed(current.data)) : undefined;
+                        const outcome = compare(current, frame, here.sequence);
+                        if (outcome === "duplicate")
+                            stats.duplicatesSuppressed++;
+                        if (outcome !== "conflict")
+                            here.end = nextEnd;
+                    }
+                    else
+                        stats.duplicatesSuppressed++;
                     continue;
                 }
                 lineBytes = here.heldBytes + current.bytes;
@@ -403,11 +458,9 @@ function frameStream(connect, options, resumable) {
                 return WAIT;
             }
             const value = payloadOf(here, current, current.bytes, maxBytes);
-            parser = true;
-            const data = parse(value);
-            parser = false;
-            checkOpen();
-            const frame = frameOf(current, stream, data);
+            const frame = frameOf(current, stream, parsed(value));
+            if (replay !== undefined)
+                compare(current, frame, 0);
             const after = here.held === undefined ? here.sequence : here.heldAfter;
             const bytes = lineBytes;
             advance(here, current, next);
@@ -679,6 +732,11 @@ function frameStream(connect, options, resumable) {
                         checkOpen();
                         lane = createLane(start);
                         committed = start;
+                        consumer = true;
+                        if (drained(replay?.reset())) {
+                            throw new ChatProtocolError("Expected a synchronous replay.reset", "INVALID_CALLBACK");
+                        }
+                        consumer = false;
                         generation++;
                         stats.queuedFrames = stats.queuedBytes = 0;
                         high = false;
@@ -687,6 +745,8 @@ function frameStream(connect, options, resumable) {
                         continue;
                     }
                     catch (caught) {
+                        if (consumer)
+                            throw caught;
                         checkOpen();
                         // The snapshot often fails for the same reason as the stream, so it follows the same retry policy.
                         error = caught;
@@ -799,5 +859,6 @@ function frameStream(connect, options, resumable) {
         bufferedBytes: (scanner?.bufferedBytes ?? 0) + (lane?.heldBytes ?? 0),
     });
     gen.ended = () => lane?.end;
+    gen.committed = () => ({ ...(committed ?? checkpointCursor(options?.cursor)) });
     return gen;
 }

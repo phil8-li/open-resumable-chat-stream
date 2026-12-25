@@ -33,6 +33,7 @@ More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test t
 | [test-wire.mjs](../test-wire.mjs) | Scanner, encoder, events, adapters | The new scanner against a frozen copy of the old decoder: every cut of a corpus and 20,000 random changes |
 | [test-log.mjs](../test-log.mjs) | Log, parts, `restore`, sender | 50,000 random operations against a plain array |
 | [test-recovery.mjs](../test-recovery.mjs) | Receive rules, readers, retry, `consumeDurable` | Virtual clock for outages. 100 real `SIGKILL` at four points. |
+| [test-two-phase.mjs](../test-two-phase.mjs) | Two-phase effects and bounded replay checks | Failures before and after a write, interrupted transports, snapshots, replay mismatches and callback rejections |
 | [test-mux.mjs](../test-mux.mjs) | Multiplexer and session | 3,000 random schedules of 20 streams against a model. Compiles a strict consumer of 0.1.0. |
 | [test-tasks.mjs](../test-tasks.mjs) | All parts together | The state of each client must equal the state of the server |
 | [test-docs.mjs](../test-docs.mjs) | This documentation | Runs every JavaScript sample. Every public name and error code must be described, and every link must work. |
@@ -46,7 +47,7 @@ A test name that begins with a letter and a number, for example `R04`, belongs t
 | Budget | Limit | Check |
 | --- | --- | --- |
 | Runtime dependencies | 0 | `test-pack.sh` |
-| `dist/`, each file with gzip | 102,562 bytes (the measured size plus 3 %) | `test-pack.sh` |
+| `dist/`, each file with gzip | 106,625 bytes (103,519 measured with two-phase consumption and bounded replay checks, plus 3 %) | `test-pack.sh` |
 | Bytes in front of a ready chat event, next to a 5.8 MB value | 65,536 | `test-log.mjs` |
 | Memory of an acknowledged event after a small collection | 100 bytes | `test-mux.mjs` |
 | Memory that an adapter keeps for each chunk that it gave away | 100 bytes | `test-wire.mjs` |
@@ -54,7 +55,7 @@ A test name that begins with a letter and a number, for example `R04`, belongs t
 
 If a needed change passes a size limit, measure again and change the number in the same commit, with the reason.
 
-The goal for the archive was 70 kB. It has 39 files and about 93 kB, and nothing was removed to reach the goal.
+The goal for the archive was 70 kB. It has 39 files and about 97 kB, and nothing was removed to reach the goal.
 
 ## Site
 

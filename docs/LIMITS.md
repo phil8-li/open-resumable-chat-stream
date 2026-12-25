@@ -17,6 +17,8 @@ Every buffer has a limit, and every limit has an answer. Nothing is dropped with
 | Reconnects without `retry` | `maxReconnects` | 3 for the life of the stream | throws the last error |
 | Outage with `createRetry()` | `giveUpAfterMs` | 60 minutes without one byte | throws the last error |
 | Silence, connect, close | `idleTimeoutMs`, `connectTimeoutMs`, `closeTimeoutMs` | off, off, 500 ms; `longRunning()` sets 45 s and 15 s | reconnects |
+| Event IDs in `createReplayCheck` | `maxEntries` | 1,024 | forgets the oldest position; a repeat outside the window is unverified |
+| Length of an `eventId` | none | 1 to 1,024 UTF-16 code units | `INVALID_CALLBACK` outside this range |
 | Events that `consumeDurable` applied and did not save | 2 x `saveEveryFrames` | 128 | the reader waits for the save |
 | **Session and multiplexer** | | | with `isolate`, which a session always uses |
 | Events without `ack()`, each stream | `maxQueuedFramesPerStream` | 64 | the stream parks |
@@ -69,6 +71,8 @@ Errors of your `parse`, `apply`, `save` and loop body reach you unchanged. Nobod
 
 | Code | Meaning | What you do |
 | --- | --- | --- |
+| `REPLAY_CONFLICT` | A repeated position has a different event ID | Stop and check the history. |
+| `REPLAY_UNVERIFIED` | A repeat cannot be compared, including after restart or for a value in parts | Check the history or obtain a snapshot. |
 | `REPLAY_WINDOW_EXPIRED` | The history after the cursor is gone. `reason`: `evicted`, `ahead` or `epoch` | Snapshot. If `evicted` is frequent, keep more in the log. |
 | `REQUEST_REJECTED` | The server refused: a 4xx, or a `refused` notice | Sign in again, or tell the user. A retry does not help. |
 | `SEQUENCE_GAP` | An event is missing (`IncompleteChatStreamError`) | The sender skipped one. Load a snapshot, and repair the sender. |
