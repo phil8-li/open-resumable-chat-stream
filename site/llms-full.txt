@@ -1,0 +1,240 @@
+# Open Resumable Chat Stream — Complete Documentation
+
+> Canonical single-file documentation combining Overview (`index.md`), Agent Setup Runbook (`setup.md`), and Comparison & FAQ (`compare/index.md`).
+
+- Site: https://phil8-li.github.io/open-resumable-chat-stream/
+- Repository: https://github.com/phil8-li/open-resumable-chat-stream
+- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1, MIT)
+- Index: https://phil8-li.github.io/open-resumable-chat-stream/llms.txt
+
+---
+
+# Open Resumable Chat Stream
+
+Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-chat-stream) by Haoyang (Phil) Li (phil8-li) for resuming NDJSON event streams after disconnects. It has a client side (readers with a retry policy, a durable consumer, and a session that carries many streams over one connection) and a server side (a bounded replay log and a fair sender). It checks order, removes repeated events, reports gaps and expired history, and leaves transport, authorization and durable storage to the host.
+
+- Canonical site: https://phil8-li.github.io/open-resumable-chat-stream/
+- Repository: https://github.com/phil8-li/open-resumable-chat-stream
+- Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1)
+- License: MIT
+- Author: Haoyang (Phil) Li (phil8-li)
+- Agent setup runbook: https://phil8-li.github.io/open-resumable-chat-stream/setup.md
+- Comparison & FAQ: https://phil8-li.github.io/open-resumable-chat-stream/compare/
+
+## Facts
+
+- **Runtime dependencies**: 0. The packed archive has 39 files and 93 kB.
+- **Tests**: 228, on Node.js 22, 24 and 26
+- **Entry points**: 11, with 38 runtime names
+- **Measured** (development machine, Apple M5 Pro, Node.js 24.24, under load from other work; 0.1.0 (4d01e6e) against 0.2.0 (e3b549d)):
+  - Isolation: 100 % of the events of 98 working streams arrive while one consumer is stopped, and the stopped stream loses 0 of 1,000. A chat event that is ready waits for at most 41,749 bytes behind a 5.8 MB result (node bench-isolation.mjs)
+  - Multiplexer: 0.68 of the CPU time of 0.1.0 for short text and 0.80 to 0.85 for objects, 100 streams
+  - Reader: 0.64 of the CPU time of 0.1.0 for readFrames with short text
+  - Server: 27 ms of CPU time instead of 669 ms when 1,000 clients reconnect and each reads 1,024 events
+  - Soak: 30 real minutes, 100 streams over loopback HTTP, 2,441,000 events, 0 missing, 0 repeated
+- Goals that were missed, and what became slower or larger: https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/PERFORMANCE.md
+
+## Capabilities
+
+- Strict UTF-8 NDJSON framing across arbitrary byte cuts, with an 8 MiB default limit for one event
+- Order checks that drop repeated events, report gaps, and never move the cursor after a failure
+- Recovery for long tasks: growing random delays, limits for silence, an explicit end, run identity, and snapshots when the history is gone
+- Durable consumer that stores state and cursor in one write
+- Many streams over one connection, where a stopped consumer or a large result does not delay the others
+- Bounded replay log and fair sender for the server, with priorities, windows and large values in parts
+- Zero runtime dependencies, no telemetry, and no payload in errors and statistics
+
+## Entry points
+
+- `@phil8-li/open-resumable-chat-stream` — Readers, retry policy and encoders (encode, encodeBatch, reader, readFrames, readResumableFrames, createRetry, longRunning, and everything below)
+- `@phil8-li/open-resumable-chat-stream/durable` — Follows one stream and stores your state and its cursor in one write (consumeDurable)
+- `@phil8-li/open-resumable-chat-stream/session` — Many streams over one connection that repairs itself, one async iterator for each (createStreamSession)
+- `@phil8-li/open-resumable-chat-stream/multiplexer` — The synchronous core of a session, for hosts that own the connection (createStreamMultiplexer, DEFAULT_MAX_STREAMS, DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM, DEFAULT_MAX_QUEUED_BYTES)
+- `@phil8-li/open-resumable-chat-stream/replay` — The bounded log of one stream, with run identity, end, pages, parts and restore (createReplayBuffer, DEFAULT_REPLAY_MAX_FRAMES)
+- `@phil8-li/open-resumable-chat-stream/sender` — One sender for each connection: priorities, fair turns, windows, heartbeats (createFairSender, parseStreamRequest)
+- `@phil8-li/open-resumable-chat-stream/adapters` — HTTP, SSE, WebSocket, message ports and objects in memory (fetchFrames, fromReadableStream, fromMessages, fromSse, toSse, fromFrames)
+- `@phil8-li/open-resumable-chat-stream/events` — Twelve optional event types for text, tools, tasks, results and patches (parseEvent, isKnownEvent)
+- `@phil8-li/open-resumable-chat-stream/decoder` — Strict UTF-8 line decoder and the error class with stable codes (ChatNdjsonDecoder, ChatProtocolError, CHAT_STREAM_MAX_FRAME_BYTES)
+- `@phil8-li/open-resumable-chat-stream/sequence` — The order rule and the error classes (StreamInterruptedError, IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence)
+- `@phil8-li/open-resumable-chat-stream/transport` — A test fixture with a fixed seed that cuts, repeats, drops and breaks a stream (createMemoryTransport)
+
+## Quickstart
+
+```sh
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564
+```
+
+The [README](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/README.md) has a program that you can run at once.
+
+## Errors
+
+`classifyStreamError(error).kind` names the group:
+
+- `recoverable`: a broken or silent connection. The readers connect again.
+- `resync_required`: the server no longer has the history. Load a snapshot and continue from its cursor.
+- `protocol`: wrong data or a wrong call, with a stable `code`. Never skip the event.
+- `aborted`: you stopped it.
+
+Every code with what to do: https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/LIMITS.md
+
+---
+
+# Agent Setup Runbook — Open Resumable Chat Stream
+
+Canonical URL: https://phil8-li.github.io/open-resumable-chat-stream/setup.md
+Package: `@phil8-li/open-resumable-chat-stream` (v0.2.1, MIT)
+Repository: https://github.com/phil8-li/open-resumable-chat-stream
+
+## You need
+
+- Node.js 22 or newer, and npm
+- For a client in the browser: ES modules
+
+## Step 1: Install
+
+The package is not on the npm registry. Install one commit:
+
+```sh
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564
+```
+
+## Step 2: Check the installation
+
+Run the quick start of the [README](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/README.md). It prints eight words over two connections and ends with "completed after 2 connections".
+
+## Step 3: Client
+
+One stream, with a state that survives a crash:
+
+```js
+import { consumeDurable, fetchFrames, longRunning } from "@phil8-li/open-resumable-chat-stream"
+
+export function follow(task, store, signal) {
+  return consumeDurable({
+    ...longRunning(),
+    stream: task,
+    connect: fetchFrames({
+      request: ({ stream, afterSequence, epoch }) => ({
+        url: `/stream?${new URLSearchParams({ stream, after: afterSequence, ...(epoch && { epoch }) })}`,
+      }),
+    }),
+    parse: value => value, // validate your events here
+    store, // load(stream) and save(stream, checkpoint): one atomic write
+    initial: () => [],
+    apply: (events, { data }) => [...events, data],
+    signal,
+  })
+}
+```
+
+Add `snapshot` when the server can lose history. Many streams over one connection: https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/MULTIPLEXING.md
+
+## Step 4: Server
+
+```js
+import { pipeline } from "node:stream/promises"
+import { createFairSender, createReplayBuffer, parseStreamRequest } from "@phil8-li/open-resumable-chat-stream"
+
+export const logs = new Map()
+
+export function startTask(stream) {
+  const log = createReplayBuffer({ stream, epoch: crypto.randomUUID(), maxFrameBytes: 16_384 })
+  logs.set(stream, log)
+  return log // log.append(event) for each event, log.end(event) for the last one
+}
+
+// GET /stream?stream=<name>&after=<sequence>&epoch=<epoch>
+export async function serve(req, res) {
+  const query = new URL(req.url, "http://localhost").searchParams
+  const sender = createFairSender({ resolve: stream => logs.get(stream), closeWhenDone: true }) // authorize here
+  try {
+    sender.request(parseStreamRequest({
+      type: "open", stream: query.get("stream"), afterSequence: Number(query.get("after")), epoch: query.get("epoch") ?? undefined,
+    }))
+  } catch {
+    return res.writeHead(400).end()
+  }
+  res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
+  res.on("close", () => sender.close())
+  await pipeline(sender, res).catch(() => {}) // a client that leaves does not stop the task
+}
+```
+
+## Rules
+
+1. Every run has a new `epoch`, and the last event goes through `log.end()`. Without them a restart is invisible, and a short stream cannot be told from a finished one.
+2. Store the state and the cursor in one write.
+3. Effects outside that state can happen twice. Use `(stream, epoch, sequence)` as the idempotency key.
+4. On an error, read `classifyStreamError(error).kind`. Codes and actions: https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/LIMITS.md
+5. If something does not work: https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/TROUBLESHOOTING.md
+
+## Work on the package itself
+
+```sh
+git clone https://github.com/phil8-li/open-resumable-chat-stream.git
+cd open-resumable-chat-stream
+npm ci
+npm run typecheck
+npm test
+npm run test:integration
+```
+
+Expected: 0 type errors, 228 tests pass, and the packed archive works in an empty project. Then read https://github.com/phil8-li/open-resumable-chat-stream/blob/main/AGENTS.md
+
+---
+
+# Compare Open Resumable Chat Stream
+
+Canonical URL: https://phil8-li.github.io/open-resumable-chat-stream/compare/
+Repository: https://github.com/phil8-li/open-resumable-chat-stream
+License: MIT · Author: Haoyang (Phil) Li (phil8-li)
+
+## Protocol and runtime comparison
+
+| Capability | Open Resumable Chat Stream | Browser EventSource (SSE) | Custom WebSockets | Full AI SDK stack |
+| --- | --- | --- | --- | --- |
+| Runtime dependencies | 0 | 0 (EventSource is built in, GET only) | 0 in browsers, a library on most servers | The SDK and its packages |
+| Characters cut between network chunks | Joined, and bad bytes stop with an error | The browser decodes the text | Each message arrives whole | Depends on the SDK |
+| Missing or repeated events | Every event has a number. Repeats are dropped, a gap is an error | Last-Event-ID is a text without an order check | Your application must design it | Depends on the SDK |
+| Position after a crash | You store the cursor with your state, before or after any event | The browser moves Last-Event-ID when the event arrives | Your application must build it | Depends on the SDK |
+| Server started again | Another run identity asks for a snapshot | Not visible to the browser | Your application must build it | Depends on the SDK |
+| Many streams on one connection | Included, with priorities and separate limits | One stream for each EventSource | Your application must build the routing | Depends on the SDK |
+| Authorization, storage and transport | Yours. Works over fetch, SSE, WebSocket and message ports | HTTP GET with cookies | WebSocket only | Depends on the SDK |
+
+## When it fits
+
+- You stream answers, tool events or the progress of long tasks, and connections break or servers restart.
+- Several tasks share one connection, and none may hold back another.
+- You want to keep authorization, storage and transport in your own code.
+
+## When another tool fits
+
+- You only need notifications from a server to a browser: use `EventSource`.
+- You send binary data in both directions: use WebSockets or WebTransport.
+- Several services read one durable log: use a message broker.
+
+## Frequently asked technical questions
+
+### Can a side effect happen twice after a crash?
+
+Yes, if it is outside the state that you store. Delivery is at least once. If you store your state and the cursor in one write, for example with consumeDurable, that state has each event once. For an e-mail or a call to another service, use (stream, epoch, sequence) as the idempotency key.
+
+### What must the server do so that clients can continue?
+
+Keep a log for each stream with createReplayBuffer, give each run its own epoch, mark the last event with end(), and send pages after the position that the client names. createFairSender does the last part for many streams.
+
+### What happens when the server restarts?
+
+The new run has another epoch, so the client gets ReplayWindowExpiredError with the reason epoch, loads a snapshot and continues from there. If you store each line before you send it, restore() continues the same run and the client notices only a short break. The server guide shows the order: a second log makes the lines, you store them, and then the log that the senders read gets the event.
+
+### What is the difference between sequence and cursor?
+
+sequence starts at 1 and grows by 1 for each event of a stream. The checkpoint that you store is called a cursor and holds the stream, the last sequence and the epoch. It can also hold a number of your own log, which may skip.
+
+### Can I use it in the browser as well as Node.js?
+
+Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A session and a durable consumer with IndexedDB were checked in headless Chromium 153. Firefox, Safari and phones were not tested.
+
+### When should I use another tool instead?
+
+Use EventSource if you only need notifications from a server to a browser. Use a message broker if several services read one durable log. This package covers the way between one server process and its clients.

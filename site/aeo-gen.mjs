@@ -152,6 +152,7 @@ function buildCompareHtml() {
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#090d12">
   <link rel="canonical" href="${escapeHtml(ENTITY.compareUrl)}">
+  <link rel="icon" href="../favicon.ico" sizes="any">
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="alternate" type="text/markdown" href="./index.md" title="Markdown mirror">
   <link rel="preload" href="../fonts/InstrumentSans-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -266,6 +267,7 @@ ${faqItems}
       <a href="${escapeHtml(ENTITY.codeRepository)}" target="_blank" rel="noopener">GitHub</a>
     </div>
   </footer>
+  <script type="module">const t=()=>import("../track.js").then(m=>m.initTracking?.()).catch(()=>{});document.readyState==="complete"?t():addEventListener("load",t,{once:true});</script>
 </body>
 </html>
 `;
@@ -484,6 +486,7 @@ function buildLlmsTxt() {
 - [Setup for agents](${BASE}setup.md): install, a client, a server, and five rules
 - [Overview](${BASE}index.md): facts, measurements, entry points, errors
 - [Comparison and questions](${BASE}compare/index.md): EventSource, WebSockets and SDKs
+- [Complete single-file documentation](${BASE}llms-full.txt): overview, agent setup, comparison and FAQ in one file
 
 ## Facts
 
@@ -525,6 +528,30 @@ function buildRobotsTxt() {
   return `${blocks}\n\nSitemap: ${BASE}sitemap.xml\n`;
 }
 
+function buildLlmsFullTxt() {
+  return `# ${ENTITY.name} — Complete Documentation
+
+> Canonical single-file documentation combining Overview (\`index.md\`), Agent Setup Runbook (\`setup.md\`), and Comparison & FAQ (\`compare/index.md\`).
+
+- Site: ${BASE}
+- Repository: ${ENTITY.codeRepository}
+- Package: \`${ENTITY.packageName}\` (v${ENTITY.softwareVersion}, ${ENTITY.licenseName})
+- Index: ${BASE}llms.txt
+
+---
+
+${buildIndexMd().trim()}
+
+---
+
+${buildSetupMd().trim()}
+
+---
+
+${buildCompareMd().trim()}
+`;
+}
+
 function buildSitemapXml() {
   const urls = [
     { loc: BASE, priority: "1.0" },
@@ -533,6 +560,7 @@ function buildSitemapXml() {
     { loc: `${BASE}index.md`, priority: "0.7" },
     { loc: `${BASE}compare/index.md`, priority: "0.6" },
     { loc: `${BASE}llms.txt`, priority: "0.7" },
+    { loc: `${BASE}llms-full.txt`, priority: "0.7" },
   ];
   const items = urls
     .map((u) => `  <url>\n    <loc>${u.loc}</loc>\n    <lastmod>${ENTITY.updatedDate}</lastmod>\n    <priority>${u.priority}</priority>\n  </url>`)
@@ -579,6 +607,7 @@ const outputs = new Map([
   [path.join(SITE, "index.md"), buildIndexMd()],
   [path.join(SITE, "setup.md"), buildSetupMd()],
   [path.join(SITE, "llms.txt"), buildLlmsTxt()],
+  [path.join(SITE, "llms-full.txt"), buildLlmsFullTxt()],
   [path.join(SITE, "robots.txt"), buildRobotsTxt()],
   [path.join(SITE, "sitemap.xml"), buildSitemapXml()],
 ]);

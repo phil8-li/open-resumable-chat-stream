@@ -12,6 +12,7 @@
 - [Setup for agents](https://phil8-li.github.io/open-resumable-chat-stream/setup.md): install, a client, a server, and five rules
 - [Overview](https://phil8-li.github.io/open-resumable-chat-stream/index.md): facts, measurements, entry points, errors
 - [Comparison and questions](https://phil8-li.github.io/open-resumable-chat-stream/compare/index.md): EventSource, WebSockets and SDKs
+- [Complete single-file documentation](https://phil8-li.github.io/open-resumable-chat-stream/llms-full.txt): overview, agent setup, comparison and FAQ in one file
 
 ## Facts
 
