@@ -1,4 +1,6 @@
+import { ChatProtocolError } from "./decoder.js"
 import type { ReplayExpiryReason } from "./sequence.js"
+import type { Frame } from "./wire.js"
 
 export type Priority = "interactive" | "normal" | "background"
 
@@ -31,4 +33,18 @@ export type Retry = {
   progress: (newFrame: boolean) => void
   /** Replaces the timer, for example to wake early on an `online` event. */
   wait?: (delayMs: number, signal?: AbortSignal) => Promise<void>
+}
+
+/** Host code returned a promise where nobody waits for one. Its rejection must not become an unhandled one. */
+export function drained(value: unknown): boolean {
+  if (typeof (value as { then?: unknown } | null | undefined)?.then !== "function") return false
+  Promise.resolve(value).catch(() => {})
+  return true
+}
+
+export function eventIdOf<T>(eventId: (frame: Frame<T>) => string, frame: Frame<T>): string {
+  const id: unknown = eventId(frame)
+  if (typeof id === "string" && id !== "" && id.length <= 1024) return id
+  drained(id)
+  throw new ChatProtocolError("Expected eventId to return a text of 1 to 1,024 characters", "INVALID_CALLBACK")
 }

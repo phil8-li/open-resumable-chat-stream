@@ -1,4 +1,5 @@
 import { ChatProtocolError } from "./decoder.js";
+import { eventIdOf } from "./protocol.js";
 export class IncompleteChatStreamError extends ChatProtocolError {
     constructor(message = "The chat stream ended without a completed answer.") {
         super(message, "SEQUENCE_GAP");
@@ -137,4 +138,56 @@ export function applySequence(event, state) {
     state.lastSequence = event.sequence;
     state.lastCursor = lastCursor;
     return true;
+}
+/** Compare repeated events of one stream with the last ones, by id. */
+export function createReplayCheck(options) {
+    const { eventId, maxEntries = 1024 } = options ?? {};
+    if (typeof eventId !== "function")
+        throw new ChatProtocolError("A replay check needs eventId", "INVALID_OPTIONS");
+    if (!Number.isSafeInteger(maxEntries) || maxEntries < 1)
+        throw new ChatProtocolError("Invalid maxEntries", "INVALID_OPTIONS");
+    const ids = new Map();
+    let newest = 0, stream = "", epoch;
+    let evictions = 0, evictedThrough = 0, duplicates = 0, conflicts = 0, unverified = 0;
+    return {
+        check(frame, lastSequence = 0) {
+            const { sequence } = frame;
+            if (!Number.isSafeInteger(sequence) || sequence < 1 || !Number.isSafeInteger(lastSequence) || lastSequence < 0) {
+                throw new ChatProtocolError("Invalid sequence", "INVALID_SEQUENCE");
+            }
+            if (newest > 0 && frame.stream !== stream)
+                throw new ChatProtocolError("Wrong stream", "WRONG_STREAM");
+            const id = eventIdOf(eventId, frame);
+            const known = ids.get(sequence);
+            if ((newest > 0 && frame.epoch !== epoch) || (known !== undefined && known !== id)) {
+                conflicts++;
+                return "conflict";
+            }
+            if (known !== undefined) {
+                duplicates++;
+                return "duplicate";
+            }
+            if (sequence <= Math.max(newest, lastSequence)) {
+                unverified++;
+                return "evicted";
+            }
+            ids.set(sequence, id);
+            newest = sequence;
+            stream = frame.stream;
+            epoch = frame.epoch;
+            if (ids.size > maxEntries) {
+                evictedThrough = ids.keys().next().value;
+                ids.delete(evictedThrough);
+                evictions++;
+            }
+            return "new";
+        },
+        reset() {
+            ids.clear();
+            newest = evictedThrough = 0;
+            stream = "";
+            epoch = undefined;
+        },
+        stats: () => ({ entries: ids.size, evictions, evictedThrough, duplicates, conflicts, unverified }),
+    };
 }

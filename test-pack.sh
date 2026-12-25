@@ -10,7 +10,8 @@ printf '%s\n' '{"private":true,"type":"module"}' > package.json
 npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
 node example.mjs
 
-# Size guard: the measured size of the compiled files plus 3 %. Raise it only together with the reason.
+# Size guard: 103,566 bytes with two-phase consumption, bounded replay checks and session abort fix, plus 3 %.
+# Raise it only together with the reason.
 node - <<'JS'
 const { readFileSync, readdirSync } = require('node:fs')
 const { gzipSync } = require('node:zlib')
@@ -22,8 +23,8 @@ if (readdirSync('node_modules/@phil8-li').length !== 1 || readdirSync('node_modu
 }
 let bytes = 0
 for (const name of readdirSync(`${root}/dist`)) bytes += gzipSync(readFileSync(`${root}/dist/${name}`), { level: 9 }).length
-console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 102562)`)
-if (bytes > 102562) throw Error(`compiled files grew to ${bytes} compressed bytes`)
+console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 106673)`)
+if (bytes > 106673) throw Error(`compiled files grew to ${bytes} compressed bytes`)
 JS
 cat > private.mjs <<'JS'
 for (const name of ['scanner', 'lane', 'parts', 'wire', 'protocol']) {
@@ -150,7 +151,10 @@ import {
   createReplayBuffer, readResumableFrames, type Checkpoint, type CheckpointStore, type FrameReader,
   type StreamEvent, type UnknownEvent,
 } from '@phil8-li/open-resumable-chat-stream'
-import { consumeDurable } from '@phil8-li/open-resumable-chat-stream/durable'
+import {
+  consumeDurable, consumeTwoPhase, settlePending, type Acceptance, type FrameDelivery,
+} from '@phil8-li/open-resumable-chat-stream/durable'
+import { createReplayCheck, type Frame } from '@phil8-li/open-resumable-chat-stream/sequence'
 import { createStreamSession } from '@phil8-li/open-resumable-chat-stream/session'
 import { createFairSender, parseStreamRequest } from '@phil8-li/open-resumable-chat-stream/sender'
 import { isKnownEvent, parseEvent } from '@phil8-li/open-resumable-chat-stream/events'
@@ -159,7 +163,8 @@ import {
 } from '@phil8-li/open-resumable-chat-stream/adapters'
 
 const subpaths = {
-  consumeDurable, createStreamSession, createFairSender, parseStreamRequest, isKnownEvent, parseEvent,
+  consumeDurable, consumeTwoPhase, settlePending, createReplayCheck,
+  createStreamSession, createFairSender, parseStreamRequest, isKnownEvent, parseEvent,
   fetchFrames, fromFrames, fromMessages, fromReadableStream, fromSse, toSse,
 }
 for (const [name, value] of Object.entries(subpaths)) {
@@ -206,6 +211,19 @@ const reader: FrameReader<StreamEvent | UnknownEvent> = readResumableFrames(conn
 })
 for await (const _ of reader) throw Error('a finished stream repeated an event')
 if (reader.ended() !== 'completed') throw Error('ended')
+
+// An existing implementation of FrameReader need not implement committed().
+async function* empty(): AsyncGenerator<Required<FrameDelivery<string>>, void, unknown> {}
+const fake: FrameReader<string> = Object.assign(empty(), { stats: reader.stats, ended: () => undefined })
+const cursor = { stream: 's', afterSequence: 0 }
+await consumeTwoPhase(fake, { cursor, apply: () => 'accepted' })
+const replay = createReplayCheck({ eventId: (frame: Frame<string>) => frame.data })
+const source = root.readFrames((async function* () {
+  yield root.encode({ stream: 's', sequence: 1, data: 'a' })
+})(), { cursor, parse: String, replay, onReplayMismatch: () => 'stop' })
+const stopped = await consumeTwoPhase(source, { apply: async (): Promise<Acceptance> => 'unknown' })
+if (stopped.status !== 'unknown' || settlePending(stopped.pending, 'applied').afterSequence !== 1 ||
+    source.committed?.().afterSequence !== 0) throw Error('two-phase')
 TS
 "$root/node_modules/.bin/tsc" --noEmit --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess --target es2022 --module nodenext consumer.mts tasks.mts
 node --experimental-strip-types consumer.mts

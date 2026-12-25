@@ -1,6 +1,9 @@
 import { ChatProtocolError, type ChatErrorCode } from "./decoder.js"
+import { eventIdOf } from "./protocol.js"
+import type { Frame } from "./wire.js"
 
 export type { ChatErrorCode } from "./decoder.js"
+export type { Frame } from "./wire.js"
 
 export type SequenceState = {
   lastSequence: number
@@ -182,4 +185,84 @@ export function applySequence(
   state.lastSequence = event.sequence
   state.lastCursor = lastCursor
   return true
+}
+
+/**
+ * "new": not seen before. "duplicate": the same id at the same position. "conflict": another id, or another
+ * run, at that position. "evicted": an old position that the window does not hold, so nothing is proved.
+ */
+export type ReplayOutcome = "new" | "duplicate" | "conflict" | "evicted"
+
+export type ReplayCheckOptions<T> = {
+  /** A stable name of the event, at most 1,024 characters, that a replay repeats. */
+  eventId: (frame: Frame<T>) => string
+  /** Positions to remember (default 1,024). The oldest leaves first. */
+  maxEntries?: number
+}
+
+export type ReplayCheckStats = {
+  entries: number
+  evictions: number
+  evictedThrough: number
+  duplicates: number
+  conflicts: number
+  unverified: number
+}
+
+export type ReplayCheck<T> = {
+  /** Compares, and remembers a new event. Positions up to `lastSequence` count as repeats. */
+  check: (frame: Frame<T>, lastSequence?: number) => ReplayOutcome
+  /** Forget every position, for a new run or after a snapshot. */
+  reset: () => void
+  stats: () => ReplayCheckStats
+}
+
+/** Compare repeated events of one stream with the last ones, by id. */
+export function createReplayCheck<T>(options: ReplayCheckOptions<T>): ReplayCheck<T> {
+  const { eventId, maxEntries = 1024 } = options ?? {} as ReplayCheckOptions<T>
+  if (typeof eventId !== "function") throw new ChatProtocolError("A replay check needs eventId", "INVALID_OPTIONS")
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) throw new ChatProtocolError("Invalid maxEntries", "INVALID_OPTIONS")
+  const ids = new Map<number, string>()
+  let newest = 0, stream = "", epoch: string | undefined
+  let evictions = 0, evictedThrough = 0, duplicates = 0, conflicts = 0, unverified = 0
+  return {
+    check(frame, lastSequence = 0) {
+      const { sequence } = frame
+      if (!Number.isSafeInteger(sequence) || sequence < 1 || !Number.isSafeInteger(lastSequence) || lastSequence < 0) {
+        throw new ChatProtocolError("Invalid sequence", "INVALID_SEQUENCE")
+      }
+      if (newest > 0 && frame.stream !== stream) throw new ChatProtocolError("Wrong stream", "WRONG_STREAM")
+      const id = eventIdOf(eventId, frame)
+      const known = ids.get(sequence)
+      if ((newest > 0 && frame.epoch !== epoch) || (known !== undefined && known !== id)) {
+        conflicts++
+        return "conflict"
+      }
+      if (known !== undefined) {
+        duplicates++
+        return "duplicate"
+      }
+      if (sequence <= Math.max(newest, lastSequence)) {
+        unverified++
+        return "evicted"
+      }
+      ids.set(sequence, id)
+      newest = sequence
+      stream = frame.stream
+      epoch = frame.epoch
+      if (ids.size > maxEntries) {
+        evictedThrough = ids.keys().next().value!
+        ids.delete(evictedThrough)
+        evictions++
+      }
+      return "new"
+    },
+    reset() {
+      ids.clear()
+      newest = evictedThrough = 0
+      stream = ""
+      epoch = undefined
+    },
+    stats: () => ({ entries: ids.size, evictions, evictedThrough, duplicates, conflicts, unverified }),
+  }
 }

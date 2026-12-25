@@ -64,7 +64,7 @@ A client sends [`StreamRequest`](API.md#shared-types) objects back, as JSON, ove
 | Persisted | the same moment as "committed", because state and cursor are one write. There is no state in which only one of them is stored. | |
 | Committed | your store has the state and its cursor | `onState(…, "committed")` |
 
-Delivery is at least once. A state that is stored together with its cursor has the effect of each event once. An effect somewhere else can repeat: use `(stream, epoch, sequence)` as its idempotency key.
+Delivery is at least once. A state that is stored together with its cursor has the effect of each event once. An effect somewhere else can repeat: use `(stream, epoch, sequence)` as its idempotency key. When no shared atomic write is available, `consumeTwoPhase` splits the loop into `validate`, `apply` and `ack()`, stopping on `rejected`, `unknown` or `stale` without advancing the committed position so the host can reconcile with `settlePending` before reopening the run.
 
 ## Invariants
 
@@ -88,11 +88,11 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | `scanner.ts` | Bytes to frames in one pass, inside a window of 8 KiB of text | internal |
 | `wire.ts` | Encode and decode one line, all of its forms | internal; `encode` and `encodeBatch` at the root |
 | `lane.ts` | The receive rules of one stream: epoch, end, order, parts. **The only place for them.** | internal |
-| `sequence.ts` | The order rule, error classes, `classifyStreamError` | `/sequence` |
-| `protocol.ts` | Types of requests, notices and retry | types at the root |
+| `sequence.ts` | The order rule, error classes, `classifyStreamError`, `createReplayCheck` | `/sequence` |
+| `protocol.ts` | Types of requests, notices and retry, plus internal callback helpers | types at the root |
 | `reader.ts` | `reader`, `readFrames`, `readResumableFrames` | root |
 | `retry.ts` | `createRetry`, `longRunning` | root |
-| `durable.ts` | `consumeDurable` | `/durable` |
+| `durable.ts` | `consumeDurable`, `consumeTwoPhase`, `settlePending` | `/durable` |
 | `multiplexer.ts` | Many streams over one input: queues, parking, requests | `/multiplexer` |
 | `session.ts` | One connection that repairs itself, one iterator for each stream | `/session` |
 | `parts.ts` | Cuts a large value into lines | internal |
@@ -115,5 +115,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | A stream without room parks and opens again | To block everything stops 99 other tasks. To drop events loses data. |
 | Event types live in `data` | A reader of 0.1.0 removes unknown fields of the envelope. |
 | State and cursor are one write | Two writes lose or repeat an event when the process dies between them. |
+| Two-phase acceptance is a wrapper above the reader | Transport breaks and external-effect outcomes need different policies. Separating `validate -> apply -> ack()` lets hosts persist `PendingEvent` and reconcile `unknown` outcomes without retrying consumer errors or changing 0.1.0 defaults. |
+| Replay verification is opt-in, bounded and reader-only | Comparing repeats requires bounded memory and a host-defined `eventId`. Keeping `createReplayCheck` opt-in preserves default overhead, and distinguishing `"evicted"` from `"duplicate"` avoids claiming equality after eviction or restart. |
 
 Not built, on purpose: a separate outbox type (a log and a sender are one, see [SERVER.md](SERVER.md#client-outbox-with-a-log-and-a-sender)), merge of shared documents, drivers for databases, expiry by age, a binary format, and mappers to other event protocols.
