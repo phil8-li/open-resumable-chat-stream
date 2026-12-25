@@ -267,7 +267,7 @@ ${faqItems}
       <a href="${escapeHtml(ENTITY.codeRepository)}" target="_blank" rel="noopener">GitHub</a>
     </div>
   </footer>
-  <script type="module" src="../track.js"></script>
+  <script type="module">const t=()=>import("../track.js").then(m=>m.initTracking?.()).catch(()=>{});document.readyState==="complete"?t():addEventListener("load",t,{once:true});</script>
 </body>
 </html>
 `;
