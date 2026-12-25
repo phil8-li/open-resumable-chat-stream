@@ -85,6 +85,26 @@ const SAMPLES = {
      const options = { stream: "s", connect, store, parse: v => v, initial: () => 0, apply: (sum, frame) => sum + frame.data }
      assert.equal((await lib.consumeDurable(options)).state, 6)
      assert.equal((await lib.consumeDurable({ ...options, connect: () => assert.fail("finished") })).state, 6)`],
+    [`
+      const connect = connectTo(logOf("station-north", "run-1", { id: "r1", tempC: 18 }, { id: "r2", tempC: 19 }, { id: "r3", tempC: 20 }, { id: "r4", tempC: "invalid" }))
+      const recorded = new Map(), checked = []
+      let lostOnce = false
+      const keyOf = pending => \`\${pending.stream}:\${pending.epoch}:\${pending.sequence}\`
+      const publishReading = async (pending, data) => {
+        if (data.id === "r2" && !lostOnce) { lostOnce = true; return "unknown" }
+        recorded.set(keyOf(pending), { id: data.id, tempC: data.tempC })
+        return "accepted"
+      }
+      const checkReadingRecorded = async pending => {
+        checked.push(keyOf(pending))
+        return recorded.has(keyOf(pending)) ? "applied" : "not_applied"
+      }`,
+    `assert.deepEqual(checked, ["station-north:run-1:2"])
+     assert.deepEqual([...recorded.values()].map(entry => entry.id), ["r1", "r2", "r3"])
+     assert.equal(replay.stats().duplicates, 1)
+     assert.equal(result.status, "rejected")
+     assert.equal(result.pending.eventId, "r4")
+     assert.deepEqual(cursor, { stream: "station-north", afterSequence: 3, epoch: "run-1" })`],
   ],
   "docs/MULTIPLEXING.md": [
     [`${blocks("docs/SERVER.md", "js")[0]}
@@ -192,6 +212,48 @@ const SAMPLES = {
       const connect = connectTo(logOf("s", "r", 1, 2)), replaceState = state => states.push(state), fetchSnapshot = async () => assert.fail("no snapshot needed")`,
     `for await (const { frame, ack } of stream) { assert.equal(frame.data, 2); ack() }
      assert.equal(stream.ended(), "completed")`],
+    [`
+      const parse = v => v, cursor = { stream: "counter-1", afterSequence: 0 }
+      const connect = connectTo(logOf("counter-1", "r1", { id: "c1", delta: 1 }, { id: "c2", delta: 2 }))
+      const legacy = [], receipts = new Map(), lookups = []
+      let attempts = 0
+      const keyOf = pending => \`\${pending.stream}:\${pending.epoch}:\${pending.sequence}\`
+      const recordLegacy = data => legacy.push(data.delta)
+      const sendToCounter = async (pending, data) => {
+        attempts++
+        receipts.set(keyOf(pending), data.delta)
+        return attempts === 1 ? "unknown" : "accepted"
+      }
+      const lookupCounterReceipt = async pending => {
+        const key = keyOf(pending)
+        lookups.push(key)
+        return receipts.has(key) ? "applied" : "not_applied"
+      }`,
+    `assert.deepEqual(legacy, [1, 2])
+     assert.deepEqual(lookups, ["counter-1:r1:1"])
+     assert.deepEqual([...receipts.values()], [1, 2])
+     assert.deepEqual(result, { status: "finished", committed: { stream: "counter-1", afterSequence: 2, epoch: "r1" }, end: "completed" })
+     const retryReceipts = new Map()
+     let threwOnce = false
+     const retryOpen = start => readResumableFrames(connect, { cursor: start, parse, shouldReconnect: error => error instanceof StreamInterruptedError })
+     const retryOptions = {
+       eventId: frame => frame.data.id,
+       async apply(frame, pending) {
+         if (!threwOnce) { threwOnce = true; throw new Error("timeout before send") }
+         retryReceipts.set(keyOf(pending), frame.data.delta)
+         return "accepted"
+       },
+     }
+     let retryResult = await consumeTwoPhase(retryOpen(cursor), retryOptions)
+     assert.equal(retryResult.status, "unknown")
+     const retryOutcome = retryReceipts.has(keyOf(retryResult.pending)) ? "applied" : "not_applied"
+     assert.equal(retryOutcome, "not_applied")
+     retryResult = await consumeTwoPhase(retryOpen(settlePending(retryResult.pending, retryOutcome)), retryOptions)
+     assert.equal(retryResult.status, "finished")
+     assert.equal([...retryReceipts.values()].reduce((a, b) => a + b, 0), 3)
+     const unresolved = await consumeTwoPhase(retryOpen(cursor), { apply: async () => "unknown" })
+     assert.equal(unresolved.status, "unknown")
+     assert.equal(unresolved.pending.sequence, 1)`],
   ],
   "site/setup.md": [
     [`const log = logOf("s", "r", 1, 2); serveLog(() => log)`,
@@ -251,7 +313,7 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
   const calls = {
     readFrames: [{ cursor, parse }, o => lib.readFrames((async function* () { yield new Uint8Array(1) })(), o).next(), {
       parse: undefined, maxBytes: 0, maxPendingBytes: 0, maxQueuedFrames: 0, maxQueuedBytes: 1.5, highWaterMarkFrames: 0, highWaterMarkBytes: -1,
-      backpressure: "drop", completion: "done", idleTimeoutMs: 0, closeTimeoutMs: -1,
+      backpressure: "drop", completion: "done", idleTimeoutMs: 0, closeTimeoutMs: -1, replay: { check: hook }, onReplayMismatch: null,
     }],
     readResumableFrames: [{ cursor, parse }, o => lib.readResumableFrames(connect, o).next(), {
       parse: 1, maxReconnects: -1, backoffMs: NaN, retry: {}, connectTimeoutMs: "1", onResync: 1,
@@ -260,6 +322,11 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
     consumeDurable: [{ stream: "s", connect, parse, store, initial: hook, apply: hook }, lib.consumeDurable, {
       store: {}, initial: 0, apply: undefined, saveEveryFrames: 0, saveEveryMs: -1,
     }],
+    consumeTwoPhase: [{ source: (async function* () {})(), cursor, apply: hook }, ({ source, ...o }) => lib.consumeTwoPhase(source, o), {
+      source: {}, cursor: undefined, apply: undefined, validate: null, eventId: null, onCommit: null,
+    }],
+    settlePending: [{}, o => lib.settlePending({ cursor, committed: cursor }, o.outcome), { outcome: "maybe" }],
+    createReplayCheck: [{ eventId: hook }, lib.createReplayCheck, { eventId: null, maxEntries: 0 }],
     createStreamSession: [{ connect, parse, retry }, lib.createStreamSession, {
       connect: undefined, retry: {}, parse: undefined, idleTimeoutMs: 0, connectTimeoutMs: NaN, closeTimeoutMs: "1", maxStreams: 0,
       maxQueuedFramesPerStream: 0, maxQueuedBytes: 0, maxBytes: 0,

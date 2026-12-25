@@ -12,9 +12,9 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 
 ## Facts
 
-- **Runtime dependencies**: 0. The packed archive has 39 files and 93 kB.
-- **Tests**: 228, on Node.js 22, 24 and 26
-- **Entry points**: 11, with 38 runtime names
+- **Runtime dependencies**: 0. The packed archive has 39 files and 97 kB.
+- **Tests**: 300, on Node.js 22, 24 and 26
+- **Entry points**: 11, with 41 runtime names
 - **Measured** (development machine, Apple M5 Pro, Node.js 24.24, under load from other work; 0.1.0 (4d01e6e) against 0.2.0 (e3b549d)):
   - Isolation: 100 % of the events of 98 working streams arrive while one consumer is stopped, and the stopped stream loses 0 of 1,000. A chat event that is ready waits for at most 41,749 bytes behind a 5.8 MB result (node bench-isolation.mjs)
   - Multiplexer: 0.68 of the CPU time of 0.1.0 for short text and 0.80 to 0.85 for objects, 100 streams
@@ -36,7 +36,7 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 ## Entry points
 
 - `@phil8-li/open-resumable-chat-stream` — Readers, retry policy and encoders (encode, encodeBatch, reader, readFrames, readResumableFrames, createRetry, longRunning, and everything below)
-- `@phil8-li/open-resumable-chat-stream/durable` — Follows one stream and stores your state and its cursor in one write (consumeDurable)
+- `@phil8-li/open-resumable-chat-stream/durable` — Follows one stream and stores your state and its cursor in one write (consumeDurable, consumeTwoPhase, settlePending)
 - `@phil8-li/open-resumable-chat-stream/session` — Many streams over one connection that repairs itself, one async iterator for each (createStreamSession)
 - `@phil8-li/open-resumable-chat-stream/multiplexer` — The synchronous core of a session, for hosts that own the connection (createStreamMultiplexer, DEFAULT_MAX_STREAMS, DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM, DEFAULT_MAX_QUEUED_BYTES)
 - `@phil8-li/open-resumable-chat-stream/replay` — The bounded log of one stream, with run identity, end, pages, parts and restore (createReplayBuffer, DEFAULT_REPLAY_MAX_FRAMES)
@@ -44,7 +44,7 @@ Open-source (MIT) dependency-free TypeScript library (@phil8-li/open-resumable-c
 - `@phil8-li/open-resumable-chat-stream/adapters` — HTTP, SSE, WebSocket, message ports and objects in memory (fetchFrames, fromReadableStream, fromMessages, fromSse, toSse, fromFrames)
 - `@phil8-li/open-resumable-chat-stream/events` — Twelve optional event types for text, tools, tasks, results and patches (parseEvent, isKnownEvent)
 - `@phil8-li/open-resumable-chat-stream/decoder` — Strict UTF-8 line decoder and the error class with stable codes (ChatNdjsonDecoder, ChatProtocolError, CHAT_STREAM_MAX_FRAME_BYTES)
-- `@phil8-li/open-resumable-chat-stream/sequence` — The order rule and the error classes (StreamInterruptedError, IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence)
+- `@phil8-li/open-resumable-chat-stream/sequence` — The order rule and the error classes (StreamInterruptedError, IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence, createReplayCheck)
 - `@phil8-li/open-resumable-chat-stream/transport` — A test fixture with a fixed seed that cuts, repeats, drops and breaks a stream (createMemoryTransport)
 
 ## Quickstart

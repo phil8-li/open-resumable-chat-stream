@@ -47,6 +47,7 @@ type ResumableConnect = (cursor: Cursor, signal?: AbortSignal) => AsyncIterable<
 | --- | --- |
 | `for await (const { frame, cursor, ack } of reader)` | `frame` is a `Frame<T>`. `cursor` is the checkpoint of this event: store it in the same write as its effect. `ack()` moves the position in memory and returns the same checkpoint. |
 | `ended()` | `"completed"`, `"failed"` or `"cancelled"` after the last event, else `undefined`. |
+| `committed()` | A copy of the starting cursor, last acknowledgement or latest snapshot, whichever came last. Optional on `FrameReader<T>` (`committed?: () => Cursor`) so hand-written fakes keep compiling; `readFrames` and `readResumableFrames` always set it. |
 | `stats()` | A `StreamStats` object. |
 
 Acknowledge in the order of delivery. `cursor` is a getter, so `{ ...delivery }` does not copy it.
@@ -57,6 +58,8 @@ Options of both (`ReadFramesOptions`):
 | --- | --- | --- |
 | `cursor` | required | Where to start. `{ stream, afterSequence: 0 }` is the beginning. |
 | `parse` | required | Checks and converts `data`. Synchronous. Its errors are thrown to you and never retried. |
+| `replay` | none | A `ReplayCheck<T>` for this stream (`readFrames` and `readResumableFrames` only; not `createStreamSession` or `createStreamMultiplexer`). Single-frame repeats also go through `parse`; repeated values in parts are not re-joined and report `"evicted"`. `onResync` calls `reset()` automatically. |
+| `onReplayMismatch` | stop | Receives a `ReplayMismatch`. Without it (or for any return value other than synchronous `"continue"`), the reader throws `REPLAY_CONFLICT` or `REPLAY_UNVERIFIED` before `shouldReconnect`. Returning `"continue"` skips a repeat only when `dropped: true`; an unacknowledged redelivery (`dropped: false`) always stops. A continued `"evicted"` repeat may set `ended()`; a `"conflict"` never does. |
 | `signal` | none | Stops everything at once. |
 | `maxBytes` | 8 MiB | One line, and one value in parts. |
 | `maxQueuedFrames`, `maxQueuedBytes` | 1, off | Events that you may hold without `ack()`. |
@@ -73,7 +76,7 @@ Options of both (`ReadFramesOptions`):
 | `retry`, `connectTimeoutMs`, `keepDeliveries`, `onResync` | | [RECOVERY.md](RECOVERY.md#a-long-task-in-one-live-process) |
 | `maxReconnects` | 3 | Reconnects for the whole life of the stream. Not together with `retry`. |
 | `backoffMs` | 0 | Milliseconds, or `(attempt, error) => milliseconds`. Not together with `retry`. |
-| `shouldReconnect` | transport errors only | `(error, attempt, cursor) => boolean`. |
+| `shouldReconnect` | non-protocol, non-parser errors | `(error, attempt, cursor) => boolean`. Use `error => error instanceof StreamInterruptedError` for explicit transport interruptions only. Strict replay mismatches stop before this hook runs. |
 | `onReconnect` | none | Receives a `ResumableReconnectInfo`, with the original error. |
 
 ```ts
@@ -83,6 +86,17 @@ function reader<T>(initial: Cursor, parse: (value: unknown) => T, maxBytes?: num
 ```
 
 `reader` is the synchronous form for one connection. The position moves when `accept` returns `undefined`. Call `finish` only after a clean end of the input.
+
+```ts
+type ReplayMismatch = {
+  outcome: "conflict" | "evicted"
+  /** False on redelivery of an unacknowledged event. A mismatch there always stops the reader. */
+  dropped: boolean
+  stream: string
+  sequence: number
+  epoch?: string
+}
+```
 
 Types: `FrameReader<T>` is what the readers return. `FrameStream<T>` and `FrameDelivery<T>` are the types of 0.1.0, where `cursor` is optional and `ended()` is absent. `BackpressureStrategy` is `"error" | "wait"`.
 
@@ -137,6 +151,46 @@ Follows one stream to its end and keeps your state and its cursor in one write. 
 | `onState` | none | `(checkpoint, "applied" \| "committed")`. |
 
 The other options of `readResumableFrames` work too, except `cursor`, `keepDeliveries`, `onResync`, `backpressure` and `maxQueuedFrames`, which it sets itself.
+
+### Effects outside the checkpoint
+
+```ts
+function consumeTwoPhase<T>(source: TwoPhaseSource<T>, options: TwoPhaseOptions<T>): Promise<TwoPhaseResult>
+function settlePending(pending: PendingEvent, outcome: "applied" | "not_applied"): Cursor
+type Acceptance = "accepted" | "rejected" | "unknown"
+type PendingEvent = {
+  stream: string
+  epoch?: string
+  sequence: number
+  eventId?: string
+  cursor: Cursor
+  committed: Cursor
+}
+type TwoPhaseResult =
+  | { status: "finished"; committed: Cursor; end?: StreamEnd }
+  | { status: "rejected" | "unknown" | "stale"; pending: PendingEvent; error?: unknown }
+type TwoPhaseSource<T> = AsyncIterable<Required<FrameDelivery<T>>> & {
+  readonly committed?: () => Cursor
+  readonly ended?: StreamEnd | undefined | (() => StreamEnd | undefined)
+}
+type TwoPhaseOptions<T> = {
+  cursor?: Cursor
+  validate?: (frame: Frame<T>) => boolean | Promise<boolean>
+  apply: (frame: Frame<T>, pending: PendingEvent) => Acceptance | Promise<Acceptance>
+  eventId?: (frame: Frame<T>) => string
+  onCommit?: (cursor: Cursor) => void
+}
+```
+
+`TwoPhaseSource<T>` is a reader, a session stream, or any async iterable of deliveries with `frame`, `cursor` and `ack`. When `source.committed` is present (both readers set it), `consumeTwoPhase` reads it before each event (following snapshots) and ignores `options.cursor`; every other source must pass `cursor`. Passing explicit `null` for `validate`, `eventId` or `onCommit` throws `INVALID_OPTIONS`. A frame of another stream throws `WRONG_STREAM`; a frame at or before the current cursor's `afterSequence` or in another `epoch` throws `INVALID_CURSOR` before `apply` (a starting cursor that is too low cannot be detected).
+
+For each event:
+
+1. Optional `eventId(frame)` returns a stable string of 1 to 1,024 UTF-16 code units synchronously. Optional `validate(frame)` must return or resolve to `true`. Any failure here (including `INVALID_CALLBACK` from `eventId`) gives `status: "rejected"` without calling `apply`.
+2. `apply(frame, pending)` receives a deep copy of `pending` (including both nested `cursor` and `committed` cursors) and returns an `Acceptance` or a promise of one. A throw, rejection or invalid answer (`INVALID_CALLBACK`) maps to `status: "unknown"`, even if the effect might not have started. `consumeTwoPhase` awaits `apply` even after abort; enforce a host timeout inside `apply` and return `"unknown"` if the call can hang. In strict TypeScript, annotate async `apply` handlers with `: Promise<Acceptance>` (or return `"accepted" as const`) to avoid widening to `Promise<string>`.
+3. Only `"accepted"` calls `ack()`, then optional `onCommit(cursor)` observes a copy of the acknowledged cursor (observer errors and returned promise rejections are ignored). A failed `ack()` gives `status: "stale"`.
+
+Stream errors are thrown; an error while closing the source after a stop does not hide the `rejected`, `unknown` or `stale` result. When the source finishes, `end` comes from the last frame or `source.ended` (even when no new event arrived). `PendingEvent` is plain JSON. Reconcile the effect **before reopening the same run**. `settlePending` returns a fresh copy of `pending.cursor` for `"applied"` or `pending.committed` for `"not_applied"`; it does not write to storage or check whether a new run has started. [Guide and failure table](RECOVERY.md#two-phase-consumption-without-a-database)
 
 ## `/session`
 
@@ -342,6 +396,28 @@ type SequenceState = { lastSequence: number; lastCursor?: number; sawSequencedEv
 ```
 
 The last three functions are the order rule alone, for a host with its own wire format. `applySequence` changes its argument and returns `false` for a repeated event. `checkNextSequence` changes nothing and returns -1 for a repeated event.
+
+At the end of a run the server can repeat its last frame just to signal `end`. With an empty replay window this stops the reader with `REPLAY_UNVERIFIED` by default. Explicitly continuing an `evicted` repeat accepts that end marker without counting a match. A `conflict` never sets the end.
+
+```ts
+function createReplayCheck<T>(options: ReplayCheckOptions<T>): ReplayCheck<T>
+type ReplayOutcome = "new" | "duplicate" | "conflict" | "evicted"
+type ReplayCheckOptions<T> = { eventId: (frame: Frame<T>) => string; maxEntries?: number }
+type ReplayCheckStats = {
+  entries: number; evictions: number; evictedThrough: number; duplicates: number; conflicts: number; unverified: number
+}
+type ReplayCheck<T> = {
+  check: (frame: Frame<T>, lastSequence?: number) => ReplayOutcome
+  reset: () => void
+  stats: () => ReplayCheckStats
+}
+```
+
+`createReplayCheck` remembers event IDs for one stream and epoch. Supply synchronous `eventId(frame)` (1 to 1,024 UTF-16 code units) and optionally `maxEntries` (default 1,024). The oldest position leaves first. Both `check` and `reset` must be synchronous; if a custom implementation returns a promise, the reader drains its rejection and throws `INVALID_CALLBACK`.
+
+- `check(frame, lastSequence = 0)` validates `sequence` and `lastSequence` (`INVALID_SEQUENCE`) and stream identity (`WRONG_STREAM`) before changing state. It returns `"new"` (remembered), `"duplicate"` (same ID), `"conflict"` (different ID, or different epoch when called standalone or reused without `reset()`; readers raise `REPLAY_WINDOW_EXPIRED` for epoch changes before calling `check()`), or `"evicted"` (an older position with no entry, including after restart). Positions through `lastSequence` count as repeats. This does not check gaps.
+- `reset()` clears stored positions, `evictedThrough`, and the stream and epoch binding while keeping lifetime counters. Call it when starting a new run; keep the check for redelivery of the same run.
+- `stats()` returns `ReplayCheckStats`. [Guide and restart rules](RECOVERY.md#bounded-replay-consistency)
 
 ## `/transport`
 

@@ -1,4 +1,5 @@
 import { ChatProtocolError } from "./decoder.js";
+import { drained, eventIdOf } from "./protocol.js";
 import { readResumableFrames } from "./reader.js";
 import { checkpointCursor, isStreamEnd } from "./wire.js";
 function wrongStream() {
@@ -127,7 +128,7 @@ export async function consumeDurable(options) {
         for await (const { frame, cursor, ack } of frames) {
             try {
                 const state = apply(checkpoint.state, frame);
-                if (typeof state?.then === "function") {
+                if (drained(state)) {
                     throw new ChatProtocolError("Expected apply to return the next state, not a promise", "INVALID_CALLBACK");
                 }
                 checkpoint = { state, cursor, ...(frame.end !== undefined && { end: frame.end }) };
@@ -164,4 +165,89 @@ export async function consumeDurable(options) {
     if (failure)
         throw failure.error;
     return checkpoint;
+}
+/**
+ * Take one event at a time: validate, apply, then commit with `ack()`. Stops at the first event that is not
+ * accepted. Your errors come back in the result and never reach the reader, so nobody retries them. What
+ * this function throws comes from the stream.
+ */
+export async function consumeTwoPhase(source, options) {
+    const { cursor: start, validate, apply, eventId, onCommit } = options ?? {};
+    if (!source || typeof source !== "object" || typeof source[Symbol.asyncIterator] !== "function") {
+        throw new ChatProtocolError("Expected an async iterable source", "INVALID_OPTIONS");
+    }
+    if (typeof apply !== "function")
+        throw new ChatProtocolError("Invalid apply", "INVALID_OPTIONS");
+    for (const [name, hook] of Object.entries({ validate, eventId, onCommit })) {
+        if (hook !== undefined && typeof hook !== "function")
+            throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS");
+    }
+    if (source.committed === undefined && start === undefined)
+        throw new ChatProtocolError("This source needs cursor", "INVALID_OPTIONS");
+    let last = source.committed?.() ?? checkpointCursor(start);
+    let end;
+    let stopped;
+    try {
+        for await (const { frame, cursor, ack } of source) {
+            const { stream, sequence, epoch } = frame;
+            // A snapshot moves the position of a reader between two events.
+            last = source.committed?.() ?? last;
+            if (stream !== last.stream)
+                throw new ChatProtocolError("Wrong stream", "WRONG_STREAM");
+            if (sequence <= last.afterSequence || (last.epoch !== undefined && epoch !== last.epoch)) {
+                throw new ChatProtocolError("The source does not start at cursor", "INVALID_CURSOR");
+            }
+            const pending = {
+                stream, ...(epoch !== undefined && { epoch }), sequence, cursor: { ...cursor }, committed: { ...last },
+            };
+            let status = "rejected";
+            try {
+                if (eventId)
+                    pending.eventId = eventIdOf(eventId, frame);
+                if (validate && await validate(frame) !== true) {
+                    stopped = { status, pending };
+                    break;
+                }
+                status = "unknown";
+                const answer = await apply(frame, { ...pending, cursor: { ...pending.cursor }, committed: { ...pending.committed } });
+                if (answer !== "accepted") {
+                    if (answer !== "rejected" && answer !== "unknown") {
+                        throw new ChatProtocolError("Expected apply to return accepted, rejected or unknown", "INVALID_CALLBACK");
+                    }
+                    stopped = { status: answer, pending };
+                    break;
+                }
+                status = "stale";
+                last = ack();
+            }
+            catch (error) {
+                stopped = { status, pending, error };
+                break;
+            }
+            end = frame.end;
+            try {
+                drained(onCommit?.({ ...last }));
+            }
+            catch { /* observer only */ }
+        }
+    }
+    catch (error) {
+        // An error while the source closes must not hide what happened to the event.
+        if (stopped === undefined)
+            throw error;
+    }
+    if (stopped)
+        return stopped;
+    // A source that starts at the end gives no event.
+    end ??= typeof source.ended === "function" ? source.ended() : source.ended;
+    return { status: "finished", committed: source.committed?.() ?? last, ...(end !== undefined && { end }) };
+}
+/**
+ * The cursor to continue from, once you know what happened: after the event if it was "applied", else before
+ * it, so that it arrives again. Only for the run that `pending` names.
+ */
+export function settlePending(pending, outcome) {
+    if (outcome !== "applied" && outcome !== "not_applied")
+        throw new ChatProtocolError("Invalid outcome", "INVALID_OPTIONS");
+    return checkpointCursor(outcome === "applied" ? pending?.cursor : pending?.committed);
 }

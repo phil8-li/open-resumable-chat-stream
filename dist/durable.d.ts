@@ -1,7 +1,7 @@
-import { type ResumableConnect, type ResumableFramesOptions } from "./reader.js";
+import { type FrameDelivery, type ResumableConnect, type ResumableFramesOptions } from "./reader.js";
 import type { ReplayWindowExpiredError } from "./sequence.js";
 import { type Cursor, type Frame, type StreamEnd } from "./wire.js";
-export type { ResumableConnect, ResumableFramesOptions } from "./reader.js";
+export type { FrameDelivery, ResumableConnect, ResumableFramesOptions } from "./reader.js";
 export type { Cursor, Frame, StreamEnd } from "./wire.js";
 /** The state of the host and the position that it covers. Always stored together. */
 export type Checkpoint<S> = {
@@ -45,3 +45,58 @@ export type DurableOptions<T, S> = Omit<ResumableFramesOptions<T>, "cursor" | "k
  * Settles only after the last write settled, so a second call never races with an old one.
  */
 export declare function consumeDurable<T, S>(options: DurableOptions<T, S>): Promise<Checkpoint<S>>;
+/**
+ * "accepted": the effect is complete. "rejected": it did not happen. "unknown": it may have happened,
+ * for example because its receipt was lost.
+ */
+export type Acceptance = "accepted" | "rejected" | "unknown";
+/** The event that a run stopped at, as plain JSON. */
+export type PendingEvent = {
+    stream: string;
+    epoch?: string;
+    sequence: number;
+    eventId?: string;
+    /** The position after this event, and the last committed one before it. Take one from `settlePending`. */
+    cursor: Cursor;
+    committed: Cursor;
+};
+/**
+ * "stale": the effect is complete, but the stream had left this position, so nothing was committed.
+ * `error` is what your code or `ack()` threw.
+ */
+export type TwoPhaseResult = {
+    status: "finished";
+    committed: Cursor;
+    end?: StreamEnd;
+} | {
+    status: "rejected" | "unknown" | "stale";
+    pending: PendingEvent;
+    error?: unknown;
+};
+/** A reader, a session stream, or any iterable of their deliveries. */
+export type TwoPhaseSource<T> = AsyncIterable<Required<FrameDelivery<T>>> & {
+    readonly committed?: () => Cursor;
+    readonly ended?: StreamEnd | undefined | (() => StreamEnd | undefined);
+};
+export type TwoPhaseOptions<T> = {
+    /** Where `source` starts. A reader knows it; every other source needs it. */
+    cursor?: Cursor;
+    /** Check the event before any effect. Anything but `true`, also an error, rejects it. */
+    validate?: (frame: Frame<T>) => boolean | Promise<boolean>;
+    /** Do the effect and say what happened. An error says "unknown", because the effect may have happened. */
+    apply: (frame: Frame<T>, pending: PendingEvent) => Acceptance | Promise<Acceptance>;
+    eventId?: (frame: Frame<T>) => string;
+    /** Observer. Its errors are ignored. */
+    onCommit?: (cursor: Cursor) => void;
+};
+/**
+ * Take one event at a time: validate, apply, then commit with `ack()`. Stops at the first event that is not
+ * accepted. Your errors come back in the result and never reach the reader, so nobody retries them. What
+ * this function throws comes from the stream.
+ */
+export declare function consumeTwoPhase<T>(source: TwoPhaseSource<T>, options: TwoPhaseOptions<T>): Promise<TwoPhaseResult>;
+/**
+ * The cursor to continue from, once you know what happened: after the event if it was "applied", else before
+ * it, so that it arrives again. Only for the run that `pending` names.
+ */
+export declare function settlePending(pending: PendingEvent, outcome: "applied" | "not_applied"): Cursor;

@@ -40,11 +40,11 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 228,
+    "tests": 300,
     "entryPoints": 11,
-    "runtimeExports": 38,
+    "runtimeExports": 41,
     "packedFiles": 39,
-    "packedSizeKb": 93,
+    "packedSizeKb": 97,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,
@@ -66,7 +66,7 @@
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/durable",
-      "exports": "consumeDurable",
+      "exports": "consumeDurable, consumeTwoPhase, settlePending",
       "role": "Follows one stream and stores your state and its cursor in one write"
     },
     {
@@ -106,7 +106,7 @@
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/sequence",
-      "exports": "StreamInterruptedError, IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence",
+      "exports": "StreamInterruptedError, IncompleteChatStreamError, ReplayWindowExpiredError, classifyStreamError, isRecoverableStreamError, isResyncRequiredError, createSequenceState, applySequence, checkNextSequence, createReplayCheck",
       "role": "The order rule and the error classes"
     },
     {

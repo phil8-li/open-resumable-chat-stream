@@ -180,8 +180,14 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
       }
       if (handles.get(handle.stream) !== handle) continue
       handles.delete(handle.stream)
+      release(handle)
       if (!failure) finishAcks(handle.stream)
     }
+  }
+
+  function release(handle: Handle<T>) {
+    handle.release?.()
+    handle.release = undefined
   }
 
   /**
@@ -196,8 +202,6 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
     if (handle.settled) return
     handle.settled = true
     handle.failure = failure
-    handle.release?.()
-    handle.release = undefined
     open--
     flush(handle)
     checkWanted()
@@ -206,9 +210,12 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
   /** The host leaves the stream: nothing that waits is of use any more. */
   function leave(handle: Handle<T>, failure?: { error: unknown }) {
     handle.queue.length = 0
+    release(handle)
     if (handles.get(handle.stream) === handle) handles.delete(handle.stream)
-    if (handle.settled) handle.failure = failure
-    else settle(handle, failure)
+    if (handle.settled) {
+      handle.failure = failure
+      flush(handle)
+    } else settle(handle, failure)
   }
 
   function wanted() {
@@ -513,8 +520,10 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
     if (priority !== undefined && !PRIORITIES.has(priority)) {
       throw new ChatProtocolError("Invalid stream priority", "INVALID_OPTIONS")
     }
-    if (handles.get(stream)?.settled !== false) {
+    const prior = handles.get(stream)
+    if (prior?.settled !== false) {
       // An earlier use of this name is over. Its open acknowledgements end here.
+      if (prior) release(prior)
       mux.unregister(stream)
       handles.delete(stream)
     }
@@ -536,7 +545,8 @@ export function createStreamSession<T>(options: SessionOptions<T>): StreamSessio
 
     function stop(reason: unknown, failure?: { error: unknown }) {
       if (handles.get(stream) !== handle || closed) return
-      mux.cancel(stream, reason)
+      if (handle.settled) mux.unregister(stream)
+      else mux.cancel(stream, reason)
       leave(handle, failure)
     }
 

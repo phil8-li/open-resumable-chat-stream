@@ -181,4 +181,105 @@ const store = {
 }
 ```
 
-More: [limits and failure modes](LIMITS.md), [how to change an existing reader](MIGRATION.md), [troubleshooting](TROUBLESHOOTING.md).
+## Two-phase consumption without a database
+
+`consumeDurable` and a database transaction both rely on writing state and `cursor` in one atomic step. When an event drives an effect outside a shared transaction—such as an external HTTP API, a message queue, or a device—choose the helper that matches your storage boundary:
+
+- **`consumeDurable`**: one stream whose state fits in an atomic `CheckpointStore.save`.
+- **Your own transaction**: the target database can write the effect and `delivery.cursor` together before `ack()`.
+- **`consumeTwoPhase` and `settlePending`**: no atomic transaction with the target.
+
+`consumeTwoPhase` processes one event at a time in three steps: **`validate` -> `apply` -> `commit` (`ack()`)**. It separates transport interruptions from application outcomes:
+
+- **Transport errors** stay with the reader or session, which reconnects according to its policy. Non-recoverable stream errors (and protocol or replay errors) are thrown by `consumeTwoPhase`.
+- **Consumer outcomes** (`status: "rejected"`, `"unknown"`, or `"stale"`) are returned in the result, never thrown to the reader, **never auto-retried**, and **never advance the committed cursor**. Unlike `consumeDurable` (which throws `apply` errors), `consumeTwoPhase` returns errors thrown by `eventId`, `validate`, `apply`, and `ack()` in `result.error`.
+
+For each delivery:
+
+1. Optional `eventId(frame)` runs synchronously and must return 1 to 1,024 UTF-16 code units. Optional `validate(frame)` runs next and must return or resolve to `true`. Any failure here returns `{ status: "rejected", pending, error? }` without calling `apply`.
+2. `apply(frame, pending)` performs the effect and returns `"accepted"`, `"rejected"`, or `"unknown"`. Any throw, rejection, or other return value maps to `status: "unknown"`, because the consumer cannot prove the effect did not happen. `consumeTwoPhase` passes a copy of `pending` (including both nested cursors) to `apply`, so mutating it cannot corrupt the returned settlement choices.
+3. Only `"accepted"` calls `ack()`. If `ack()` fails (for example `INVALID_ACK` after a reconnect without `keepDeliveries`, an epoch switch, or an abort), the result is `status: "stale"`. Once `ack()` succeeds, optional `onCommit(cursor)` observes the new cursor; its errors are ignored.
+
+**Host timeouts inside `apply`.** `consumeTwoPhase` does not accept an `AbortSignal` and waits for `apply` to settle even if the reader's `signal` aborts. If an external call can hang, enforce a timeout inside `apply` and return `"unknown"`.
+
+**Reconciliation with `settlePending`.** On `"rejected"`, `"unknown"`, or `"stale"`, `result.pending` is plain JSON (`stream`, `sequence`, optional `epoch` and `eventId`, candidate `cursor`, and prior `committed` cursor), so you can serialize and persist it across restarts. Reconcile the target **before reopening a new reader on that run**: call `settlePending(pending, "applied")` only when confirmed complete, and `"not_applied"` only when confirmed absent and incapable of later completion (leave `pending` unresolved and do not reopen while a write may still be in flight). A `PendingEvent` is only valid for the run (`epoch`) it names; if a newer run has started, discard it for cursor selection and resync from a snapshot instead.
+
+**Explicit-transport-only reconnects.** By default, `readResumableFrames` reconnects on any non-protocol, non-parser error (including a failed `connect`), matching 0.1.0. Pass `shouldReconnect: error => error instanceof StreamInterruptedError` to reconnect only on explicit transport interruptions.
+
+### External side-effect boundary
+
+Delivery is **at least once**. `consumeTwoPhase` never guarantees external exactly-once execution; it makes the gap between effect and acknowledgement explicit. Always pass `(stream, epoch, sequence)` (or your stable `eventId`) as the idempotency key to the external target.
+
+| Failure point | Committed position | External effect state | Consumer status | Required host action |
+| --- | --- | --- | --- | --- |
+| Before `validate` (transport, protocol, replay, abort, or cursor mismatch) | unchanged | not started | throws (after reader retries recoverable errors) | Reader retries recoverable transport errors; otherwise inspect the error or resync and reopen from the last committed cursor. |
+| During `validate` (not `true`, throw/reject) or invalid `eventId` | unchanged | not started | `rejected` (`error` if thrown or invalid `eventId`) | Never auto-retried. Fix or dead-letter the event, then resume on the same run with `settlePending(pending, "not_applied")` or `"applied"`. |
+| Before side effect inside `apply`, returns `"rejected"` | unchanged | not started | `rejected` | Never auto-retried. Inspect and decide whether to retry or skip via `settlePending` on the same run. |
+| Before side effect inside `apply`, throws or rejects | unchanged | not started (unknown to library) | `unknown` (with `error`) | Check the target (or catch and return `"rejected"` when certain the call did not start), then settle with `settlePending` before reopening the same run. |
+| After side effect or receipt lost (returns `"unknown"`, throws/rejects, invalid return, or host timeout) | unchanged | applied or in flight | `unknown` (`error` if thrown or invalid return) | Query the target using `(stream, epoch, sequence)` before reopening the same run. Call `settlePending(pending, "applied")` only when confirmed complete, and `"not_applied"` only when confirmed absent and incapable of later completion (not still in flight after a timeout); otherwise keep `pending` and do not reopen. |
+| During `ack()` (epoch switch, snapshot, stale delivery, or abort) | unchanged (or snapshot cursor) | applied | `stale` (with `error`) | Same run: resume from `settlePending(pending, "applied")`. New run/epoch: load a snapshot for the new run and reconcile using `(stream, epoch, sequence)`. |
+| After `ack()` / committed | advanced to `pending.cursor` | applied | continues (`finished` at end) | None while live. If your process crashes before saving the cursor from `onCommit`, expect redelivery and deduplicate with `(stream, epoch, sequence)`. |
+
+## Bounded replay consistency
+
+By default, readers trust sequence numbers and drop repeats without comparing payloads. Pass `replay: createReplayCheck({ eventId, maxEntries })` to `readFrames` or `readResumableFrames` to verify repeated positions against a bounded window of recent IDs (default `maxEntries`: 1,024, oldest evicted first). `eventId(frame)` is synchronous and must return a stable string of 1 to 1,024 UTF-16 code units.
+
+For a repeated position, the check reports:
+
+- **`"duplicate"`**: the same `eventId` and `epoch` as originally recorded.
+- **`"conflict"`**: a different `eventId` at that position (or a different `epoch` when calling `check()` directly or reusing a checker across runs without `reset()`; inside a reader, an epoch mismatch normally raises `REPLAY_WINDOW_EXPIRED` before the replay check runs).
+- **`"evicted"`**: an older position no longer in the window (for example after eviction or a fresh process start). It is never treated as equal.
+
+In **strict mode** (the default, when `onReplayMismatch` is omitted), any `"conflict"` or `"evicted"` stops the reader with `REPLAY_CONFLICT` or `REPLAY_UNVERIFIED` **before `shouldReconnect`** is called, so it is never retried. With `onReplayMismatch`, returning `"continue"` synchronously skips the repeat **only when `dropped: true`** (a repeat the reader was already dropping). Any other return value stops with the strict error. On an unacknowledged redelivery (`dropped: false`), the callback still runs for observability, but the reader always stops so the replay window stays consistent with delivered events.
+
+Keep these rules in mind:
+
+- **Restarting at the end of a finished stream.** A server sends its last frame again so the reader can learn `end`. After a restart the replay window is empty, so that repeat is `"evicted"` and strict mode stops with `REPLAY_UNVERIFIED`. Return `"continue"` from `onReplayMismatch` when `outcome === "evicted" && dropped` to accept that `end` marker. A `"conflict"` never sets `end`, even if you return `"continue"`.
+- **Readers only.** `replay` works in `readFrames` and `readResumableFrames` (not `createStreamSession` or `createStreamMultiplexer`, which drop repeats earlier).
+- **Window size and resets.** Keep `maxEntries` at least as large as the number of unacknowledged frames you hold (`maxQueuedFrames`); otherwise a redelivery after a reconnect can be reported as `"evicted"` with `dropped: false` and stop the reader. `onResync` calls `replay.reset()` automatically; call `replay.reset()` yourself when opening a new run (`epoch`). Keep the same instance across retries or `not_applied` redeliveries of the same run.
+- **Values in parts.** Repeated multi-part values are not re-joined or parsed again; they report `"evicted"`.
+
+```js
+import {
+  StreamInterruptedError,
+  consumeTwoPhase,
+  createReplayCheck,
+  longRunning,
+  readResumableFrames,
+  settlePending,
+} from "@phil8-li/open-resumable-chat-stream"
+
+const replay = createReplayCheck({ eventId: frame => frame.data.id })
+const open = start => readResumableFrames(connect, {
+  ...longRunning(),
+  cursor: start,
+  parse: value => value,
+  replay,
+  shouldReconnect: error => error instanceof StreamInterruptedError,
+  onReplayMismatch: ({ outcome, dropped }) => outcome === "evicted" && dropped ? "continue" : "stop",
+})
+
+let cursor = { stream: "station-north", afterSequence: 0 }
+const consumerOptions = {
+  eventId: frame => frame.data.id,
+  validate: frame => Number.isFinite(frame.data.tempC),
+  async apply(frame, pending) {
+    // Persist `pending` (plain JSON) if the process may crash before the call settles.
+    return await publishReading(pending, frame.data) // "accepted" | "rejected" | "unknown"
+  },
+  onCommit(next) { cursor = next },
+}
+
+let result = await consumeTwoPhase(open(cursor), consumerOptions)
+if (result.status === "unknown") {
+  // Check the target independently by pending identity; leave `result` pending if unresolved.
+  const outcome = await checkReadingRecorded(result.pending) // "applied" | "not_applied" | "unresolved"
+  if (outcome === "applied" || outcome === "not_applied") {
+    cursor = settlePending(result.pending, outcome)
+    result = await consumeTwoPhase(open(cursor), consumerOptions)
+  }
+}
+// Inspect `result.status` after resuming; keep `result.pending` if unresolved or stopped again.
+```
+
+More: [API reference](API.md#effects-outside-the-checkpoint), [limits and failure modes](LIMITS.md), [how to change an existing reader](MIGRATION.md), [troubleshooting](TROUBLESHOOTING.md).
