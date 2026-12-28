@@ -207,6 +207,8 @@ code, kbd { font-family: var(--font-mono); font-size: 0.9em; }
 .hero-scene[data-title="bottom"] .hero-act { margin-top: 18px; }
 @media (prefers-reduced-motion: no-preference) {
   html { scroll-behavior: smooth; }
+  /* Keyboard focus jumps, so smooth scrolling never leaves the focused control off screen. */
+  html:has(:focus-visible) { scroll-behavior: auto; }
   .motion-ready .hero { position: sticky; top: var(--hero-top, 0px); }
 }
 
@@ -317,6 +319,7 @@ code, kbd { font-family: var(--font-mono); font-size: 0.9em; }
 .doc h3 { font-size: 1.25rem; font-weight: 400; line-height: 1.3; }
 .doc p, .doc li { max-width: 46rem; color: var(--ink-2); }
 .doc li + li { margin-top: 8px; }
+.doc :is(p, li) { overflow-wrap: anywhere; }
 .table { overflow-x: auto; }
 .table table { width: 100%; min-width: 640px; border-collapse: collapse; line-height: 1.5; }
 .table :is(th, td) { padding: 14px 20px 14px 0; border-bottom: 1px solid var(--rule-strong); text-align: start; vertical-align: top; }
@@ -335,7 +338,7 @@ code, kbd { font-family: var(--font-mono); font-size: 0.9em; }
 .footer-close { display: grid; justify-items: center; gap: 22px; padding-block: clamp(24px, 4vw, 48px) clamp(40px, 6vw, 80px); text-align: center; }
 .utility { display: grid; gap: 4px; padding-top: 14px; border-top: 1px solid var(--stage-rule); color: var(--on-stage-3); font-size: var(--text-meta); }
 .utility ul, .utility-end { display: flex; flex-wrap: wrap; gap: 0 22px; }
-.utility a, .utility summary { display: inline-flex; align-items: center; min-height: 44px; color: var(--on-stage-2); text-decoration: none; }
+.utility a, .utility summary, .utility [aria-current] { display: inline-flex; align-items: center; min-height: 44px; color: var(--on-stage-2); text-decoration: none; }
 .utility [aria-current] { color: var(--on-stage-3); }
 .utility-end { justify-content: space-between; align-items: start; }
 .utility summary { gap: 8px; list-style: none; cursor: pointer; }
@@ -369,6 +372,10 @@ code, kbd { font-family: var(--font-mono); font-size: 0.9em; }
   .footer-close { gap: 18px; padding-block: 20px 28px; }
   .utility ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Fragment Mono joins two hyphens into one dash, which breaks flags and token names.
+   This stays below every rule that uses the font shorthand, because the shorthand resets it. */
+:is(code, kbd, pre, .code pre, .meta, .hero-status, .code-bar) { font-variant-ligatures: none; }
 
 /* ---------- Preferences ---------- */
 @media (prefers-reduced-motion: reduce) {
@@ -493,4 +500,3 @@ code, kbd { font-family: var(--font-mono); font-size: 0.9em; }
   [data-dropped] .first { transform: translate(-3cqw, -0.4em); }
   [data-dropped] .last { transform: translate(3cqw, 0.4em) rotate(4deg); }
 }
-.utility [aria-current] { display: inline-flex; align-items: center; min-height: 44px; }
