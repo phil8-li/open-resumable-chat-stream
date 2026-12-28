@@ -161,6 +161,10 @@ code, kbd { font-family: var(--font-mono); font-size: 0.9em; }
   color: var(--on-stage-2); font-size: var(--text-meta);
 }
 .motion-ready .nav { position: fixed; }
+/* When the hero scrolls instead of staying pinned, the clear nav leaves with it and never covers the title. */
+@media (prefers-reduced-motion: reduce), (max-height: 680px) {
+  .motion-ready .nav[data-on="stage"] { position: absolute; }
+}
 .nav[data-on="paper"] { background: var(--paper); color: var(--ink); box-shadow: 0 1px 0 var(--rule); }
 /* The last frame stays clear. "Back to top" is the way out. */
 .nav[data-on="end"] { visibility: hidden; }
