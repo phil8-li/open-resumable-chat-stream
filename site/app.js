@@ -48,24 +48,28 @@ async function sample({ encode, readResumableFrames }, mode) {
     completion: "end", maxReconnects: 1,
   });
   const decoded = [];
-  let status;
+  let status, repeated;
   try {
     for await (const { frame, ack } of stream) {
       decoded.push(frame.data);
       ack();
     }
     const skipped = stream.stats().duplicatesSuppressed;
+    if (mode === "repeat" && skipped) repeated = cut;
     if (mode === "emoji") status = "One emoji decoded across two chunks";
     else status = (resumed ? `Resumed after event ${resumed}` : `Event ${cut} sent twice`) + ` · ${skipped} repeat skipped`;
   } catch (error) {
     if (mode !== "gap" || error.code !== "SEQUENCE_GAP") throw error;
     status = `Missing event ${stream.committed().afterSequence + 1} · ${error.code}`;
   }
-  return { decoded, cursor: stream.committed(), chunks, status };
+  return { decoded, cursor: stream.committed(), chunks, status, repeated };
 }
 
-function preview({ decoded, cursor, chunks, status }) {
+function preview({ decoded, cursor, chunks, status, repeated }) {
   byId("decoded").textContent = decoded.join("");
+  const skipped = byId("skipped");
+  skipped.hidden = !repeated;
+  skipped.textContent = repeated ? `Skipped repeat of event ${repeated}: “${decoded[repeated - 1]}”` : "";
   byId("cursor").textContent = `cursor: ${JSON.stringify(cursor, null, 1).replaceAll("\n", "").replace("{ ", "{")}`;
   byId("demo-status").textContent = status;
   // Escape split bytes individually rather than decoding half a code point.
@@ -84,6 +88,7 @@ function unavailable() {
 async function start(lib) {
   const initial = await sample(lib, "drop");
   preview(initial);
+  document.querySelector(".seam-label").textContent = `Resumed after event ${cut}`;
   const index = document.querySelector(".demo-index");
   index.hidden = byId("wire").hidden = run.hidden = false;
   index.addEventListener("index:change", event => sample(lib, event.detail.value).then(preview, unavailable));

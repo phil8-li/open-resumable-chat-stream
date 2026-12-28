@@ -215,7 +215,7 @@ ${buildCompareJsonLd()}
   </header>
   <main id="main" tabindex="-1">
     <article class="wrap doc">
-      <h1 class="poster-title">Compare ${escapeHtml(ENTITY.name)}</h1>
+      <h1 class="section-title">Compare ${escapeHtml(ENTITY.name)}</h1>
       <p class="section-lead">How the MIT-licensed, dependency-free NDJSON stream reader compares with browser EventSource (SSE), custom WebSocket framing, and full AI SDK streaming stacks.</p>
       <h2 id="matrix-heading">Protocol and runtime comparison</h2>
       <div class="table" tabindex="0" role="region" aria-labelledby="matrix-heading">

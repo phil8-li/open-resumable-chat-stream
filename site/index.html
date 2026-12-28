@@ -202,6 +202,7 @@
           <div class="demo-preview stage-frame" id="demo-preview">
             <div>
               <p id="decoded">Your message continues right here.</p>
+              <p id="skipped" hidden></p>
               <p class="meta" id="cursor">cursor: {"stream": "chat", "afterSequence": 8, "epoch": "a"}</p>
             </div>
           </div>
@@ -354,8 +355,13 @@ try {
 
 <footer class="footer stage-section" id="footer" data-tilt-area>
   <div class="footer-scene" id="footer-stage" data-stage-tilt>
-    <div class="whole" aria-hidden="true"><span>Your message con</span><span>tinues right here.</span></div>
-    <p class="seam-label meta">cursor: 4</p>
+    <div class="whole">
+      <span>
+        <span aria-hidden="true"><span class="edge">Your message </span>con</span>
+        <span class="seam-label meta">Resumed after event 4</span>
+      </span>
+      <span aria-hidden="true"><span>tinues<span class="edge"> right here.</span></span></span>
+    </div>
   </div>
   <div class="footer-close">
     <h2 class="poster-title">The sentence is whole.</h2>
