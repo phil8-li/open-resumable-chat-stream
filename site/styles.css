@@ -376,6 +376,56 @@ code, kbd { font-family: var(--font-mono); font-size: 0.9em; }
   .utility ul { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
+/* ---------- Phones: reading size, rhythm and scroll cues ---------- */
+@media (max-width: 640px) {
+  /* Set on body, not on the root, so DESIGN.md token checks still see one value. */
+  body { --section: clamp(56px, 16vw, 72px); }
+  .section-head { margin-bottom: 24px; }
+  .section-lead { margin-top: 14px; font-size: 1.0625rem; line-height: 1.55; }
+  .demo-index button { font-size: 0.9375rem; }
+  .demo-preview { min-height: 280px; padding: 20px 18px; }
+  .step { gap: 16px; padding-block: 28px; }
+  .scope { gap: 40px; }
+  .scope li { padding-block: 14px; }
+  /* A taller tap area for links inside text. It does not move the lines. */
+  .scope li a, .step p a, .notices p a { padding-block: 13px; }
+  .code pre { padding: 16px; font-size: 0.8125rem; line-height: 1.7; }
+  /* The cover layers move with the content, so an edge shows only while more text is waiting there. */
+  .code pre:not([data-wrap]) {
+    background:
+      linear-gradient(to right, var(--paper-raised) 40%, transparent) left / 40px 100% no-repeat local,
+      linear-gradient(to left, var(--paper-raised) 40%, transparent) right / 40px 100% no-repeat local,
+      linear-gradient(to right, var(--rule-strong), transparent) left / 16px 100% no-repeat scroll,
+      linear-gradient(to left, var(--rule-strong), transparent) right / 16px 100% no-repeat scroll;
+  }
+  .table {
+    container-type: inline-size;
+    background:
+      linear-gradient(to left, var(--paper) 40%, transparent) right / 40px 100% no-repeat local,
+      linear-gradient(to left, var(--rule-strong), transparent) right / 16px 100% no-repeat scroll;
+  }
+  .table caption { position: sticky; left: 0; width: 100cqw; }
+  .table table { font-size: 0.875rem; line-height: 1.5; }
+  .table :is(th, td) { padding: 12px 16px 12px 0; }
+  /* The row name stays in view while the columns move. */
+  .table tr > th:first-child {
+    position: sticky; left: 0; z-index: 1; width: 104px; min-width: 104px; max-width: 104px; padding-right: 10px;
+    background: var(--paper); background-clip: padding-box; /* keeps the row line visible */
+    box-shadow: 1px 0 0 var(--rule); overflow-wrap: break-word; hyphens: auto;
+  }
+  .table tr > th:first-child + * { padding-left: 12px; }
+  .utility ul :is(a, [aria-current]) { width: 100%; }
+}
+@media (max-width: 400px) {
+  body { --text-poster: clamp(2.125rem, 11.3vw, 2.75rem); }
+}
+@media (max-width: 640px) and (max-height: 700px) {
+  .hero-scene { grid-template-rows: auto minmax(236px, 1fr) auto; padding-block: calc(var(--nav-h) + 4px) 12px; }
+  .hero-scene[data-title="bottom"] { grid-template-rows: minmax(236px, 1fr) auto auto; }
+  .hero-value { margin-top: 8px; font-size: 1rem; line-height: 1.35; }
+  .hero-by { margin-top: 6px; font-size: 0.75rem; }
+}
+
 /* Fragment Mono joins two hyphens into one dash, which breaks flags and token names.
    This stays below every rule that uses the font shorthand, because the shorthand resets it. */
 :is(code, kbd, pre, .code pre, .meta, .hero-status, .code-bar) { font-variant-ligatures: none; }
