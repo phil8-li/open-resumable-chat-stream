@@ -33,7 +33,7 @@ jobs:
         run: npm run typecheck && npm test
 
       - name: Check AEO generated files
-        run: node site/aeo-gen.mjs --check
+        run: node site/set-install-pin.mjs --check && node site/aeo-gen.mjs --check
 
       - name: Stage static site bundle
         run: node site/stage.mjs --out .site
