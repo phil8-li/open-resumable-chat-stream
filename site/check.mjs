@@ -196,30 +196,19 @@ pass("css-units", "no 100vw, vh, or transition: all");
   }
 }
 
-// 5. GLSL reserved-word check
+// 5. Both scenes and the paper layer ship without a shader runtime.
 {
-  const RESERVED = new Set([
-    "active", "asm", "cast", "class", "common", "enum", "extern", "external",
-    "filter", "fixed", "flat", "fvec2", "fvec3", "fvec4", "goto", "half",
-    "hvec2", "hvec3", "hvec4", "inline", "input", "interface", "long",
-    "namespace", "noinline", "noperspective", "output", "packed", "partition",
-    "patch", "public", "resource", "sample", "short", "sizeof", "static",
-    "subroutine", "superp", "template", "this", "typedef", "union", "unsigned",
-    "using", "volatile",
-  ]);
-  let shaderCount = 0;
-  for (const rel of ["site/shader.js", "site/family-shader.js"]) {
-    const src = read(rel);
-    for (const m of src.matchAll(/`([\s\S]*?)`/g)) {
-      if (!/\bvoid\s+main\s*\(/.test(m[1])) continue;
-      shaderCount++;
-      const clean = m[1].replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
-      for (const tok of clean.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\b/g)) {
-        if (RESERVED.has(tok[1])) fail("glsl-reserved", `${rel} uses reserved word "${tok[1]}"`);
-      }
-    }
+  const html = read("site/index.html");
+  for (const file of ["shader.js", "family-shader.js"]) {
+    if (fs.existsSync(path.join(SITE, file))) fail("scene", `obsolete ${file}`);
   }
-  pass("glsl-reserved", `${shaderCount} shader block(s) clean`);
+  for (const file of ["fonts/InstrumentSans-wdth-wght-latin.woff2", "fonts/FragmentMono-latin.woff2", "family-motion.js"]) {
+    if (!fs.existsSync(path.join(SITE, file))) fail("scene", `missing ${file}`);
+  }
+  for (const hook of [/\sdata-hero(?=[\s>])/g, /\sdata-paper(?=[\s>])/g, /id="footer-stage"/g]) {
+    if (html.match(hook)?.length !== 1) fail("scene", `expected one ${hook}`);
+  }
+  if (!failures.length) pass("scene", "hero, paper, footer, fonts and motion");
 }
 
 // 6. Privacy & public-hygiene check (hashed banned terms so terms never appear in source)

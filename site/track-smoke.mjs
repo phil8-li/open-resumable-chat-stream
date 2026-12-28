@@ -166,12 +166,12 @@ try {
     });
 
     await page.locator(`#top a[href="${REPO_URL}"]`).first().click();
-    await page.locator(`a[href="${REPO_URL}/issues/new"]`).first().click();
+    await page.locator(`a[href="${REPO_URL}/issues"]`).first().click();
     await page.locator(`a[href="${REPO_URL}/blob/main/CONTRIBUTING.md"]`).first().click();
     await page.locator('a[href="./compare/"]').first().click();
     await page.locator('a[href="./setup.md"]').first().click();
-    await page.locator('[data-copy][aria-label="Copy npm install command"]').click();
-    await page.locator('[data-copy][aria-label="Copy clone and test commands"]').click();
+    await page.locator('[data-copy][aria-label="Copy install command"]').click();
+    await page.locator('[data-copy][aria-label="Copy quickstart.mjs"]').click();
 
     await page.evaluate((repo) => {
       const box = document.createElement("div");
@@ -179,23 +179,27 @@ try {
         const a = document.createElement("a");
         a.href = href; a.textContent = href; box.appendChild(a);
       }
-      const tbtn = document.createElement("button");
-      tbtn.setAttribute("data-copy", "npm test");
-      box.appendChild(tbtn);
+      for (const command of ["npm test", `git clone ${repo}.git`]) {
+        const tbtn = document.createElement("button");
+        tbtn.setAttribute("data-copy", command);
+        box.appendChild(tbtn);
+      }
       document.body.appendChild(box);
       for (const el of box.querySelectorAll("a,button")) el.click();
       box.remove();
     }, REPO_URL);
 
+    await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+    await page.clock.runFor(100);
     // Tab traversal & non-control click must NOT trigger demo:interaction
-    await page.locator("#hero-drop-btn").focus();
+    await page.locator("#hero-run").focus();
     await page.keyboard.press("Tab");
-    await page.locator("#hero-deck .hd-title").click();
+    await page.locator(".hero-copy h1").click();
     const beforeDemo = await page.evaluate(() => window.__gcEvents.filter((e) => e.path === "demo:interaction").length);
     assert.equal(beforeDemo, 0);
 
-    await page.locator("#hero-drop-btn").click();
-    await page.locator("#hero-drop-btn").click();
+    await page.locator("#hero-run").click();
+    await page.locator("#hero-run").click();
 
     await page.evaluate(() => {
       const h = document.documentElement.scrollHeight;
@@ -222,6 +226,7 @@ try {
     assert.equal(countOf("click:docs"), 1);
     assert.equal(countOf("copy:install-commands"), 1);
     assert.equal(countOf("copy:clone-commands"), 1);
+    assert.equal(countOf("copy:snippet"), 1);
     assert.equal(countOf("copy:test-commands"), 1);
     assert.equal(countOf("demo:interaction"), 1);
     assert.equal(countOf("scroll:50"), 1);

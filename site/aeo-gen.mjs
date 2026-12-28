@@ -149,7 +149,12 @@ function buildCompareJsonLd() {
   return JSON.stringify(graph, null, 2);
 }
 
-function buildCompareHtml() {
+function buildCompareHtml(home) {
+  const utility = home.slice(home.indexOf('<div class="utility">'), home.indexOf('</footer>'))
+    .replaceAll('href="./', 'href="../')
+    .replace('href="../index.md"', 'href="./index.md"')
+    .replace('<a href="../compare/">Compare</a>', '<a href="../">Home</a>')
+    .replace('<span aria-current="page">Resumable Chat Stream</span>', '<a href="../">Resumable Chat Stream</a>');
   const rows = ENTITY.comparison.map((row) => `            <tr>
               <th scope="row">${escapeHtml(row.capability)}</th>
               <td><strong>${escapeHtml(row.orcs)}</strong></td>
@@ -158,10 +163,8 @@ function buildCompareHtml() {
               <td>${escapeHtml(row.aiSdk)}</td>
             </tr>`).join("\n");
 
-  const faqItems = ENTITY.faqs.map((item) => `          <article class="arch-card">
-            <h3>${escapeHtml(item.q)}</h3>
-            <p>${escapeHtml(item.a)}</p>
-          </article>`).join("\n");
+  const faqItems = ENTITY.faqs.map((item) => `      <h3>${escapeHtml(item.q)}</h3>
+      <p>${escapeHtml(item.a)}</p>`).join("\n");
 
   return `<!doctype html>
 <html lang="en">
@@ -171,15 +174,15 @@ function buildCompareHtml() {
   <title>Compare ${escapeHtml(ENTITY.name)} — NDJSON vs SSE &amp; WebSockets</title>
   <meta name="description" content="Compare ${escapeHtml(ENTITY.name)} against browser EventSource (SSE), custom WebSockets, and full AI SDK stacks across UTF-8 framing, acks, replay, and muxing.">
   <meta name="robots" content="index,follow,max-image-preview:large">
-  <meta name="color-scheme" content="dark light">
-  <meta name="theme-color" content="#090d12">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#ffffff">
   <link rel="canonical" href="${escapeHtml(ENTITY.compareUrl)}">
   <link rel="icon" href="../favicon.ico" sizes="any">
   <link rel="icon" href="../favicon.svg" type="image/svg+xml">
   <link rel="alternate" type="text/markdown" href="./index.md" title="Markdown mirror">
   <link rel="alternate" type="text/plain" href="../llms.txt" title="Agent index">
-  <link rel="preload" href="../fonts/InstrumentSans-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="../fonts/InterVariable-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../fonts/InstrumentSans-wdth-wght-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="../fonts/FragmentMono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="${escapeHtml(ENTITY.siteName)}">
   <meta property="og:title" content="Compare ${escapeHtml(ENTITY.name)} — NDJSON vs SSE &amp; WebSockets">
@@ -194,54 +197,29 @@ function buildCompareHtml() {
   <meta name="twitter:description" content="Compare ${escapeHtml(ENTITY.name)} against EventSource, custom WebSockets, and AI SDK stacks across split UTF-8, crash-safe acks, replay rings, and multiplexing.">
   <meta name="twitter:image" content="${escapeHtml(ENTITY.ogImage)}">
   <meta name="twitter:image:alt" content="${escapeHtml(ENTITY.ogImageAlt)}">
-  <script>
-    try {
-      const saved = localStorage.getItem("orcs-theme");
-      if (saved === "light") {
-        document.documentElement.dataset.theme = "light";
-        const tc = document.querySelector('meta[name="theme-color"]');
-        if (tc) tc.setAttribute("content", "#f8fafc");
-      }
-    } catch {}
-  </script>
   <link rel="stylesheet" href="../styles.css">
-  <style>
-    .cmp-top { padding: 36px 0 24px; border-bottom: 1px solid var(--line); }
-    .cmp-crumb { display: inline-flex; align-items: center; gap: 8px; color: var(--accent-text); text-decoration: none; font-size: 0.875rem; font-weight: 500; margin-bottom: 18px; }
-    .cmp-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-frame); background: var(--surface); }
-    .cmp-table { width: 100%; border-collapse: collapse; min-width: 720px; font-size: 0.875rem; }
-    .cmp-table th, .cmp-table td { padding: 14px 16px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
-    .cmp-table thead th { background: var(--surface-2); color: var(--text); font-family: var(--display); font-weight: 600; }
-    .cmp-table tbody th { color: var(--text); font-weight: 600; }
-    .cmp-table tbody td { color: var(--text-2); }
-    .cmp-table tbody td strong { color: var(--accent-text); font-weight: 600; }
-    .cmp-table tbody tr:last-child th, .cmp-table tbody tr:last-child td { border-bottom: 0; }
-    .cmp-foot { padding: 36px 0 56px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 12px 24px; justify-content: space-between; align-items: center; font-size: 0.875rem; color: var(--text-2); }
-    .cmp-foot a { color: var(--accent-text); text-decoration: none; }
-    .cmp-foot span a { text-decoration: underline; text-underline-offset: 2px; }
-  </style>
+  <script type="module" src="../app.js"></script>
   <script type="application/ld+json">
 ${buildCompareJsonLd()}
   </script>
 </head>
-<body>
+<body id="top">
   <a class="skip-link" href="#main">Skip to content</a>
+  <header class="nav" data-nav data-on="paper">
+    <div class="nav-id"><a class="nav-name" href="../">${escapeHtml(ENTITY.name)}</a></div>
+    <nav class="nav-links" aria-label="Page">
+      <a href="../#demo" data-wide>Demo</a>
+      <a href="../#start">How to use it</a>
+      <a href="${escapeHtml(ENTITY.codeRepository)}">GitHub</a>
+    </nav>
+  </header>
   <main id="main" tabindex="-1">
-    <section class="cmp-top">
-      <div class="wrap">
-        <a class="cmp-crumb" href="../">← Back to ${escapeHtml(ENTITY.name)}</a>
-        <h1>Compare ${escapeHtml(ENTITY.name)}</h1>
-        <p class="hero-sub">How the MIT-licensed, dependency-free NDJSON stream reader compares with browser EventSource (SSE), custom WebSocket framing, and full AI SDK streaming stacks.</p>
-      </div>
-    </section>
-
-    <section class="section" aria-labelledby="matrix-heading">
-      <div class="wrap">
-        <div class="section-head">
-          <h2 id="matrix-heading">Protocol and runtime comparison</h2>
-        </div>
-        <div class="cmp-table-wrap">
-          <table class="cmp-table">
+    <article class="wrap doc">
+      <h1 class="poster-title">Compare ${escapeHtml(ENTITY.name)}</h1>
+      <p class="section-lead">How the MIT-licensed, dependency-free NDJSON stream reader compares with browser EventSource (SSE), custom WebSocket framing, and full AI SDK streaming stacks.</p>
+      <h2 id="matrix-heading">Protocol and runtime comparison</h2>
+      <div class="table" tabindex="0" role="region" aria-labelledby="matrix-heading">
+        <table>
             <thead>
               <tr>
                 <th scope="col">Capability</th>
@@ -254,52 +232,19 @@ ${buildCompareJsonLd()}
             <tbody>
 ${rows}
             </tbody>
-          </table>
-        </div>
+        </table>
       </div>
-    </section>
-
-    <section class="section" aria-labelledby="fit-heading">
-      <div class="wrap">
-        <div class="section-head">
-          <h2 id="fit-heading">When it fits and when another tool fits</h2>
-        </div>
-        <div class="arch-grid">
-          <article class="arch-card">
-            <h3>Use ${escapeHtml(ENTITY.name)} when</h3>
-            <p>You stream answers, tool events or the progress of long tasks, connections break or servers restart, several tasks share one connection, and you want to keep authorization, storage and transport in your own code.</p>
-          </article>
-          <article class="arch-card">
-            <h3>Use another tool when</h3>
-            <p>You only need notifications from a server to a browser (use EventSource), send binary data in both directions (use WebSockets or WebTransport), or let several services read one durable log (use a message broker).</p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section class="section" aria-labelledby="faq-heading">
-      <div class="wrap">
-        <div class="section-head">
-          <h2 id="faq-heading">Frequently asked technical questions</h2>
-        </div>
-        <div class="arch-grid">
+      <h2 id="fit-heading">When it fits and when another tool fits</h2>
+      <h3>Use ${escapeHtml(ENTITY.name)} when</h3>
+      <p>You stream answers, tool events or the progress of long tasks, connections break or servers restart, several tasks share one connection, and you want to keep authorization, storage and transport in your own code.</p>
+      <h3>Use another tool when</h3>
+      <p>You only need notifications from a server to a browser (use EventSource), send binary data in both directions (use WebSockets or WebTransport), or let several services read one durable log (use a message broker).</p>
+      <h2 id="faq-heading">Frequently asked technical questions</h2>
 ${faqItems}
-        </div>
-      </div>
-    </section>
+    </article>
   </main>
-
-  <footer class="wrap cmp-foot">
-    <span>${escapeHtml(ENTITY.name)} v${escapeHtml(ENTITY.softwareVersion)} · MIT License · <a href="${escapeHtml(ENTITY.owner.url)}">${escapeHtml(ENTITY.owner.name)} (${escapeHtml(ENTITY.owner.alternateName)})</a></span>
-    <div style="display:flex;gap:16px;flex-wrap:wrap;">
-      <a href="../">Home</a>
-      <a href="../setup.md">setup.md</a>
-      <a href="../llms.txt">llms.txt</a>
-      <a href="./index.md">compare/index.md</a>
-      <a href="${escapeHtml(ENTITY.codeRepository)}" target="_blank" rel="noopener">GitHub</a>
-    </div>
-  </footer>
-  <script type="module">const t=()=>import("../track.js").then(m=>m.initTracking?.()).catch(()=>{});document.readyState==="complete"?t():addEventListener("load",t,{once:true});</script>
+  <footer class="footer stage-section" data-compact>
+  ${utility}</footer>
 </body>
 </html>
 `;
@@ -623,8 +568,8 @@ function injectHomeJsonLd(html) {
 
 /** The page keeps its text. Elements with `data-fact` get their number, and the install address follows entity.json. */
 function injectFacts(html) {
-  const { tests, packedSizeKb, packedFiles, entryPoints, runtimeExports } = ENTITY.counts;
-  const facts = { tests, packedSizeKb, packedFiles, entryPoints, runtimeExports };
+  const { tests, packedSizeKb, packedFiles, entryPoints, runtimeExports, runtimeDependencies } = ENTITY.counts;
+  const facts = { tests, packedSizeKb, packedFiles, entryPoints, runtimeExports, runtimeDependencies };
   const seen = new Set();
   const next = html.replace(/(data-fact="([a-zA-Z]+)">)[^<]*/g, (_, open, key) => {
     if (!(key in facts)) throw new Error(`site/index.html asks for an unknown fact: ${key}`);
@@ -643,7 +588,7 @@ const nextHome = injectFacts(injectHomeJsonLd(currentHome));
 
 const outputs = new Map([
   [homePath, nextHome],
-  [path.join(SITE, "compare/index.html"), buildCompareHtml()],
+  [path.join(SITE, "compare/index.html"), buildCompareHtml(nextHome)],
   [path.join(SITE, "compare/index.md"), buildCompareMd()],
   [path.join(SITE, "index.md"), buildIndexMd()],
   [path.join(SITE, "setup.md"), buildSetupMd()],
