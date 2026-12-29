@@ -22,6 +22,7 @@ const stream = readResumableFrames(connect, {
 | Events arrive in bursts | Something between server and client buffers or compresses the response | Turn that off for this route. |
 | Old and new text are mixed after a server restart | The log has no `epoch`, or a new run uses an old one | Give each run its own. [Rules](SERVER.md#restart-the-server) |
 | `ReplayWindowExpiredError` after a short break | The log is too small for the pause: with `maxFrames: 1024`, 100 events a second last 10 seconds | Raise `maxFrames`. Parts count too: 1 MB in lines of 16 KiB takes about 70. Add `onResync`. |
+| Clients need a snapshot after each restart of the server | The new process starts a new run | Continue the old one with [`openDurableLog`](SERVER.md#recover-by-itself-opendurablelog). |
 | Events repeat after a reconnect | Without `keepDeliveries`, the reader continues after the last `ack()` | Use `longRunning()`, or remove repeats by `(stream, epoch, sequence)`. |
 | Events repeat after a restart of the client | They were applied and not stored | Store the state and `cursor` in one write. [`consumeDurable`](RECOVERY.md#survive-a-crash-consumedurable) does it. |
 | One stream stops, the others go on | Its events are not acknowledged. `stats(stream).state` is `parked` | Call `ack()` for each event, in order. |

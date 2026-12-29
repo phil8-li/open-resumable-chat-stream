@@ -40,6 +40,11 @@ Every buffer has a limit, and every limit has an answer. Nothing is dropped with
 | One page | `pageBytes` | 32 KiB | the next page. A longer line goes out whole. |
 | Heartbeat | `heartbeatMs` | 15 s, at most 2^31 - 1, 0 is off | sends an empty line |
 | Stream name in a request | | 1,024 characters | `INVALID_FRAME` |
+| **Durable log** | | | |
+| Lines after the saved state, so what a restart applies | `snapshotEveryFrames` | 4,096 | the store gets no more lines until the save is done. One value in more parts than this still passes. |
+| Their bytes | `snapshotEveryBytes` | 64 MiB | the same |
+| Bytes that the store does not have yet | `maxPendingBytes` | 32 MiB | `append` rejects with `QUEUE_BYTE_LIMIT` and changes nothing |
+| Lines in memory | `maxFrames` | 1,024 | drops the oldest value from memory. A client that needs it gets `checkpoint()`. |
 | **Adapters** | | | |
 | Messages that wait in `fromMessages` | `maxBufferedBytes` | 8 MiB | closes the port, `STREAM_INCOMPLETE` |
 | One SSE event | `maxBytes` | 8 MiB | `FRAME_BYTE_LIMIT` |
@@ -85,11 +90,11 @@ Errors of your `parse`, `consumeDurable` `apply`, `consumeDisplayed` `display`, 
 | `INVALID_FRAME` | A line without the right fields, parts out of order, or a bad request of a client | An older reader and a server with parts? See [MIGRATION.md](MIGRATION.md). |
 | `INVALID_JSON`, `INVALID_UTF8` | The bytes are not what a sender wrote | Look for a proxy or a log message in the response. |
 | `FRAME_BYTE_LIMIT` | One line or value is larger than `maxBytes` or the log | Send a reference to the file, or raise the limit on both sides. |
-| `QUEUE_FRAME_LIMIT`, `QUEUE_BYTE_LIMIT` | You hold more events than allowed, or one value never fits | Call `ack()`, use `backpressure: "wait"` or `isolate`, or raise the limit. |
+| `QUEUE_FRAME_LIMIT`, `QUEUE_BYTE_LIMIT` | You hold more events than allowed, or one value never fits. In `openDurableLog`: too many bytes wait for the store | Call `ack()`, use `backpressure: "wait"` or `isolate`, or raise the limit. Await `append`. |
 | `INVALID_ACK` | Out of order, or the connection or stream of this event is over | Acknowledge in order. Use `keepDeliveries` to acknowledge across a reconnect. |
 | `INVALID_CHUNK` | The source gives text or another type | Use an [adapter](TRANSPORTS.md). |
 | `INVALID_OPTIONS` | A wrong option, or `connect` returned no source | Repair the call. The message names the option. |
-| `INVALID_CALLBACK` | `accept` returned a value, durable `apply` or `replay.reset` returned a promise, `eventId` did not return 1 to 1,024 characters, or `replay.check` / two-phase `apply` returned an invalid value | Keep `accept`, durable `apply`, `eventId`, `replay.check` and `replay.reset` synchronous; return a valid value (two-phase `apply` may be async and must resolve to `"accepted"`, `"rejected"` or `"unknown"`). |
+| `INVALID_CALLBACK` | `accept` returned a value, durable `apply` or `initial`, or `replay.reset`, returned a promise, `eventId` did not return 1 to 1,024 characters, or `replay.check` / two-phase `apply` returned an invalid value | Keep `accept`, durable `apply`, `eventId`, `replay.check` and `replay.reset` synchronous; return a valid value (two-phase `apply` may be async and must resolve to `"accepted"`, `"rejected"` or `"unknown"`). |
 | `STREAM_LIMIT` | More live streams than `maxStreams` | Close some, or raise the limit. |
 | `UNKNOWN_STREAM` | A name that is not registered | `register()` it, or it ended. |
 | `STREAM_CANCELLED` | You cancelled this stream. `kind` is `aborted`. | Nothing. |
@@ -110,6 +115,9 @@ Errors of your `parse`, `consumeDurable` `apply`, `consumeDisplayed` `display`, 
 - **`consumeDisplayed` shows an event again when the process dies before `save` finished.** Write to a place with the id of the event, and do not append. It awaits `display` and `save` also after an abort. [What to do](RECOVERY.md#when-the-same-event-comes-again)
 - **`consumeTwoPhase` awaits `apply` even after abort.** It has no `signal` option; enforce a host timeout inside `apply` and return `"unknown"` if the call can hang.
 - **The log is in the memory of one process.** Several server processes need one owner for each stream, or shared storage that you write.
+- **`openDurableLog` has no lock.** One process owns a stream and its files. Two of them damage what is stored.
+- **`openDurableLog` stops at the first failed write or save.** Every later call rejects with that error. It is not known if the event was stored: open the log again and look at `checkpoint().cursor`.
+- **A start reads all kept lines at once:** those that the state does not cover, and those of the log in memory. With the defaults and the file store of the example, a run of 1,000,000 events with 1,000 restarts on real files read at most 4,771.
 - **One consumer for each stream and store.** Two `consumeDurable` calls with one store overwrite each other.
 - **Two refusals in a row stop the reader.** If the server refuses the cursor of a snapshot, `ReplayWindowExpiredError` reaches you also with `onResync` or `snapshot`. This prevents endless snapshots. A second restart is no such case when the connection in between brought an event, or stayed open for 500 ms, also without a byte. If the server restarts faster than that, start the call again.
 - **Without an `epoch`, a log takes a value that is too large for a default reader.** Set `maxValueBytes`, or an `epoch`.

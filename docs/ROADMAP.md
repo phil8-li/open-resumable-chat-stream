@@ -20,7 +20,7 @@ Expiry of a log by age, compaction by key, a window in bytes, one ordered feed o
 
 ## Will not be built here
 
-- **Drivers for databases.** `CheckpointStore` and `restore()` are the seam. An example has a checkpoint in a file, [RECOVERY.md](RECOVERY.md#stores) has one in IndexedDB, and [SERVER.md](SERVER.md#continue-the-same-run) has the order of the writes for a log.
+- **Drivers for databases.** `CheckpointStore`, `DurableLogStore` and `restore()` are the seam. [An example](../examples/file-durable-recovery.mjs) has both stores on plain files, [RECOVERY.md](RECOVERY.md#stores) has a checkpoint in IndexedDB, and [SERVER.md](SERVER.md#recover-by-itself-opendurablelog) has the rules for a log.
 - **Merge of shared documents, undo, approval.** They need the document. The event `ui.patch` carries `baseRevision` and `author` for them.
 - **A binary format.** It breaks older readers and the possibility to read a stream with your eyes.
 - **A promise that an effect happens only one time across processes.**

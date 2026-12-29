@@ -180,6 +180,18 @@ const SAMPLES = {
      ws.emit("message", "no JSON")
      assert.deepEqual(closed, [1008])`],
     [`
+      const { createReplayBuffer } = lib, before = createReplayBuffer({ stream: "import-1", epoch: "run-1" })
+      for (let i = 0; i < 4; i++) before.append({ rows: 1 })
+      const lines = [before.page(0).bytes], store = { // the state covers two events, the lines have four
+        load: async () => ({ state: { rows: 2 }, cursor: { stream: "import-1", afterSequence: 2, epoch: "run-1" } }), save: async () => {},
+        readLines: async () => Buffer.concat(lines), appendLines: async (_, added) => { lines.push(added) }, forgetLines: async () => {},
+      }`,
+    `assert.deepEqual(snapshot, { state: { rows: 7 }, cursor: { stream: "import-1", afterSequence: 5, epoch: "run-1" } })
+     assert.equal(task.stats().replayedFrames, 2)
+     sender.request({ type: "open", stream: "import-1", afterSequence: 4 })
+     assert.match(Buffer.from(sender.take()).toString(), /"sequence":5,.*"data":{"rows":3}/)
+     assert.equal(lines.length, 2)`],
+    [`
       const { createReplayBuffer } = lib, before = createReplayBuffer({ stream: "task-1", epoch: "run-1" })
       before.append(1)
       before.append(2)
@@ -356,6 +368,9 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
     }],
     createReplayBuffer: [{ stream: "s" }, lib.createReplayBuffer, {
       stream: "", epoch: "a b", after: -1, maxFrames: 0, maxBytes: 0, maxFrameBytes: 100, maxValueBytes: 0,
+    }],
+    openDurableLog: [{ stream: "s", store: { ...store, readLines: async () => new Uint8Array(0), appendLines: hook, forgetLines: hook }, initial: hook, apply: hook }, lib.openDurableLog, {
+      stream: "", store, initial: 0, apply: undefined, epoch: "a b", maxFrames: 0, snapshotEveryFrames: 0, snapshotEveryBytes: 0.5, maxPendingBytes: 0,
     }],
     createFairSender: [{ resolve: hook }, lib.createFairSender, { resolve: undefined, onCancel: 1, maxStreams: 0, pageBytes: 0, heartbeatMs: -1, closeWhenDone: 1 }],
     fetchFrames: [{ request: hook }, lib.fetchFrames, { request: undefined, fetch: 1, maxBytes: 0, errorDetails: 1 }],

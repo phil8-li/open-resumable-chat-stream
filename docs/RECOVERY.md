@@ -93,7 +93,7 @@ A sender gives its first heartbeat after 15 seconds. If the server writes one em
 
 With `onResync`, fetch a snapshot, replace your state, and return the cursor that the snapshot covers. The reader connects again at once. Deliveries that are still open become invalid. If the server refuses the new cursor too, the error is thrown, so a server that refuses every snapshot does not cause an endless loop. Another snapshot is allowed after a new event, or after a connection that worked for 500 ms: it brought bytes, such as a heartbeat, after that time, or it broke after that time, also without a byte. So a quiet task survives any number of server restarts that are further apart. A connection that drops at once does not count, and neither does a server that is slow to refuse. If the hook itself fails with a transport error, that error follows the retry policy, and the hook runs again after the next refusal.
 
-A cursor without an epoch accepts any run. It takes the epoch of the first new event. A cursor with an epoch refuses events without one. To go back to a server without epochs, delete `epoch` from the stored cursor.
+A cursor without an epoch accepts any run. It takes the epoch of the first new event. A cursor with an epoch refuses events without one. To go back to a server without epochs, delete `epoch` from the stored cursor. On a server with [`openDurableLog`](SERVER.md#recover-by-itself-opendurablelog), a restart keeps the run, and `checkpoint()` is the snapshot.
 
 ## Large values in parts
 
@@ -164,7 +164,7 @@ for await (const { frame, cursor, ack } of stream) {
 
 A `CheckpointStore` has two functions. `load` returns the checkpoint or `undefined`. `save` replaces it in one atomic step and resolves when the new one survives a crash. A damaged checkpoint must reject, not return `undefined`: `undefined` means "start at the beginning". Leave `end` out while the stream runs; `null` is not valid.
 
-[examples/node-async-consumer.mjs](../examples/node-async-consumer.mjs) has a file store: write a temporary file, fsync it, rename it, fsync the folder. The tests kill a real process 100 times at the four points of the table above.
+[examples/file-durable-recovery.mjs](../examples/file-durable-recovery.mjs) has a file store, `createFileStore`: write a temporary file, fsync it, rename it, fsync the folder. [examples/node-async-consumer.mjs](../examples/node-async-consumer.mjs) uses it. The tests kill a real process 100 times at the four points of the table above.
 
 An IndexedDB store for a browser. The test suite does not run this recipe. It passed one manual check in headless Chromium 153 on macOS: the browser was killed 10 times during a stream of 5,000 events, and the final state had each event once. Other browsers are not checked. The database needs an object store named `checkpoints`:
 

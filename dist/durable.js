@@ -2,6 +2,7 @@ import { ChatProtocolError } from "./decoder.js";
 import { drained, eventIdOf } from "./protocol.js";
 import { readResumableFrames } from "./reader.js";
 import { checkpointCursor, isStreamEnd } from "./wire.js";
+export * from "./recovery.js";
 export * from "./display.js";
 function wrongStream() {
     return new ChatProtocolError("The checkpoint belongs to another stream", "INVALID_CURSOR");
