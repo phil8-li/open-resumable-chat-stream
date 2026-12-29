@@ -1141,6 +1141,7 @@ export function createStreamMultiplexer<T>(
           stream, makeFrame(stream, sequence, rawCursor, lane.epoch, end, parsed as T), () => ackEntry(target, entry),
           lane, entryBytes, direct ? DELIVERED : WAITING,
         )
+        if (part !== undefined) entry.frame.parts = part
         enqueueSlot(slot, entry, entryBytes)
         slot.framesDelivered++
         totalFramesDelivered++

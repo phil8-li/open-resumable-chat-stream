@@ -27,7 +27,7 @@ export type DurableLogOptions<T, S> = Omit<ReplayBufferOptions, "after"> & {
     apply: (state: S, frame: Frame<T>) => S;
     /**
      * Most lines that a restart applies (default 4,096). A save starts at half of them and runs beside the appends,
-     * which wait for it only at the limit.
+     * which wait for it only at the limit. One event can exceed the limit if it has more parts.
      */
     snapshotEveryFrames?: number;
     /** The same for the bytes of these lines (default 64 MiB). One value always fits. */

@@ -2,6 +2,9 @@ import { ChatProtocolError } from "./decoder.js"
 import type { ReplayExpiryReason } from "./sequence.js"
 import type { Frame } from "./wire.js"
 
+/** Changes only when a reader installs a snapshot, even if the epoch stays the same. */
+export const snapshotRevision = Symbol("snapshotRevision")
+
 export type Priority = "interactive" | "normal" | "background"
 
 /** Receiver to sender. Plain JSON, so any channel can carry it. */

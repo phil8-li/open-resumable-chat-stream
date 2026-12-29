@@ -190,7 +190,7 @@
     <section class="chapter beat" id="story" data-beat data-scheme="white" aria-labelledby="story-title">
       <div class="beat-pin"><div>
         <div class="thought">
-          <h2 id="story-title">The message finishes once.</h2>
+          <h2 id="story-title">The message resumes after event 4.</h2>
           <p>A local sample sends eight numbered events and drops after the fourth. The reader reconnects from its cursor and skips the repeated fourth event.</p>
         </div>
         <div class="proof beat-stage">
@@ -320,7 +320,7 @@ let connections = 0
 const server = createServer((req, res) =&gt; {
   const query = new URL(req.url, "http://localhost").searchParams
   const sender = createFairSender({
-    resolve: () =&gt; log, // check here who may read the stream
+    resolve: () =&gt; log, // Public demo. In production, check access here and return undefined to refuse.
     closeWhenDone: true,
   })
   try {
@@ -350,7 +350,7 @@ const stream = readResumableFrames(connect, {
 })
 for await (const { frame, cursor, ack } of stream) {
   console.log(cursor.afterSequence, frame.data) // save your state and `cursor` in one write
-  ack()
+  ack() // Frees queue space. It saves nothing. Call it after the write succeeds.
 }
 console.log(`${stream.ended()} after ${connections} connections`)
 server.close()</code></pre>
@@ -391,7 +391,7 @@ completed after 2 connections</code></pre>
         </ul>
         <p class="facts-source"><span data-fact="tests">372</span> tests and <span data-fact="entryPoints">11</span> entry points. Tested on Node.js 22, 24 and 26, and checked once in Chromium.</p>
       </div>
-      <p class="limit">Delivery is at least once, so your app must handle a repeated effect.</p>
+      <p class="limit">Delivery is at least once. A crash after display but before saving the cursor can show an event twice.</p>
       <div class="links">
         <a class="link" href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/COMPATIBILITY.md">Tested versions and limits</a>
         <a class="link" href="./compare/">Compare the alternatives</a>

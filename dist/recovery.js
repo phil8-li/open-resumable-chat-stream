@@ -41,10 +41,10 @@ export async function openDurableLog(options) {
     }
     // --- Start: the stored state, then the lines after it ---
     const stored = await store.load(stream);
-    const lines = await store.readLines(stream);
-    const from = checkpointCursor(stored?.cursor ?? { stream, afterSequence: 0 });
+    const from = checkpointCursor(stored == null ? { stream, afterSequence: 0 } : stored.cursor);
     if (from.stream !== stream)
         throw new ChatProtocolError("The checkpoint belongs to another stream", "INVALID_CURSOR");
+    const lines = await store.readLines(stream);
     let state = stored == null ? settled(initial()) : stored.state;
     // The reader has the receive rules: it drops the lines that the state covers, and finds a gap or another run.
     const input = reader(from, value => value, Math.min(maxValueBytes, Number.MAX_SAFE_INTEGER));

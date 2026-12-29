@@ -45,7 +45,7 @@ function isCompleteReplayNoticeLine(bytes) {
     }
 }
 /** "end": the whole body. "limit": cut at the limit. "broken": the connection or the time ended first. */
-async function readPrefix(response, signal, stopAtNotice = false) {
+async function readPrefix(response, signal, stopAtNotice, canPreview) {
     if (signal?.aborted) {
         void response.body?.cancel().catch(() => { });
         signal.throwIfAborted();
@@ -78,8 +78,15 @@ async function readPrefix(response, signal, stopAtNotice = false) {
             }
             const value = step.value;
             const len = value?.byteLength ?? 0;
+            // Empty chunks say nothing about EOF, even at the preview boundary.
+            if (size === BODY_LIMIT_BYTES) {
+                if (!len)
+                    continue;
+                ended = "limit";
+                break;
+            }
             const room = BODY_LIMIT_BYTES - size;
-            if (len > 0 && room > 0) {
+            if (len > 0) {
                 const kept = new Uint8Array(value.subarray(0, room));
                 if (stopAtNotice && !checkedFirstLine) {
                     const lf = kept.indexOf(10);
@@ -99,7 +106,7 @@ async function readPrefix(response, signal, stopAtNotice = false) {
                 chunks.push(kept);
                 size += kept.byteLength;
             }
-            if (len > room) {
+            if (len > room || (len === room && !canPreview(joinBytes(chunks, size)))) {
                 ended = "limit";
                 break;
             }
@@ -136,14 +143,18 @@ function decode(bytes, cut) {
         return undefined;
     }
 }
+/** Refuse even a partial or entity-escaped opening bracket. Before a space it opens no tag: "must be < 500". */
+export function looksLikeMarkup(text) {
+    return /<(?!\s)|&(?:lt|#0*60|#x0*3c);?/i.test(text);
+}
 /** Known HTML/SVG/MathML element names matched as open tags anywhere in text (closed or cut). */
 const HTML_TAG_ANYWHERE = /<(?:html|head|body|title|link|meta|style|script|noscript|template|slot|header|footer|nav|main|section|article|aside|h[1-6]|hgroup|address|search|div|pre|blockquote|ol|ul|menu|li|dl|dt|dd|figure|figcaption|span|strong|em|small|abbr|cite|dfn|kbd|samp|sub|sup|mark|bdi|bdo|wbr|ruby|rt|rp|ins|del|img|picture|iframe|embed|object|video|audio|canvas|svg|math|table|caption|colgroup|col|tbody|thead|tfoot|tr|td|th|form|fieldset|legend|label|input|button|select|datalist|optgroup|option|textarea|output|progress|meter|details|summary|dialog|center|font|frameset|frame|noframes|applet|marquee|blink|strike|big|tt|xmp|plaintext)(?=[\s>/]|$)/i;
 /** Short HTML tag names that require `>` or an attribute (`name=`) to avoid prose false positives like `a<b`. */
 const HTML_SHORT_TAG = /<(?:a|b|i|u|s|p|q|br|hr|base)(?:\s*\/?>|\s+[a-z][a-z0-9:-]*\s*=)/i;
 /** Common placeholder-like HTML element names matched when carrying an attribute (`name=`). */
 const HTML_ATTR_TAG = /<(?:code|data|map|var|time|source|track|area|param)\s+[a-z][a-z0-9:-]*\s*=/i;
-/** Errs on the side of "yes": a lost message is better than a page of markup in an interface. */
-export function looksLikeMarkup(text) {
+/** Errs on the side of "yes": a lost label is better than a page of markup in an interface. */
+function labelHasMarkup(text) {
     const plain = text
         .replace(/&(?:lt|#0*60|#x0*3c);?/gi, "<")
         .replace(/&(?:gt|#0*62|#x0*3e);?/gi, ">")
@@ -154,32 +165,53 @@ export function looksLikeMarkup(text) {
         HTML_SHORT_TAG.test(plain) ||
         HTML_ATTR_TAG.test(plain));
 }
-function hasStreamPayloadLine(text) {
-    for (const raw of text.split(/\r?\n/)) {
-        const line = raw.trimStart();
-        if (/^(?:data|event):/.test(line))
+const EVENT_PREFIX = /^[^\S\r\n\u2028\u2029]*(?:data|event|id):/im;
+function hasPayload(text, truncated) {
+    if (/[{\[]/.test(text))
+        return true;
+    for (const line of text.split(/[\r\n]/)) {
+        const value = line.trim();
+        if (truncated && value.startsWith('"'))
             return true;
-        if (line.startsWith("{")) {
-            try {
-                const parsed = JSON.parse(line);
-                if (isFields(parsed) && "sequence" in parsed && "stream" in parsed)
-                    return true;
-            }
-            catch {
-                if (/"stream"\s*:/.test(line) && /"sequence"\s*:/.test(line))
-                    return true;
-            }
+        if (!/^["\dtfn-]/.test(value))
+            continue;
+        try {
+            JSON.parse(value);
+            return true;
         }
+        catch {
+            // Ordinary prose can also start like a JSON scalar.
+        }
+    }
+    return false;
+}
+function containsEvent(value) {
+    const pending = [value];
+    while (pending.length) {
+        const item = pending.pop();
+        if (typeof item !== "object" || item === null)
+            continue;
+        if ("stream" in item && "sequence" in item)
+            return true;
+        for (const child of Object.values(item))
+            pending.push(child);
     }
     return false;
 }
 /** Non-whitespace C0/C1/DEL control characters (excluding NUL, which rejects the string). */
 const STRIP_CONTROL = /[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
-function textOf(value) {
+function textOf(value, kind = "message") {
     if (typeof value !== "string" || value.includes("\u0000"))
         return undefined;
-    const text = value.replace(STRIP_CONTROL, "").replace(/\s+/g, " ").trim();
-    return text === "" || looksLikeMarkup(text) ? undefined : text;
+    const clean = value.replace(STRIP_CONTROL, "");
+    const text = clean.replace(/\s+/g, " ").trim();
+    if (!text)
+        return undefined;
+    if (kind === "label")
+        return labelHasMarkup(text) ? undefined : text;
+    if (EVENT_PREFIX.test(clean) || !/\p{L}/u.test(clean) || hasPayload(clean, kind === "preview"))
+        return undefined;
+    return looksLikeMarkup(text) ? undefined : text;
 }
 function firstText(fields, names) {
     for (const field of fields) {
@@ -192,7 +224,7 @@ function firstText(fields, names) {
     return undefined;
 }
 function labelOf(value) {
-    const text = textOf(value);
+    const text = textOf(value, "label");
     return text !== undefined && text.length <= MAX_LABEL_LENGTH ? text : undefined;
 }
 function retryHint(fields) {
@@ -227,7 +259,8 @@ function describeJson(status, value, problem, truncated) {
         return { details: { status, body: "unusable", ...mark } };
     }
     const fields = inner === undefined ? [value] : [inner, value];
-    const message = firstText(fields, problem ? ["detail", "title", "message"] : ["message", "detail", "error_description", "error", "title"]);
+    // Unrelated event content rules out prose, but does not invalidate independent fields.
+    const message = truncated || containsEvent(value) ? undefined : firstText(fields, problem ? ["detail", "title", "message"] : ["message", "detail", "error_description", "error", "title"]);
     const code = fields
         .map(({ code }) => (typeof code === "number" && Number.isFinite(code) ? code : labelOf(code)))
         .find((item) => item !== undefined) ??
@@ -249,7 +282,7 @@ function describeJson(status, value, problem, truncated) {
     };
 }
 /**
- * Reads at most 16 KiB of a refused response and takes out what a person can use. The status decides what happens
+ * Keeps at most 16 KiB of a refused response and takes out what a person can use. The status decides what happens
  * next; the body never does. Markup never becomes a message. `notice` reads the body whatever its type is.
  */
 export async function readHttpError(response, signal, notice = false) {
@@ -271,47 +304,50 @@ export async function readHttpError(response, signal, notice = false) {
         void response.body?.cancel().catch(() => { });
         return { details: { status, body: "unusable" }, retryAfterMs: undefined, text: undefined };
     }
-    const { bytes, ended } = await readPrefix(response, signal, notice);
-    const truncated = ended === "limit";
-    const only = (body, text) => ({
-        details: { status, body, ...(truncated && { truncated: true }) },
-        retryAfterMs: undefined,
-        text,
-    });
-    const text = decode(bytes, truncated);
-    if (html)
-        return only("html", text);
-    if (!known) {
-        return only(text !== undefined && looksLikeMarkup(text) ? "html" : "unusable", text);
-    }
-    if (text === undefined)
-        return only("unusable", text);
-    if (text.trim() === "")
-        return only(ended === "end" ? "empty" : "unusable", text);
-    if (json || /^\s*[{[]/.test(text)) {
-        try {
-            const { details, retryAfterMs } = describeJson(status, JSON.parse(text), mediaType === "application/problem+json", truncated);
-            return { details, retryAfterMs, text };
+    const { bytes, ended } = await readPrefix(response, signal, notice, prefix => describe(prefix, "preview").details.message !== undefined);
+    return describe(bytes, ended);
+    function describe(bytes, ended) {
+        const truncated = ended === "limit";
+        const only = (body, text) => ({
+            details: { status, body, ...(truncated && { truncated: true }) },
+            retryAfterMs: undefined,
+            text,
+        });
+        const text = decode(bytes, truncated || ended === "preview");
+        if (html)
+            return only("html", text);
+        if (!known) {
+            return only(text !== undefined && looksLikeMarkup(text) ? "html" : "unusable", text);
         }
-        catch {
-            return only(looksLikeMarkup(text) ? "html" : "unusable", text);
+        if (text === undefined)
+            return only("unusable", text);
+        if (text.trim() === "")
+            return only(ended === "end" ? "empty" : "unusable", text);
+        if (json || /^\s*[{[]/.test(text)) {
+            try {
+                const { details, retryAfterMs } = describeJson(status, JSON.parse(text), mediaType === "application/problem+json", truncated);
+                return { details, retryAfterMs, text };
+            }
+            catch {
+                return only(looksLikeMarkup(text) ? "html" : "unusable", text);
+            }
         }
+        if (looksLikeMarkup(text))
+            return only("html", text);
+        const message = textOf(text, truncated ? "preview" : "message");
+        // Lines of an event stream, bytes that are no text, or a text whose end never came.
+        if (message === undefined || ended === "broken") {
+            return only("unusable", text);
+        }
+        return {
+            details: {
+                status,
+                body: "text",
+                message,
+                ...(truncated && { truncated: true }),
+            },
+            retryAfterMs: undefined,
+            text,
+        };
     }
-    if (looksLikeMarkup(text))
-        return only("html", text);
-    const message = textOf(text);
-    // Lines of an event stream, bytes that are no text, or a text whose end never came.
-    if (message === undefined || ended === "broken" || hasStreamPayloadLine(text)) {
-        return only("unusable", text);
-    }
-    return {
-        details: {
-            status,
-            body: "text",
-            message,
-            ...(truncated && { truncated: true }),
-        },
-        retryAfterMs: undefined,
-        text,
-    };
 }

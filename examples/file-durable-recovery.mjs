@@ -37,7 +37,8 @@ export function createFileStore(dir, { beforeRename, onStep, fs = nodeFiles } = 
       try {
         // A crash during `save` leaves a temporary file.
         for (const name of await fs.readdir(dir)) {
-          if (join(dir, name).startsWith(`${target}.`) && name.endsWith(".tmp")) await fs.rm(join(dir, name), { force: true })
+          const file = join(dir, name)
+          if (file.startsWith(target) && /^\.\d+\.tmp$/.test(file.slice(target.length))) await fs.rm(file, { force: true })
         }
         return JSON.parse(await fs.readFile(target, "utf8"))
       } catch (error) {

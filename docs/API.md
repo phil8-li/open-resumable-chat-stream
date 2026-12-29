@@ -15,7 +15,7 @@ Wrong options throw `ChatProtocolError` with the code `INVALID_OPTIONS`. [LIMITS
 
 ```ts
 type StreamEnd = "completed" | "failed" | "cancelled"
-type Frame<T> = { stream: string; sequence: number; cursor?: number; epoch?: string; end?: StreamEnd; data: T }
+type Frame<T> = { stream: string; sequence: number; cursor?: number; epoch?: string; parts?: number; end?: StreamEnd; data: T }
 type Cursor = { stream: string; afterSequence: number; cursor?: number; epoch?: string }
 type Priority = "interactive" | "normal" | "background"
 type StreamRequest =
@@ -45,7 +45,7 @@ type ResumableConnect = (cursor: Cursor, signal?: AbortSignal) => AsyncIterable<
 
 | Member | Meaning |
 | --- | --- |
-| `for await (const { frame, cursor, ack } of reader)` | `frame` is a `Frame<T>`. `cursor` is the checkpoint of this event: store it in the same write as its effect. `ack()` moves the position in memory and returns the same checkpoint. |
+| `for await (const { frame, cursor, ack } of reader)` | `frame` is a `Frame<T>`. For joined deliveries, `parts` counts the wire lines and `sequence` identifies the last one. `cursor` is the checkpoint of this event: store it in the same write as its effect. `ack()` moves the position in memory and returns the same checkpoint. |
 | `ended()` | `"completed"`, `"failed"` or `"cancelled"` after the last event, else `undefined`. |
 | `committed()` | A copy of the starting cursor, last acknowledgement or latest snapshot, whichever came last. Optional on `FrameReader<T>` (`committed?: () => Cursor`) so hand-written fakes keep compiling; `readFrames` and `readResumableFrames` always set it. |
 | `stats()` | A `StreamStats` object. |
@@ -173,7 +173,7 @@ For each event: `display`, then `save`, then `ack()` if there is one. The positi
 | --- | --- | --- |
 | `display` | required | `(event, cursor) => unknown`. A promise is awaited. `cursor` is the position after this event. |
 | `save` | required | `(cursor, event) => unknown`. Stores the position. A promise is awaited. If you store nothing, write `save: () => {}`. |
-| `cursor` | required, except for a reader | The last saved position. An open reader knows its own, and then this option is ignored. |
+| `cursor` | required, except for a reader | The last saved position. An open reader knows its own, so you can leave this out. If you pass it and the reader starts somewhere else, `INVALID_CURSOR` is thrown. |
 | `retry` | none | A [`Retry`](#retry). Opens a function source again after an error that `classifyStreamError` calls recoverable. Any other source with it throws `INVALID_OPTIONS`. |
 | `signal` | none | Goes to a function source, and is checked before each event. It does not interrupt `display`, `save` or a source that ignores it. |
 
@@ -242,7 +242,7 @@ The server side of `consumeDurable`: it stores each event, saves your state, and
 | `stream`, `store` | required | The name, and your storage. |
 | `initial` | required | `() => state` before the first event. |
 | `apply` | required | `(state, frame) => next state`. Synchronous. Changes neither the old state nor the event. Runs again for some events after a restart. |
-| `snapshotEveryFrames` | 4,096 | The most lines that a restart applies. A save starts at half of them. |
+| `snapshotEveryFrames` | 4,096 | A save starts at half this limit. A restart can exceed it when one event has more parts than the limit. |
 | `snapshotEveryBytes` | 64 MiB | The same for the bytes of these lines. |
 | `maxPendingBytes` | 32 MiB | Bytes given to `append` that the store does not have yet. |
 | `epoch` | a random UUID | The name of a new run. A stored run keeps its own. |

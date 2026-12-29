@@ -143,6 +143,8 @@ export type Frame<T> = {
   cursor?: number
   /** Identity of the run that numbered this frame. Compared for equality only. */
   epoch?: string
+  /** Number of wire parts joined into this delivery. Its sequence is the last part. */
+  parts?: number
   /** Present on the last frame of a stream. */
   end?: StreamEnd
   data: T
@@ -150,7 +152,7 @@ export type Frame<T> = {
 export type Cursor = { stream: string; afterSequence: number; cursor?: number; epoch?: string }
 
 /** Any line of the wire: an event, one part of a large event (`data` is JSON text), or a notice. */
-export type RawFrame = Frame<unknown> & { part?: number; parts?: number; notice?: StreamNotice }
+export type RawFrame = Frame<unknown> & { part?: number; notice?: StreamNotice }
 
 const EPOCH_CHAR = new Uint8Array(128)
 for (let c = 48; c <= 57; c++) EPOCH_CHAR[c] = 1 // 0-9

@@ -833,3 +833,16 @@ test("typed code for openDurableLog compiles with the strictest settings", { tim
   const problems = ts.getPreEmitDiagnostics(ts.createProgram([file], settings, host))
   assert.deepEqual(problems.map(({ messageText }) => ts.flattenDiagnosticMessageText(messageText, "\n")), [])
 })
+
+test("checkpoint missing cursor", async () => {
+  const store = lineStore({ state: 10 })
+  await assert.rejects(openDurableLog({ ...counting, store }), code("INVALID_CURSOR"))
+})
+
+test("temporary checkpoint ownership", async () => {
+  const removed = []
+  const names = ["a.checkpoint.json.123.tmp", "a.checkpoint.json.b.checkpoint.json.123.tmp", "a.checkpoint.json.receipt.tmp"]
+  const fs = { readdir: () => names, rm: path => removed.push(path), readFile: () => "{}" }
+  await createFileLogStore(".", { fs }).load("a")
+  assert.deepEqual(removed, [names[0]])
+})

@@ -927,6 +927,8 @@ export function createStreamMultiplexer(options) {
                 const entryBytes = heldBefore + lineBytes;
                 const target = slot;
                 const entry = new Entry(stream, makeFrame(stream, sequence, rawCursor, lane.epoch, end, parsed), () => ackEntry(target, entry), lane, entryBytes, direct ? DELIVERED : WAITING);
+                if (part !== undefined)
+                    entry.frame.parts = part;
                 enqueueSlot(slot, entry, entryBytes);
                 slot.framesDelivered++;
                 totalFramesDelivered++;
