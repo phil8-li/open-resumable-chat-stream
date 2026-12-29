@@ -43,11 +43,11 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 300,
+    "tests": 337,
     "entryPoints": 11,
-    "runtimeExports": 41,
-    "packedFiles": 39,
-    "packedSizeKb": 97,
+    "runtimeExports": 42,
+    "packedFiles": 41,
+    "packedSizeKb": 99,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,
@@ -69,7 +69,7 @@
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/durable",
-      "exports": "consumeDurable, consumeTwoPhase, settlePending",
+      "exports": "consumeDurable, consumeDisplayed, consumeTwoPhase, settlePending",
       "role": "Follows one stream and stores your state and its cursor in one write"
     },
     {

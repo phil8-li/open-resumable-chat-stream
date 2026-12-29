@@ -86,6 +86,19 @@ const SAMPLES = {
      assert.equal((await lib.consumeDurable(options)).state, 6)
      assert.equal((await lib.consumeDurable({ ...options, connect: () => assert.fail("finished") })).state, 6)`],
     [`
+      const items = {}, shown = [], showNote = async text => { shown.push(text) }
+      Object.defineProperty(globalThis, "localStorage", { value: { getItem: key => items[key] ?? null, setItem: (key, text) => { items[key] = text } } })
+      const log = logOf("notes-1", "r", "a", "b", "c")
+      serveLog(() => log)`,
+    `assert.deepEqual(shown, ["a", "b", "c"])
+     assert.deepEqual(JSON.parse(items["notes-1"]), { stream: "notes-1", afterSequence: 3, epoch: "r" })`],
+    [`
+      const items = {}, rows = new Map([["n1", "one"]]) // the last run showed note 1 and stopped before it saved
+      Object.defineProperty(globalThis, "localStorage", { value: { getItem: key => items[key] ?? null, setItem: (key, text) => { items[key] = text } } })
+      const openNotes = ({ afterSequence }) => [1, 2].slice(afterSequence).map(sequence => ({ sequence, id: "n" + sequence, text: "note " + sequence }))`,
+    `assert.deepEqual([...rows], [["n1", "note 1"], ["n2", "note 2"]])
+     assert.deepEqual(JSON.parse(items["notes-1"]), { stream: "notes-1", afterSequence: 2 })`],
+    [`
       const connect = connectTo(logOf("station-north", "run-1", { id: "r1", tempC: 18 }, { id: "r2", tempC: 19 }, { id: "r3", tempC: 20 }, { id: "r4", tempC: "invalid" }))
       const recorded = new Map(), checked = []
       let lostOnce = false
@@ -326,6 +339,9 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
       source: {}, cursor: undefined, apply: undefined, validate: null, eventId: null, onCommit: null,
     }],
     settlePending: [{}, o => lib.settlePending({ cursor, committed: cursor }, o.outcome), { outcome: "maybe" }],
+    consumeDisplayed: [{ source: [], cursor, display: hook, save: hook }, ({ source, ...o }) => lib.consumeDisplayed(source, o), {
+      source: {}, cursor: undefined, display: null, save: undefined, retry, signal: {},
+    }],
     createReplayCheck: [{ eventId: hook }, lib.createReplayCheck, { eventId: null, maxEntries: 0 }],
     createStreamSession: [{ connect, parse, retry }, lib.createStreamSession, {
       connect: undefined, retry: {}, parse: undefined, idleTimeoutMs: 0, connectTimeoutMs: NaN, closeTimeoutMs: "1", maxStreams: 0,

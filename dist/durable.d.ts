@@ -3,6 +3,7 @@ import type { ReplayWindowExpiredError } from "./sequence.js";
 import { type Cursor, type Frame, type StreamEnd } from "./wire.js";
 export type { FrameDelivery, ResumableConnect, ResumableFramesOptions } from "./reader.js";
 export type { Cursor, Frame, StreamEnd } from "./wire.js";
+export * from "./display.js";
 /** The state of the host and the position that it covers. Always stored together. */
 export type Checkpoint<S> = {
     state: S;

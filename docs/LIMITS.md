@@ -20,6 +20,7 @@ Every buffer has a limit, and every limit has an answer. Nothing is dropped with
 | Event IDs in `createReplayCheck` | `maxEntries` | 1,024 | Evicts the oldest position and advances `evictedThrough`; repeats outside the window return `"evicted"` (unverified) |
 | Length of an `eventId` | none | 1 to 1,024 UTF-16 code units | `INVALID_CALLBACK` outside this range (or when not a string) |
 | Events that `consumeDurable` applied and did not save | 2 x `saveEveryFrames` | 128 | the reader waits for the save |
+| Events that `consumeDisplayed` showed and did not save | none | 1 | the next event waits for `save` |
 | **Session and multiplexer** | | | with `isolate`, which a session always uses |
 | Events without `ack()`, each stream | `maxQueuedFramesPerStream` | 64 | the stream parks |
 | Their bytes, each stream | `maxQueuedBytesPerStream` | off | the stream parks |
@@ -56,7 +57,7 @@ Every timer waits at most 2^31 - 1 ms (24.8 days), because a longer one fires at
 | `protocol` | other `ChatProtocolError` | throw, never retry | See the code below. Never skip the bad event. |
 | `aborted` | your `signal`, `AbortError` | stop | Nothing. |
 
-Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are thrown to you unchanged. Nobody retries them. (In `consumeTwoPhase`, errors from `eventId`, `validate`, `apply` and `ack()` are returned in `result.error` instead of thrown.) The function does not know them, so `classifyStreamError` calls them `recoverable`: test for your own errors first.
+Errors of your `parse`, `consumeDurable` `apply`, `consumeDisplayed` `display`, `save` and loop body are thrown to you unchanged. Nobody retries them. (In `consumeTwoPhase`, errors from `eventId`, `validate`, `apply` and `ack()` are returned in `result.error` instead of thrown.) The function does not know them, so `classifyStreamError` calls them `recoverable`: test for your own errors first.
 
 ### Interruptions
 
@@ -104,6 +105,7 @@ Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are throw
 - **`replay` works only in `readFrames` and `readResumableFrames`.** `createStreamSession` and `createStreamMultiplexer` do not accept `replay` because they drop repeats earlier.
 - **Repeated values in parts are not re-joined.** With `replay`, a repeated multi-part value reports `"evicted"` without calling `parse` or `replay.check`.
 - **Keep `maxEntries` at least as large as unacknowledged queued frames.** If an unacknowledged event leaves `createReplayCheck` before a reconnect redelivers it (`dropped: false`), the reader stops with `REPLAY_UNVERIFIED` and `onReplayMismatch` cannot override it.
+- **`consumeDisplayed` shows an event again when the process dies before `save` finished.** Write to a place with the id of the event, and do not append. It awaits `display` and `save` also after an abort. [What to do](RECOVERY.md#when-the-same-event-comes-again)
 - **`consumeTwoPhase` awaits `apply` even after abort.** It has no `signal` option; enforce a host timeout inside `apply` and return `"unknown"` if the call can hang.
 - **The log is in the memory of one process.** Several server processes need one owner for each stream, or shared storage that you write.
 - **One consumer for each stream and store.** Two `consumeDurable` calls with one store overwrite each other.
