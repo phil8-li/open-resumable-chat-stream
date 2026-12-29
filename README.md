@@ -137,6 +137,7 @@ Each one is a program in a clone. It checks its own result.
 | `node examples/node-async-consumer.mjs` | State in a file that survives a crash, a snapshot, a cancel |
 | `node examples/browser-readable-stream.mjs` | Only Web APIs: cut characters, a reconnect, a slow consumer |
 | `node examples/task-server.mjs --self-test` | An HTTP server for several tasks. Without the option it listens on port 8081. |
+| `node examples/reply-profile/check.mjs` | Recorded chat replies, including a break, a stop and a withdrawal |
 
 ## Documentation
 
@@ -146,6 +147,7 @@ Each one is a program in a clone. It checks its own result.
 | [Many streams](docs/MULTIPLEXING.md) | Sessions and the multiplexer |
 | [Server](docs/SERVER.md) | Logs, senders, restarts, an outbox |
 | [Transports](docs/TRANSPORTS.md), [events](docs/EVENTS.md) | HTTP, SSE, WebSocket, message ports, and typed events |
+| [A chat reply profile](examples/reply-profile/README.md) | How to show a draft, resume it and replace it with the final answer |
 | [API](docs/API.md) | Every public name |
 | [Limits and errors](docs/LIMITS.md), [troubleshooting](docs/TROUBLESHOOTING.md) | What to do when something stops |
 | [Migration](docs/MIGRATION.md), [changelog](CHANGELOG.md), [compatibility](docs/COMPATIBILITY.md) | Upgrade from 0.1.0, and go back |

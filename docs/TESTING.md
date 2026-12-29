@@ -15,7 +15,7 @@ npm run test:integration
 | --- | --- | --- |
 | `npm run test:smoke` | `test.mjs` alone: decoder, readers, log, multiplexer as in 0.1.0 | 5 to 60 s |
 | `npm test`, `npm run test:regression` | builds, then every `test*.mjs` | 2 to 4 min |
-| `npm run test:integration` | six examples, then the packed archive in an empty project: strict types, every entry point, size limit | 30 s to 4 min |
+| `npm run test:integration` | seven examples, then the packed archive in an empty project: strict types, every entry point, size limit | 30 s to 4 min |
 | `npm run test:compatibility` | wire lines and cursors of 0.1.0 | 5 to 60 s |
 | `npm run test:performance` | `bench.mjs` and `bench-isolation.mjs`. It prints numbers and has no limit. | 10 to 40 s |
 | `npm run stress`, `npm run test:stress` | 100,000 events, 100 streams, 1,000 breaks, a slow consumer, limits of the log | 5 to 30 s |
@@ -38,6 +38,7 @@ More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test t
 | [test-mux.mjs](../test-mux.mjs) | Multiplexer and session | 3,000 random schedules of 20 streams against a model. Compiles a strict consumer of 0.1.0. |
 | [test-tasks.mjs](../test-tasks.mjs) | All parts together | The state of each client must equal the state of the server |
 | [test-docs.mjs](../test-docs.mjs) | This documentation | Runs every JavaScript sample. Every public name and error code must be described, and every link must work. |
+| [examples/reply-profile/check.mjs](../examples/reply-profile/check.mjs) | [A chat reply profile](../examples/reply-profile/README.md) | Run `node examples/reply-profile/check.mjs` alone or as part of integration. Compare each recording with its expected result and check invalid fields. |
 
 A test name that begins with a letter and a number, for example `R04`, belongs to a defect that was found before 0.2.0.
 

@@ -1,0 +1,5 @@
+{"type":"status","sequence":1,"cursor":10,"text":"Checking the path"}
+{"type":"attempt","sequence":2,"cursor":20,"attempt":1}
+{"type":"surface.started","sequence":3,"cursor":30,"data":{"title":"Path"}}
+{"type":"text","sequence":4,"cursor":40,"delta":"The path is open."}
+{"type":"error","sequence":5,"cursor":50,"error":"Answer removed.","code":"reply-withdrawn"}

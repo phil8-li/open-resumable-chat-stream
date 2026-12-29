@@ -1,0 +1,8 @@
+{"type":"attempt","sequence":1,"cursor":10,"attempt":1}
+{"type":"surface.started","sequence":2,"cursor":20,"data":{"title":"Cloud cover"}}
+{"type":"surface.failed","sequence":3,"cursor":30,"data":{"error":"Chart unavailable"}}
+{"type":"attempt","sequence":4,"cursor":40,"attempt":2}
+{"type":"surface.started","sequence":5,"cursor":50,"data":{"title":"Cloud cover"}}
+{"type":"surface.updated","sequence":6,"cursor":60,"data":{"percent":50}}
+{"type":"surface.completed","sequence":7,"cursor":70,"data":{"label":"Half covered"}}
+{"type":"done","sequence":8,"cursor":80,"data":{"text":"Clouds cover half the sky."}}
