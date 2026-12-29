@@ -152,6 +152,38 @@ Follows one stream to its end and keeps your state and its cursor in one write. 
 
 The other options of `readResumableFrames` work too, except `cursor`, `keepDeliveries`, `onResync`, `backpressure` and `maxQueuedFrames`, which it sets itself.
 
+### Show, then save
+
+```ts
+function consumeDisplayed<E extends DisplayEvent | FrameDelivery<unknown>>(
+  source: DisplaySource<E>,
+  options: DisplayOptions<E extends FrameDelivery<infer T> ? Frame<T> : E>,
+): Promise<DisplayResult>
+type DisplayEvent = { sequence: number; cursor?: number }
+type DisplayEvents<E> = AsyncIterable<E> | Iterable<E>
+type DisplaySource<E> =
+  | DisplayEvents<E>
+  | ((cursor: Cursor, signal?: AbortSignal) => DisplayEvents<E> | Promise<DisplayEvents<E>>)
+type DisplayResult = { cursor: Cursor; end?: StreamEnd }
+```
+
+For each event: `display`, then `save`, then `ack()` if there is one. The position moves only after `display` succeeded. An error of `display`, `save` or `ack()` is thrown unchanged and never tried again. Call it again with the saved cursor to continue. If the process stops between `display` and `save`, the event comes again: delivery is at least once. [Guide, and what to do about a repeat](RECOVERY.md#show-then-save)
+
+| `DisplayOptions` | Default | Meaning |
+| --- | --- | --- |
+| `display` | required | `(event, cursor) => unknown`. A promise is awaited. `cursor` is the position after this event. |
+| `save` | required | `(cursor, event) => unknown`. Stores the position. A promise is awaited. If you store nothing, write `save: () => {}`. |
+| `cursor` | required, except for a reader | The last saved position. An open reader knows its own, and then this option is ignored. |
+| `retry` | none | A [`Retry`](#retry). Opens a function source again after an error that `classifyStreamError` calls recoverable. Any other source with it throws `INVALID_OPTIONS`. |
+| `signal` | none | Goes to a function source, and is checked before each event. It does not interrupt `display`, `save` or a source that ignores it. |
+
+There are two kinds of events, and each one is recognized by its shape:
+
+- **A delivery** has `frame` and `ack`: from `readFrames`, `readResumableFrames`, a session stream or a multiplexer. `display` gets the `Frame`. The position is the `cursor` of the delivery. One at or before the current position, or of another run, throws `INVALID_CURSOR`.
+- **An ordinary event** has `sequence`, and `cursor` if you have a log position. `display` gets your object unchanged. Repeats are skipped. `SEQUENCE_GAP`, `INVALID_SEQUENCE` and `INVALID_CURSOR` stop it. The fields `stream`, `epoch` and `end` count when they have the types of a `Frame`.
+
+`end` in the result comes from the last event or from the source. Without it, the source ended and did not say how.
+
 ### Effects outside the checkpoint
 
 ```ts

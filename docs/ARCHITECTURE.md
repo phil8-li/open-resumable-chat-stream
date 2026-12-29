@@ -93,6 +93,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | `reader.ts` | `reader`, `readFrames`, `readResumableFrames` | root |
 | `retry.ts` | `createRetry`, `longRunning` | root |
 | `durable.ts` | `consumeDurable`, `consumeTwoPhase`, `settlePending` | `/durable` |
+| `display.ts` | `consumeDisplayed`. It uses the rules of `lane.ts` for events that no reader checked. | `/durable` |
 | `multiplexer.ts` | Many streams over one input: queues, parking, requests | `/multiplexer` |
 | `session.ts` | One connection that repairs itself, one iterator for each stream | `/session` |
 | `parts.ts` | Cuts a large value into lines | internal |
@@ -116,6 +117,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | Event types live in `data` | A reader of 0.1.0 removes unknown fields of the envelope. |
 | State and cursor are one write | Two writes lose or repeat an event when the process dies between them. |
 | Two-phase acceptance is a wrapper above the reader | Transport breaks and external-effect outcomes need different policies. Separating `validate -> apply -> ack()` lets hosts persist `PendingEvent` and reconcile `unknown` outcomes without retrying consumer errors or changing 0.1.0 defaults. |
+| A failed display is thrown, and nobody tries again | A result object is easy to ignore, and then the error is lost. A second try inside the package cannot know what the first one left on the screen. The caller starts again from the saved cursor. |
 | Replay verification is opt-in, bounded and reader-only | Comparing repeats requires bounded memory and a host-defined `eventId`. Keeping `createReplayCheck` opt-in preserves default overhead, and distinguishing `"evicted"` from `"duplicate"` avoids claiming equality after eviction or restart. |
 
 Not built, on purpose: a separate outbox type (a log and a sender are one, see [SERVER.md](SERVER.md#client-outbox-with-a-log-and-a-sender)), merge of shared documents, drivers for databases, expiry by age, a binary format, and mappers to other event protocols.

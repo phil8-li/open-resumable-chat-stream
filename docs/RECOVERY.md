@@ -29,7 +29,7 @@ const stream = readResumableFrames(
 )
 for await (const { frame, ack } of stream) {
   applyToState(frame.data)
-  ack()
+  ack() // only frees the place in the queue. It saves nothing: to survive a crash, store state and cursor before it
 }
 console.log(stream.ended()) // "completed", "failed" or "cancelled"
 ```
@@ -180,6 +180,60 @@ const store = {
   save: (stream, checkpoint) => run(db, "readwrite", table => table.put(checkpoint, stream)),
 }
 ```
+
+## Show, then save
+
+An interface often needs no stored state. It shows each event, and it must know where to continue. The rule is simple and easy to get wrong: the position may move only after the display worked. `consumeDisplayed` keeps it, for a reader of this package and for any stream of `{ sequence }` events that you have already.
+
+This is the whole client. `showNote` is your own function, and it can return a promise:
+
+```js
+import { consumeDisplayed, fetchFrames, longRunning, readResumableFrames } from "@phil8-li/open-resumable-chat-stream"
+
+const cursor = JSON.parse(localStorage.getItem("notes-1")) ?? { stream: "notes-1", afterSequence: 0 }
+const request = ({ afterSequence, epoch }) => ({ url: `/notes?${new URLSearchParams({ after: afterSequence, ...(epoch && { epoch }) })}` })
+const connect = fetchFrames({ request })
+await consumeDisplayed(readResumableFrames(connect, { ...longRunning(), cursor, parse: value => value }), {
+  display: frame => showNote(frame.data),
+  save: next => localStorage.setItem("notes-1", JSON.stringify(next)),
+})
+```
+
+An ordinary stream works too. Here `openNotes(cursor)` is your function. It gives `{ sequence, id, text }` after the cursor, as an array, an iterable, an async iterable, or a promise of one:
+
+```js
+import { consumeDisplayed } from "@phil8-li/open-resumable-chat-stream"
+
+await consumeDisplayed(openNotes, {
+  cursor: JSON.parse(localStorage.getItem("notes-1")) ?? { stream: "notes-1", afterSequence: 0 },
+  display: note => rows.set(note.id, note.text), // by id: a note that comes again replaces its own row
+  save: cursor => localStorage.setItem("notes-1", JSON.stringify(cursor)),
+})
+```
+
+For each event it waits for `display(event, cursor)`, then for `save(cursor, event)`, and then it calls `ack()` if the source has one. Nothing else moves the position.
+
+- **`display` throws or rejects:** it stops at once. It does not save, does not acknowledge, and does not try again. You get the same error object. The same holds for `save`.
+- **To continue,** call it again with the saved cursor. The first event is the first one that is not saved. A stop closes the source, so open a new reader or iterable for it. A function is called again.
+- **An ordinary stream** follows the receive rules of the readers. A repeated event is not shown again, a missing one throws `SEQUENCE_GAP`, and numbers start at 1. A source that always starts at event 1 is fine.
+- **A broken connection:** a reader connects again by itself. For your own function, pass `retry: createRetry()`. It opens the source again at the saved position. It never repeats a failed `display` or `save`, and a refusal (`REQUEST_REJECTED`) or a protocol error stops it.
+- **A clean end of an ordinary stream** means that it is complete. If your source can close early without an error, throw from it, or use a reader with `completion: "end"`.
+- **An abort** of `signal` during `display` still saves the event that was shown, and then stops.
+- **After a snapshot,** `save` runs with the next event. If your `onResync` replaces what is on the screen, save its cursor there.
+
+### When the same event comes again
+
+Between "shown" and "saved" the process can die, or `save` can fail. The event comes again after a new start. **Delivery is at least once**, and no order of the two steps can change that: to save first would lose the event instead.
+
+| The process stops | Shown | Saved | After a new start |
+| --- | --- | --- | --- |
+| before or during `display` | no, or half | no | the event comes again |
+| after `display`, before `save` finished | yes | no, or yes | the event can come again: **use its id** |
+| after `save` | yes | yes | the next event comes |
+
+So write a `display` that does no harm the second time. Give each event a place with its name, as `rows.set(note.id, …)` does above, and never append. In a page, look for the element with that id before you create one. Without an id of your own, use `(stream, epoch, sequence)`.
+
+For state that you store, use [`consumeDurable`](#survive-a-crash-consumedurable): state and cursor are one write. If the effect is a call to another system and you must find out what happened to it, use [`consumeTwoPhase`](#two-phase-consumption-without-a-database). [examples/display-confirmed.mjs](../examples/display-confirmed.mjs) shows the loop that `consumeDisplayed` replaces.
 
 ## Two-phase consumption without a database
 
