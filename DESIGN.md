@@ -3,46 +3,46 @@ name: Open Resumable Chat Stream Landing Page
 version: "0.1.0"
 tokens:
   colors:
-    light: "#00d68f"
-    light-2: "#00d68f"
-    light-at: "50% 60%"
-    light-2-at: "50% 60%"
+    light: "#dfe8ee"
     paper: "#ffffff"
-    paper-raised: "#f5f5f5"
+    paper-soft: "#f5f5f5"
     ink: "#0e1a20"
     ink-2: "rgba(14, 26, 32, 0.72)"
-    ink-3: "rgba(14, 26, 32, 0.62)"
-    rule: "rgba(12, 16, 20, 0.08)"
+    ink-3: "rgba(14, 26, 32, 0.66)"
+    rule: "rgba(14, 26, 32, 0.08)"
     rule-strong: "rgba(14, 26, 32, 0.14)"
-    stage: "#050505"
-    stage-section: "#080808"
-    stage-raised: "#121212"
+    stage: "#080808"
+    stage-raised: "#161616"
     on-stage: "#fafafa"
-    on-stage-2: "rgba(255, 255, 255, 0.82)"
+    on-stage-2: "rgba(255, 255, 255, 0.76)"
     on-stage-3: "rgba(255, 255, 255, 0.6)"
     stage-rule: "rgba(255, 255, 255, 0.1)"
-    stage-rule-strong: "rgba(255, 255, 255, 0.2)"
+    stage-rule-strong: "rgba(255, 255, 255, 0.24)"
     focus: "#1d4ed8"
     focus-on-stage: "#fafafa"
   typography:
     font-sans: "\"Instrument Sans\", ui-sans-serif, system-ui, sans-serif"
     font-mono: "\"Fragment Mono\", ui-monospace, monospace"
-    text-poster: "clamp(2.75rem, 5.5vw, 4.5rem)"
+    text-hero: "clamp(2.5rem, 5.6vw, 5.25rem)"
+    text-close: "clamp(2.75rem, 8vw, 8rem)"
     text-section: "clamp(2rem, 4.5vw, 3.75rem)"
-    text-value: "clamp(1.0625rem, 1.5vw, 1.375rem)"
+    text-value: "clamp(1.75rem, 3.2vw, 2.75rem)"
     text-lead: "1.125rem"
     text-body: "1rem"
     text-meta: "0.875rem"
   spacing:
-    wrap: "1184px"
+    w-thought: "800px"
+    w-rows: "980px"
+    w-proof: "1040px"
+    w-wide: "1200px"
     gutter: "clamp(20px, 5vw, 64px)"
-    section: "clamp(72px, 10vw, 152px)"
-    nav-h: "56px"
+    chapter: "clamp(80px, 10vw, 144px)"
+    thought-gap: "clamp(32px, 4vw, 56px)"
+    nav-h: "max(56px, 3.5rem)"
   rounded:
     radius-control: "10px"
     radius-code: "12px"
-    radius-frame: "clamp(16px, 3vw, 32px)"
-    radius-frame-super: "clamp(40px, 9vw, 128px)"
+    radius-stage: "clamp(14px, 1.8vw, 24px)"
   motion:
     ease-out: "cubic-bezier(0.16, 1, 0.3, 1)"
     ease-in-out: "cubic-bezier(0.65, 0, 0.35, 1)"
@@ -53,38 +53,71 @@ tokens:
 
 # Open Resumable Chat Stream
 
-## One sentence, two states
+## One unfinished line
 
-The obsidian opening shows the effect of a dropped connection. A matte strip
-breaks inside “continues” at the fourth event. The first half stays level;
-the dimmer continuation hangs below it. Emerald light in the gap marks the
-one place the stream needs repair. On a phone the strips stack rather than
-shrinking the type. Resume closes the gap in 420 ms. The closing shot crops
-into that same sentence, now whole, with a hairline at the saved position.
+The page opens on obsidian (`#080808`) with cool light (`#dfe8ee`). Real
+decoded text from the first four sample events stops halfway through a word
+("Your message con") over an unbroken, dim baseline that bleeds past both
+edges. No future words appear before the visitor asks for them, and there are
+no torn panels, cracks or floating cards. One vertical cursor hairline marks
+the stopping point and casts the single cool pool of light across the line;
+status text sits right beside its downward tick below the baseline.
 
-## The paper layer
+Pressing **Resume the message** (disabled until `./dist/index.js` loads, never
+hidden) reads events 5 through 8 from the real saved cursor (`afterSequence: 4`),
+skipping the overlapping repeat of event 4. The first half stays fixed in
+place while the rest fills in along the same baseline, and the cursor recedes
+to a single downward tick below the join.
 
-White paper covers the opening. Its four sections give the reader a sample,
-a runnable example, the limits of the protocol and links to the project.
-Use ink for links and controls. Reserve dark surfaces for the two ends and
-the demo frame. The comparison and FAQ use the same paper and navigation.
-Instrument Sans carries the sentence and headings; Fragment Mono separates
-code, cursors and delivery status from prose. Both fonts are served locally.
+## Centered chapters on alternating paper
 
-`site/styles.css` owns the tokens above. Keep raw CSS colors between the token
-markers; `node site/check.mjs` verifies exact parity. Size the scenes against
-the available container and check both the shortest and narrowest viewports.
+White (`#ffffff`) and soft (`#f5f5f5`, with fine static grain) paper cover the
+obsidian hero as it scales gently from `1` to `0.80` while its ground stays
+still. Every chapter pairs one centered thought with one wider proof below it;
+reading surfaces, code, cursors and byte slices stay left-aligned.
 
-## Interaction and delivery
+1. **The change (`#story`, white, pinned).** Three prepared states (`Dropped`,
+   `Resumed`, `Finished`) on `.paper-frame`, holding the sentence baseline and
+   an eight-event ruler in place so the wipe reads as continuation rather than
+   separate slides. The finished state shows that the repeated fourth event was
+   skipped. Reduced motion, narrow/short screens, print and JavaScript-off
+   stack all three states in order.
+2. **Try it (`#demo`, soft).** Four centered choices (`drop`, `repeat`, `gap`,
+   `emoji`) above one white `.paper-frame`. The `gap` case names the missing
+   event, lists the unapplied events and states that a snapshot is needed. The
+   lead notes that the server keeps the events while the app saves the cursor
+   and state. Raw NDJSON byte slices stay inside the closed `#wire` disclosure.
+3. **Start (`#start`, white).** One centered step stack (`.steps-centered`):
+   pinned tarball install, the unmodified `README.md` `quickstart.mjs`, and its
+   verified printed output.
+4. **Facts (`#compatibility`, soft).** Four value-first `#facts` items across
+   one hairline strip (2×2 on phones), the `.facts-source` line, the at-least-once
+   `.limit` sentence, compatibility and comparison links, and `#contribute`.
 
-- `site/app.js` simulates only the transport. `./dist/index.js` encodes each
-  event, retries from the acknowledged cursor, checks order and decodes UTF-8.
-  Show readable text before the cursor. Keep the actual byte slices folded.
-- `site/family-motion.js` handles the paper cover, focus, tilt, index and copy
-  controls. Without JavaScript the complete sentence and example remain in
-  the HTML. Reduced motion removes pinning and the physical swing.
-- `site/aeo-gen.mjs` writes the comparison from `site/entity.json` and shares
-  the home utility links. Update source facts before regenerating the pages.
-- `site/stage.mjs` copies only public assets and compiled JavaScript. Keep
-  links relative so both pages work below the repository subpath. The npm
-  package continues to include only the library, never page assets.
+## The last frame
+
+The light page lifts off the obsidian footer (`#footer`). The camera pulls back
+until the entire sentence ("Your message continues right here.") fits calmly on
+one unbroken baseline with generous dark silence around it, carrying one
+typesetter's tick below the join after event 4. Only `.footer-light` shifts by
+`40px` during the reveal; the lower 40% stays quiet dark behind the closing
+line, single action (`Copy reconnect example`) and one-row `.end` links.
+
+## Typography, tokens and delivery
+
+- Instrument Sans carries headings and the decoded line; Fragment Mono carries
+  code, cursors, sequence numbers and delivery status with ligatures disabled.
+  Both fonts are served locally under the SIL Open Font License 1.1.
+- `site/styles.css` owns the tokens above. Keep raw CSS colors between the
+  `TOKENS:START` and `TOKENS:END` markers; `node site/check.mjs` verifies 1:1
+  parity with this frontmatter, plus one `data-beat` and four `#facts` items.
+- `site/family-motion.js` is the unmodified shared v4 script handling hero
+  recession, the pinned story, footer lift, focus safety, reveals, copy, tabs
+  and footer disclosures.
+- `site/aeo-gen.mjs` generates `/compare/` (using `data-on="white"`,
+  `.wrap.doc`, `.table` and `<footer data-scheme="black" data-compact>`),
+  `index.md`, `setup.md`, `llms.txt`, `llms-full.txt`, `robots.txt`,
+  `sitemap.xml` and the home JSON-LD from `site/entity.json`.
+- `site/stage.mjs` copies only public site assets and compiled `dist/*.js`.
+  All internal links stay relative so the site works under the repository
+  subpath, and `package.json#files` remains `["dist"]`.

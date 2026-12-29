@@ -150,7 +150,10 @@ function buildCompareJsonLd() {
 }
 
 function buildCompareHtml(home) {
-  const utility = home.slice(home.indexOf('<div class="utility">'), home.indexOf('</footer>'))
+  const start = home.indexOf('<div class="end">');
+  const end = home.indexOf('</footer>');
+  if (start < 0 || end < start) throw new Error('site/index.html missing <div class="end"> before </footer>');
+  const utility = home.slice(start, end)
     .replaceAll('href="./', 'href="../')
     .replace('href="../index.md"', 'href="./index.md"')
     .replace('<a href="../compare/">Compare</a>', '<a href="../">Home</a>')
@@ -205,11 +208,14 @@ ${buildCompareJsonLd()}
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to content</a>
-  <header class="nav" data-nav data-on="paper">
-    <div class="nav-id"><a class="nav-name" href="../">${escapeHtml(ENTITY.name)}</a></div>
+  <header class="nav" data-nav data-on="white">
+    <div class="nav-id">
+      <a class="nav-home" href="${escapeHtml(ENTITY.owner.url)}/">${escapeHtml(ENTITY.owner.name)}</a>
+      <a class="nav-name" href="../">${escapeHtml(ENTITY.name)}</a>
+    </div>
     <nav class="nav-links" aria-label="Page">
       <a href="../#demo" data-wide>Demo</a>
-      <a href="../#start">How to use it</a>
+      <a href="../#start">Get started</a>
       <a href="${escapeHtml(ENTITY.codeRepository)}">GitHub</a>
     </nav>
   </header>
@@ -243,7 +249,7 @@ ${rows}
 ${faqItems}
     </article>
   </main>
-  <footer class="footer stage-section" data-compact>
+  <footer class="footer" data-scheme="black" data-compact>
   ${utility}</footer>
 </body>
 </html>

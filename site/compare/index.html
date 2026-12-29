@@ -23,12 +23,12 @@
   <meta property="og:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Open Resumable Chat Stream: a chat message breaks mid-word across two dark strips with an emerald gap between them.">
+  <meta property="og:image:alt" content="Open Resumable Chat Stream: a sample message stops halfway over an unbroken cool-lit baseline on black, waiting at the cursor after event 4.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Compare Open Resumable Chat Stream — NDJSON vs SSE &amp; WebSockets">
   <meta name="twitter:description" content="Compare Open Resumable Chat Stream against EventSource, custom WebSockets, and AI SDK stacks across split UTF-8, crash-safe acks, replay rings, and multiplexing.">
   <meta name="twitter:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
-  <meta name="twitter:image:alt" content="Open Resumable Chat Stream: a chat message breaks mid-word across two dark strips with an emerald gap between them.">
+  <meta name="twitter:image:alt" content="Open Resumable Chat Stream: a sample message stops halfway over an unbroken cool-lit baseline on black, waiting at the cursor after event 4.">
   <link rel="stylesheet" href="../styles.css">
   <script type="module" src="../app.js"></script>
   <script type="application/ld+json">
@@ -137,7 +137,7 @@
       "breadcrumb": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/compare/#breadcrumb"
       },
-      "dateModified": "2026-12-28",
+      "dateModified": "2026-12-29",
       "inLanguage": "en"
     },
     {
@@ -250,11 +250,14 @@
 </head>
 <body id="top">
   <a class="skip-link" href="#main">Skip to content</a>
-  <header class="nav" data-nav data-on="paper">
-    <div class="nav-id"><a class="nav-name" href="../">Open Resumable Chat Stream</a></div>
+  <header class="nav" data-nav data-on="white">
+    <div class="nav-id">
+      <a class="nav-home" href="https://www.haoyangli.com/">Phil Li</a>
+      <a class="nav-name" href="../">Open Resumable Chat Stream</a>
+    </div>
     <nav class="nav-links" aria-label="Page">
       <a href="../#demo" data-wide>Demo</a>
-      <a href="../#start">How to use it</a>
+      <a href="../#start">Get started</a>
       <a href="https://github.com/phil8-li/open-resumable-chat-stream">GitHub</a>
     </nav>
   </header>
@@ -355,8 +358,8 @@
       <p>By default, one event is capped at 8 MiB, an in-memory replay log keeps 1,024 frames, a multiplexer tracks up to 1,024 streams with 64 queued frames per stream, and longRunning() stops reconnecting after 60 minutes without receiving a byte.</p>
     </article>
   </main>
-  <footer class="footer stage-section" data-compact>
-  <div class="utility">
+  <footer class="footer" data-scheme="black" data-compact>
+  <div class="end">
     <nav aria-label="Project">
       <ul>
         <li><a href="https://github.com/phil8-li/open-resumable-chat-stream">GitHub</a></li>
@@ -368,30 +371,30 @@
       </ul>
     </nav>
     <nav aria-label="Open source by Phil Li">
-      <details open data-more>
-      <summary>More open source</summary>
-      <ul>
-        <li><a href="https://phil8-li.github.io/open-design-system/">Design System</a></li>
-        <li><a href="https://phil8-li.github.io/open-icon-library/">Icon Library</a></li>
-        <li><a href="https://phil8-li.github.io/open-illustration/">Illustration</a></li>
-        <li><a href="https://phil8-li.github.io/open-note-editor/">Note Editor</a></li>
-        <li><a href="https://phil8-li.github.io/open-local-voice-runtime/">Local Voice Runtime</a></li>
-        <li><a href="https://phil8-li.github.io/open-answer-markdown/">Answer Markdown</a></li>
-        <li><a href="https://phil8-li.github.io/open-genui-protocol/">GenUI Protocol</a></li>
-        <li><a href="https://phil8-li.github.io/open-ios-web-shell/">iOS Web Shell</a></li>
-        <li><a href="../">Resumable Chat Stream</a></li>
-        <li><a href="https://www.haoyangli.com/">haoyangli.com</a></li>
-      </ul>
+      <details name="end">
+        <summary>More open source</summary>
+        <ul>
+          <li><a href="https://phil8-li.github.io/open-design-system/">Design System</a></li>
+          <li><a href="https://phil8-li.github.io/open-icon-library/">Icon Library</a></li>
+          <li><a href="https://phil8-li.github.io/open-illustration/">Illustration</a></li>
+          <li><a href="https://phil8-li.github.io/open-note-editor/">Note Editor</a></li>
+          <li><a href="https://phil8-li.github.io/open-local-voice-runtime/">Local Voice Runtime</a></li>
+          <li><a href="https://phil8-li.github.io/open-answer-markdown/">Answer Markdown</a></li>
+          <li><a href="https://phil8-li.github.io/open-genui-protocol/">GenUI Protocol</a></li>
+          <li><a href="https://phil8-li.github.io/open-ios-web-shell/">iOS Web Shell</a></li>
+          <li><a href="../">Resumable Chat Stream</a></li>
+          <li><a href="https://www.haoyangli.com/">haoyangli.com</a></li>
+        </ul>
       </details>
     </nav>
-    <div class="utility-end">
-      <details class="notices">
-        <summary>Licenses and notices</summary>
+    <details class="notices" name="end">
+      <summary>Licenses and notices</summary>
+      <div>
         <p>Open Resumable Chat Stream is © 2026 Phil Li (Haoyang Li) and available under the <a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/LICENSE">MIT License</a>.</p>
         <p>This page uses <a href="../fonts/OFL-InstrumentSans.txt">Instrument Sans</a> and <a href="../fonts/OFL-FragmentMono.txt">Fragment Mono</a>, both under the SIL Open Font License 1.1.</p>
-      </details>
-      <a href="#top">Back to top <span aria-hidden="true">&nbsp;↑</span></a>
-    </div>
+      </div>
+    </details>
+    <a href="#top">Back to top <span aria-hidden="true">&nbsp;↑</span></a>
   </div>
 </footer>
 </body>

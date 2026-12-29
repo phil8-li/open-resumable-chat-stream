@@ -23,13 +23,14 @@
   <meta property="og:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Open Resumable Chat Stream: a chat message breaks mid-word across two dark strips with an emerald gap between them.">
+  <meta property="og:image:alt" content="Open Resumable Chat Stream: a sample message stops halfway over an unbroken cool-lit baseline on black, waiting at the cursor after event 4.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Open Resumable Chat Stream — Dependency-free NDJSON resume reader">
   <meta name="twitter:description" content="Resume NDJSON chat streams after disconnects with strict split UTF-8 decoding, atomic cursor commits, O(1) replay buffers, and N-stream multiplexing.">
   <meta name="twitter:image" content="https://phil8-li.github.io/open-resumable-chat-stream/og.jpg">
-  <meta name="twitter:image:alt" content="Open Resumable Chat Stream: a chat message breaks mid-word across two dark strips with an emerald gap between them.">
+  <meta name="twitter:image:alt" content="Open Resumable Chat Stream: a sample message stops halfway over an unbroken cool-lit baseline on black, waiting at the cursor after event 4.">
   <link rel="stylesheet" href="./styles.css">
+  <noscript><style>#hero-run, #footer-run, .copy, .demo-tabs, #demo-copy { display: none; }</style></noscript>
   <!-- AEO:JSONLD:START -->
   <script type="application/ld+json">
 {
@@ -137,7 +138,7 @@
       "author": {
         "@id": "https://phil8-li.github.io/open-resumable-chat-stream/#author"
       },
-      "dateModified": "2026-12-28",
+      "dateModified": "2026-12-29",
       "inLanguage": "en"
     }
   ]
@@ -151,128 +152,162 @@
 
 <header class="nav" data-nav data-on="stage">
   <div class="nav-id">
-    <a class="nav-home" href="https://www.haoyangli.com/"><span aria-hidden="true">←&nbsp;</span>Phil Li</a>
+    <a class="nav-home" href="https://www.haoyangli.com/">Phil Li</a>
     <a class="nav-name" href="#top">Open Resumable Chat Stream</a>
   </div>
   <nav class="nav-links" aria-label="Page">
     <a href="#demo" data-wide>Demo</a>
-    <a href="#start">How to use it</a>
+    <a href="#start">Get started</a>
     <a href="https://github.com/phil8-li/open-resumable-chat-stream">GitHub</a>
   </nav>
 </header>
 
 <main id="main" tabindex="-1">
-  <section class="hero" data-hero data-tilt-area>
-    <div class="hero-scene" data-hero-scene>
+  <section class="hero" data-hero data-scheme="black">
+    <div class="hero-inner" data-hero-scene>
       <div class="hero-copy">
-        <h1 class="poster-title">Open Resumable Chat Stream</h1>
-        <p class="hero-value">When a chat connection drops, continue from the last event. Repeats are skipped and gaps are reported.</p>
-        <p class="hero-by">An MIT-licensed NDJSON stream reader for TypeScript by Phil Li (Haoyang Li, phil8-li).</p>
-      </div>
-      <div class="hero-stage" id="hero-stage" data-stage-tilt>
-        <div class="message" role="img" aria-label="Your message continues right here.">
-          <div class="strip-half first"><span><span data-prefix>Your message </span><span class="join">con</span></span></div>
-          <div class="strip-half last"><span><span class="join">con</span><span data-suffix>tinues right here.</span></span></div>
+        <h1>Pick up where the connection dropped.</h1>
+        <p class="hero-lead">Open Resumable Chat Stream is an MIT-licensed NDJSON stream reader for TypeScript that continues from the last event.</p>
+        <div class="actions">
+          <button class="btn" type="button" id="hero-run" disabled>Resume the message</button>
+          <a class="btn quiet" href="#start">Get started</a>
         </div>
+        <p class="hero-by">Made by Phil Li (Haoyang Li, phil8-li)</p>
       </div>
-      <div class="hero-act">
-        <div class="hero-actions">
-          <button class="btn" type="button" id="hero-run" hidden>Resume message</button>
-          <a class="link" href="#start">Use it in your project</a>
+      <div class="hero-object" id="hero-stage">
+        <div class="stream-stage" data-state="dropped">
+          <div class="stream-line">
+            <div class="stream-rail" aria-hidden="true"></div>
+            <p class="stream-text" id="hero-text"><span data-prefix>Your message con</span><span class="stream-mark" aria-hidden="true"></span><span class="stream-rest" data-rest></span></p>
+            <p class="hero-status meta tabular" id="hero-status" role="status">Stopped after event 4 · sample</p>
+          </div>
         </div>
-        <p class="hero-status" id="hero-status" role="status">Sample message · 8 events</p>
       </div>
     </div>
   </section>
 
-  <div class="paper" data-paper>
-    <section class="section wrap" id="demo" aria-labelledby="demo-title">
-      <div class="section-head">
-        <h2 class="section-title" id="demo-title">Break the connection</h2>
-        <p class="section-lead">Try a local sample. The cursor marks the last event the reader acknowledged.</p>
-      </div>
-      <div class="demo">
-        <div class="demo-index" hidden role="group" aria-label="Stream problem" data-index>
-          <button type="button" data-value="drop" aria-pressed="true">Dropped connection</button>
-          <button type="button" data-value="repeat" aria-pressed="false">Repeated event</button>
-          <button type="button" data-value="gap" aria-pressed="false">Missing event</button>
-          <button type="button" data-value="emoji" aria-pressed="false">Split emoji</button>
+  <div class="rise" data-paper>
+    <section class="chapter beat" id="story" data-beat data-scheme="white" aria-labelledby="story-title">
+      <div class="beat-pin"><div>
+        <div class="thought">
+          <h2 id="story-title">The message finishes once.</h2>
+          <p>A local sample sends eight numbered events and drops after the fourth. The reader reconnects from its cursor and skips the repeated fourth event.</p>
         </div>
-        <div>
-          <div class="demo-preview stage-frame" id="demo-preview">
-            <div>
-              <p id="decoded">Your message continues right here.</p>
-              <p id="skipped" hidden></p>
-              <p class="meta" id="cursor">cursor: {"stream": "chat", "afterSequence": 8, "epoch": "a"}</p>
+        <div class="proof beat-stage">
+          <figure>
+            <div class="paper-frame story-frame" role="img" aria-label="Dropped state: Your message con, stopped at event 4 with status STREAM_INCOMPLETE and 0 repeats skipped.">
+              <div class="story-inner" aria-hidden="true">
+                <p class="story-sentence">Your message con<span class="story-cursor"></span></p>
+                <div class="story-ruler">
+                  <span class="is-done">1</span><span class="is-done">2</span><span class="is-done">3</span><span class="is-done is-cut">4</span><span>5</span><span>6</span><span>7</span><span>8</span>
+                </div>
+                <p class="story-meta meta tabular"><span>cursor: 4</span><span>STREAM_INCOMPLETE</span><span>0 repeats skipped</span></p>
+              </div>
             </div>
-          </div>
-          <div class="demo-bar">
-            <p class="meta" id="demo-status" role="status">Resumed after event 4 · 1 repeat skipped</p>
-            <details id="wire" hidden>
-              <summary>NDJSON byte slices</summary>
-              <pre id="chunks" tabindex="0" role="region" aria-label="NDJSON byte slices"></pre>
-            </details>
+            <figcaption><b>Dropped.</b> Connection 1 ends after event 4. The cursor holds at 4 and marks the stream incomplete.</figcaption>
+          </figure>
+          <figure>
+            <div class="paper-frame story-frame" role="img" aria-label="Resumed state: Your message continues, reconnected after event 4 with 1 repeat skipped and cursor at 6.">
+              <div class="story-inner" aria-hidden="true">
+                <p class="story-sentence">Your message continues <span class="story-cursor"></span></p>
+                <div class="story-ruler">
+                  <span class="is-done">1</span><span class="is-done">2</span><span class="is-done">3</span><span class="is-done is-cut">4</span><span class="is-done">5</span><span class="is-done">6</span><span>7</span><span>8</span>
+                </div>
+                <p class="story-meta meta tabular"><span>cursor: 6</span><span>reconnected after 4</span><span>1 repeat skipped</span></p>
+              </div>
+            </div>
+            <figcaption><b>Resumed.</b> Connection 2 asks for events after 4. Event 4 arrives again and is skipped; events 5 and 6 follow.</figcaption>
+          </figure>
+          <figure>
+            <div class="paper-frame story-frame" role="img" aria-label="Finished state: Your message continues right here. Cursor is 8, end is completed, and 1 repeated event was skipped.">
+              <div class="story-inner" aria-hidden="true">
+                <p class="story-sentence">Your message continues right here.</p>
+                <div class="story-ruler">
+                  <span class="is-done">1</span><span class="is-done">2</span><span class="is-done">3</span><span class="is-done is-cut">4</span><span class="is-done">5</span><span class="is-done">6</span><span class="is-done">7</span><span class="is-done">8</span>
+                </div>
+                <p class="story-meta meta tabular"><span>cursor: 8</span><span>end: completed</span><span>1 repeat skipped</span></p>
+              </div>
+            </div>
+            <figcaption><b>Finished.</b> Event 8 carries the end mark. The repeated fourth event was skipped, so every word appears once.</figcaption>
+          </figure>
+        </div>
+        <ol class="beat-nav" aria-label="Three states of the sample stream">
+          <li><button type="button">Dropped</button></li>
+          <li><button type="button">Resumed</button></li>
+          <li><button type="button">Finished</button></li>
+        </ol>
+      </div></div>
+    </section>
+
+    <section class="chapter" id="demo" data-scheme="soft" aria-labelledby="demo-title">
+      <div class="thought" data-reveal>
+        <h2 id="demo-title">Repeat an event, then lose one.</h2>
+        <p>Only the connection is simulated; the real package decodes the bytes below. Your server keeps the events, and your app saves the cursor and state.</p>
+      </div>
+      <div class="proof" data-reveal>
+        <div class="demo-tabs" role="group" aria-label="Stream problem" data-tabs>
+          <button type="button" data-value="drop" aria-pressed="true" disabled>Dropped connection</button>
+          <button type="button" data-value="repeat" aria-pressed="false" disabled>Repeated event</button>
+          <button type="button" data-value="gap" aria-pressed="false" disabled>Missing event</button>
+          <button type="button" data-value="emoji" aria-pressed="false" disabled>Split emoji</button>
+        </div>
+        <div class="paper-frame" id="demo-preview">
+          <div class="demo-output">
+            <p class="demo-decoded" id="decoded">Your message continues right here.</p>
+            <p class="demo-note" id="skipped">Reconnected after event 4. One overlapping repeat of event 4 ("con") was skipped.</p>
+            <p class="demo-cursor meta tabular" id="cursor">cursor: {"stream":"chat","afterSequence":8,"epoch":"a"}</p>
           </div>
         </div>
+        <div class="demo-bar">
+          <p class="meta" id="demo-status" role="status">Resumed after event 4 · 1 repeat skipped</p>
+          <button class="link" type="button" id="demo-copy" data-copy='{"stream":"chat","afterSequence":8,"epoch":"a"}' disabled>Copy cursor</button>
+        </div>
+        <noscript><p class="after">Turn on JavaScript to try the repeated event, missing event and split emoji samples.</p></noscript>
+        <details class="fold" id="wire">
+          <summary>NDJSON byte slices</summary>
+          <figure class="code">
+            <figcaption class="code-bar"><span>Wire bytes (local sample)</span></figcaption>
+            <pre id="chunks" tabindex="0" role="region" aria-label="NDJSON byte slices">{"stream":"chat","sequence":1,"epoch":"a","data":"Your "}\x0a
+{"stream":"chat","sequence":2,"epoch":"a","data":"mess"}\x0a
+{"stream":"chat","sequence":3,"epoch":"a","data":"age "}\x0a
+{"stream":"chat","sequence":4,"epoch":"a","data":"con"}\x0a
+{"stream":"chat","sequence":4,"epoch":"a","data":"con"}\x0a
+{"stream":"chat","sequence":5,"epoch":"a","data":"tin"}\x0a
+{"stream":"chat","sequence":6,"epoch":"a","data":"ues "}\x0a
+{"stream":"chat","sequence":7,"epoch":"a","data":"right "}\x0a
+{"stream":"chat","sequence":8,"epoch":"a","end":"completed","data":"here."}\x0a</pre>
+          </figure>
+        </details>
       </div>
     </section>
 
-    <section class="section wrap" id="start" aria-labelledby="start-title">
-      <div class="section-head">
-        <h2 class="section-title" id="start-title">How to use it</h2>
-        <p class="section-lead">Run a local server and client. The first connection drops after half a second. The client picks up the next word on a second connection.</p>
+    <section class="chapter" id="start" data-scheme="white" aria-labelledby="start-title">
+      <div class="thought" data-reveal>
+        <h2 id="start-title">Run a local reconnect.</h2>
+        <p>A local server drops the first connection after half a second. The client resumes from the next word on a second connection.</p>
       </div>
-      <ol class="steps">
-        <li class="step">
-          <div>
-            <h3 class="sub-title">Install the pinned commit</h3>
-            <p>Use Node.js 22 or newer and npm. Install from GitHub, not the npm registry. The packed release contains <span data-fact="packedFiles">39</span> files in <span data-fact="packedSizeKb">97</span> kB.</p>
-          </div>
+      <ol class="steps-centered" data-reveal>
+        <li>
+          <h3 class="sub-title">Install the pinned commit</h3>
+          <p>Use Node.js 22 or newer and npm. The package is not on the npm registry; this archive holds <span data-fact="packedFiles">39</span> files in <span data-fact="packedSizeKb">97</span> kB.</p>
           <figure class="code">
-            <figcaption class="code-bar"><span>Terminal</span><button class="copy" type="button" data-copy="npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564" aria-label="Copy install command">Copy</button></figcaption>
+            <figcaption class="code-bar"><span>Terminal</span><button class="copy" type="button" disabled data-copy="npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564" aria-label="Copy install command">Copy</button></figcaption>
             <pre data-wrap><code id="install-cmd">npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564</code></pre>
           </figure>
         </li>
-        <li class="step">
-          <div>
-            <h3 class="sub-title">Run the reconnect example</h3>
-            <p>Save this as <code>quickstart.mjs</code>. Run <code>node quickstart.mjs</code>. You should see eight numbered words and <code>completed after 2 connections</code>.</p>
-          </div>
+        <li>
+          <h3 class="sub-title">Save and run <code>quickstart.mjs</code></h3>
+          <p>Save this file as <code>quickstart.mjs</code> in the same folder, then run <code>node quickstart.mjs</code>.</p>
           <figure class="code">
-            <figcaption class="code-bar"><span>quickstart.mjs</span><button class="copy" type="button" data-copy data-copy-from="#quickstart" aria-label="Copy quickstart.mjs">Copy</button></figcaption>
+            <figcaption class="code-bar"><span>quickstart.mjs</span><button class="copy" type="button" disabled data-copy data-copy-from="#quickstart" aria-label="Copy quickstart.mjs">Copy</button></figcaption>
             <pre tabindex="0" role="region" aria-label="quickstart.mjs"><code id="quickstart">import { createServer } from "node:http"
 import { pipeline } from "node:stream/promises"
 import {
-  createFairSender, createReplayBuffer, fetchFrames,
-  longRunning, parseStreamRequest, readResumableFrames,
+  createFairSender, createReplayBuffer, fetchFrames, longRunning, parseStreamRequest, readResumableFrames,
 } from "@phil8-li/open-resumable-chat-stream"
 
-// Client: reconnect from the last acknowledged event.
-async function follow(port) {
-  const connect = fetchFrames({
-    request: ({ afterSequence, epoch }) =&gt; ({
-      url: `http://127.0.0.1:${port}/?${new URLSearchParams({
-        after: afterSequence, ...(epoch &amp;&amp; { epoch })
-      })}`,
-    }),
-  })
-  const stream = readResumableFrames(connect, {
-    ...longRunning(),
-    cursor: { stream: "task-1", afterSequence: 0 },
-    parse: String, // validate your events here
-  })
-  for await (const { frame, cursor, ack } of stream) {
-    // In an app, save state and cursor together before ack().
-    console.log(cursor.afterSequence, frame.data)
-    ack()
-  }
-  return stream.ended()
-}
-
-// Server: break the first connection after half a second.
-const log = createReplayBuffer({
-  stream: "task-1", epoch: "run-1", maxFrameBytes: 16_384
-})
+// Server. One log for each task: `epoch` names this run, and `end()` marks the last event.
+const log = createReplayBuffer({ stream: "task-1", epoch: "run-1", maxFrameBytes: 16_384 })
 const words = "Every event arrives, also when the connection breaks.".split(" ")
 const writing = setInterval(() =&gt; {
   const word = words.shift()
@@ -290,61 +325,80 @@ const server = createServer((req, res) =&gt; {
   })
   try {
     sender.request(parseStreamRequest({
-      type: "open", stream: "task-1",
-      afterSequence: Number(query.get("after")),
-      epoch: query.get("epoch") ?? undefined,
+      type: "open", stream: "task-1", afterSequence: Number(query.get("after")), epoch: query.get("epoch") ?? undefined,
     }))
   } catch {
     return res.writeHead(400).end()
   }
   res.writeHead(200, { "content-type": "application/x-ndjson" }).flushHeaders()
   res.on("close", () =&gt; sender.close())
-  pipeline(sender, res).catch(() =&gt; {})
-  if (++connections === 1) setTimeout(() =&gt; res.destroy(), 500)
+  pipeline(sender, res).catch(() =&gt; {}) // a client that leaves does not stop the task
+  if (++connections === 1) setTimeout(() =&gt; res.destroy(), 500) // the network breaks once
 })
 await new Promise(ready =&gt; server.listen(0, "127.0.0.1", ready))
-try {
-  const result = await follow(server.address().port)
-  console.log(`${result} after ${connections} connections`)
-} finally {
-  server.close()
-}</code></pre>
+
+// Client. It reconnects by itself and continues after the last event that it received.
+const connect = fetchFrames({
+  request: ({ afterSequence, epoch }) =&gt; ({
+    url: `http://127.0.0.1:${server.address().port}/?${new URLSearchParams({ after: afterSequence, ...(epoch &amp;&amp; { epoch }) })}`,
+  }),
+})
+const stream = readResumableFrames(connect, {
+  ...longRunning(),
+  cursor: { stream: "task-1", afterSequence: 0 }, // or the cursor that you saved
+  parse: String, // validate your events here
+})
+for await (const { frame, cursor, ack } of stream) {
+  console.log(cursor.afterSequence, frame.data) // save your state and `cursor` in one write
+  ack()
+}
+console.log(`${stream.ended()} after ${connections} connections`)
+server.close()</code></pre>
+          </figure>
+        </li>
+        <li>
+          <h3 class="sub-title">Check the printed result</h3>
+          <p>All eight numbered words arrive once across two connections, followed by the end state.</p>
+          <figure class="code">
+            <figcaption class="code-bar"><span>Output</span></figcaption>
+            <pre tabindex="0" role="region" aria-label="Expected output"><code>1 Every
+2 event
+3 arrives,
+4 also
+5 when
+6 the
+7 connection
+8 breaks.
+completed after 2 connections</code></pre>
           </figure>
         </li>
       </ol>
-      <div class="steps-foot">
+      <p class="after">In a browser, import the same entry points as ES modules. Your app supplies the transport and stores its own state and cursor.</p>
+      <div class="links">
         <a class="link" href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/API.md"><span>API reference (<span data-fact="runtimeExports">41</span> exports)</span></a>
         <a class="link" href="./setup.md">Setup guide for people and coding agents</a>
       </div>
     </section>
 
-    <section class="section wrap" id="compatibility" aria-labelledby="scope-title">
-      <div class="section-head">
-        <h2 class="section-title" id="scope-title">What it does and where it stops</h2>
+    <section class="chapter" id="compatibility" data-scheme="soft" aria-labelledby="scope-title">
+      <div class="thought" data-reveal><h2 id="scope-title">Small footprint, fixed limits.</h2></div>
+      <div class="proof" data-width="rows" data-reveal>
+        <ul class="facts" id="facts">
+          <li><b>Node.js 22+</b> or a browser with ES modules</li>
+          <li><b>1,024</b> lines kept for replay by default</li>
+          <li><b>8 MiB</b> for the largest event</li>
+          <li><b data-fact="runtimeDependencies">0</b> runtime dependencies</li>
+        </ul>
+        <p class="facts-source"><span data-fact="tests">300</span> tests and <span data-fact="entryPoints">11</span> entry points. Tested on Node.js 22, 24 and 26, and checked once in Chromium.</p>
       </div>
-      <div class="scope" id="guarantees">
-        <div><h3 class="sub-title">It does</h3><ul>
-          <li>Reassembles UTF-8 characters split across chunks of NDJSON.</li>
-          <li>Skips repeated events and stops at a gap without advancing the cursor.</li>
-          <li>Carries several streams over one connection, each with its own cursor.</li>
-        </ul></div>
-        <div><h3 class="sub-title">It does not do</h3><ul>
-          <li>Keep a permanent log. Your server must retain the events it replays. Load a snapshot if the history expires.</li>
-          <li>Guarantee a side effect happens only once. <strong>Delivery is at least once.</strong> Use the stream, epoch and sequence to identify repeats.</li>
-          <li>Save your app’s state. Write it and the cursor together before calling <code>ack()</code>.</li>
-        </ul></div>
-      </div>
-      <div class="steps-foot">
-        <a class="link" href="./compare/">Compare the alternatives</a>
+      <p class="limit">Delivery is at least once, so your app must handle a repeated effect.</p>
+      <div class="links">
         <a class="link" href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/docs/COMPATIBILITY.md">Tested versions and limits</a>
+        <a class="link" href="./compare/">Compare the alternatives</a>
       </div>
-    </section>
-
-    <section class="section wrap" id="contribute" aria-labelledby="contribute-title">
-      <div class="strip">
-        <h2 class="sub-title" id="contribute-title">Open source, MIT licensed</h2>
-        <ul class="facts" id="facts"><li>v0.2.1</li><li><b data-fact="tests">300</b> tests</li><li><b data-fact="entryPoints">11</b> entry points</li><li><b data-fact="runtimeDependencies">0</b> runtime dependencies</li></ul>
-        <div class="strip-links">
+      <div class="contrib" id="contribute">
+        <p>Open source, MIT licensed, v0.2.1.</p>
+        <div class="contrib-links">
           <a class="link" href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/CONTRIBUTING.md">Contribute</a>
           <a class="link" href="https://github.com/phil8-li/open-resumable-chat-stream/issues">Report an issue</a>
         </div>
@@ -353,21 +407,19 @@ try {
   </div>
 </main>
 
-<footer class="footer stage-section" id="footer" data-tilt-area>
-  <div class="footer-scene" id="footer-stage" data-stage-tilt>
-    <div class="whole">
-      <span>
-        <span aria-hidden="true"><span class="edge">Your message </span>con</span>
-        <span class="seam-label meta">Resumed after event 4</span>
-      </span>
-      <span aria-hidden="true"><span>tinues<span class="edge"> right here.</span></span></span>
+<footer class="footer" id="footer" data-footer data-scheme="black">
+  <div class="footer-scene" id="footer-stage">
+    <div class="footer-light" aria-hidden="true"></div>
+    <div class="whole-line" role="img" aria-label="The finished sample sentence: Your message continues right here. One typesetter's tick sits below the join after event 4.">
+      <div class="whole-rail" aria-hidden="true"></div>
+      <p class="whole-sentence" aria-hidden="true">Your message con<span class="whole-tick"><span class="whole-caption">event 4</span></span>tinues right here.</p>
     </div>
   </div>
-  <div class="footer-close">
-    <h2 class="poster-title">The sentence is whole.</h2>
-    <button class="btn" type="button" id="footer-run" data-copy data-copy-from="#quickstart">Copy reconnect example</button>
+  <div class="close">
+    <h2>Continue from the last event.</h2>
+    <button class="btn" type="button" id="footer-run" data-copy data-copy-from="#quickstart" disabled>Copy reconnect example</button>
   </div>
-  <div class="utility">
+  <div class="end">
     <nav aria-label="Project">
       <ul>
         <li><a href="https://github.com/phil8-li/open-resumable-chat-stream">GitHub</a></li>
@@ -379,30 +431,30 @@ try {
       </ul>
     </nav>
     <nav aria-label="Open source by Phil Li">
-      <details open data-more>
-      <summary>More open source</summary>
-      <ul>
-        <li><a href="https://phil8-li.github.io/open-design-system/">Design System</a></li>
-        <li><a href="https://phil8-li.github.io/open-icon-library/">Icon Library</a></li>
-        <li><a href="https://phil8-li.github.io/open-illustration/">Illustration</a></li>
-        <li><a href="https://phil8-li.github.io/open-note-editor/">Note Editor</a></li>
-        <li><a href="https://phil8-li.github.io/open-local-voice-runtime/">Local Voice Runtime</a></li>
-        <li><a href="https://phil8-li.github.io/open-answer-markdown/">Answer Markdown</a></li>
-        <li><a href="https://phil8-li.github.io/open-genui-protocol/">GenUI Protocol</a></li>
-        <li><a href="https://phil8-li.github.io/open-ios-web-shell/">iOS Web Shell</a></li>
-        <li><span aria-current="page">Resumable Chat Stream</span></li>
-        <li><a href="https://www.haoyangli.com/">haoyangli.com</a></li>
-      </ul>
+      <details name="end">
+        <summary>More open source</summary>
+        <ul>
+          <li><a href="https://phil8-li.github.io/open-design-system/">Design System</a></li>
+          <li><a href="https://phil8-li.github.io/open-icon-library/">Icon Library</a></li>
+          <li><a href="https://phil8-li.github.io/open-illustration/">Illustration</a></li>
+          <li><a href="https://phil8-li.github.io/open-note-editor/">Note Editor</a></li>
+          <li><a href="https://phil8-li.github.io/open-local-voice-runtime/">Local Voice Runtime</a></li>
+          <li><a href="https://phil8-li.github.io/open-answer-markdown/">Answer Markdown</a></li>
+          <li><a href="https://phil8-li.github.io/open-genui-protocol/">GenUI Protocol</a></li>
+          <li><a href="https://phil8-li.github.io/open-ios-web-shell/">iOS Web Shell</a></li>
+          <li><span aria-current="page">Resumable Chat Stream</span></li>
+          <li><a href="https://www.haoyangli.com/">haoyangli.com</a></li>
+        </ul>
       </details>
     </nav>
-    <div class="utility-end">
-      <details class="notices">
-        <summary>Licenses and notices</summary>
+    <details class="notices" name="end">
+      <summary>Licenses and notices</summary>
+      <div>
         <p>Open Resumable Chat Stream is © 2026 Phil Li (Haoyang Li) and available under the <a href="https://github.com/phil8-li/open-resumable-chat-stream/blob/main/LICENSE">MIT License</a>.</p>
         <p>This page uses <a href="./fonts/OFL-InstrumentSans.txt">Instrument Sans</a> and <a href="./fonts/OFL-FragmentMono.txt">Fragment Mono</a>, both under the SIL Open Font License 1.1.</p>
-      </details>
-      <a href="#top">Back to top <span aria-hidden="true">&nbsp;↑</span></a>
-    </div>
+      </div>
+    </details>
+    <a href="#top">Back to top <span aria-hidden="true">&nbsp;↑</span></a>
   </div>
 </footer>
 </body>
