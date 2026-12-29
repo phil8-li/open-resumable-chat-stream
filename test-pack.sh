@@ -10,6 +10,26 @@ printf '%s\n' '{"private":true,"type":"module"}' > package.json
 npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
 node example.mjs
 
+# The first program of the README, word for word, against the installed package. It must print what the README says.
+node - "$root/README.md" <<'JS'
+const { readFileSync, writeFileSync } = require('node:fs')
+const { execFileSync } = require('node:child_process')
+const readme = readFileSync(process.argv[2], 'utf8')
+const block = (language, from) => {
+  const fence = `\n\`\`\`${language}\n`
+  const start = readme.indexOf(fence, from)
+  if (start < 0) throw Error(`README.md has no ${language} block`)
+  const at = start + fence.length
+  return { at, text: readme.slice(at, readme.indexOf('\n```\n', at) + 1) }
+}
+const program = block('js', 0)
+const expected = block('text', program.at).text
+writeFileSync('quickstart.mjs', program.text)
+const actual = execFileSync(process.execPath, ['quickstart.mjs'], { encoding: 'utf8', timeout: 60000 })
+if (actual !== expected) throw Error(`The quick start of the README printed:\n${actual}\nand not:\n${expected}`)
+console.log('the quick start of README.md prints what it says')
+JS
+
 # Size guard: 103,566 bytes with two-phase consumption, bounded replay checks and session abort fix, plus 3 %.
 # Raise it only together with the reason.
 node - <<'JS'
@@ -27,7 +47,7 @@ console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 106673
 if (bytes > 106673) throw Error(`compiled files grew to ${bytes} compressed bytes`)
 JS
 cat > private.mjs <<'JS'
-for (const name of ['scanner', 'lane', 'parts', 'wire', 'protocol']) {
+for (const name of ['scanner', 'lane', 'parts', 'wire', 'protocol', 'http-error']) {
   await import(`@phil8-li/open-resumable-chat-stream/${name}`).then(
     () => { throw Error(`${name} is importable`) },
     error => { if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error },

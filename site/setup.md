@@ -65,7 +65,12 @@ export function startTask(stream) {
 // GET /stream?stream=<name>&after=<sequence>&epoch=<epoch>
 export async function serve(req, res) {
   const query = new URL(req.url, "http://localhost").searchParams
-  const sender = createFairSender({ resolve: stream => logs.get(stream), closeWhenDone: true }) // authorize here
+  const sender = createFairSender({
+    // WARNING: `stream => logs.get(stream)` lets everyone who reaches this route read any stream.
+    // Check the user of `req` here, and return undefined to refuse.
+    resolve: stream => logs.get(stream),
+    closeWhenDone: true,
+  })
   try {
     sender.request(parseStreamRequest({
       type: "open", stream: query.get("stream"), afterSequence: Number(query.get("after")), epoch: query.get("epoch") ?? undefined,

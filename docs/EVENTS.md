@@ -15,7 +15,7 @@ for await (const { frame, ack } of readResumableFrames(connect, {
   if (isKnownEvent(frame.data)) {
     // Narrowed discriminated union across the 12 built-in types.
   }
-  ack()
+  ack() // only frees the in-memory queue slot; save state and cursor before calling ack()
 }
 ```
 

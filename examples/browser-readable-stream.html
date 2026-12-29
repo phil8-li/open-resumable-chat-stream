@@ -1,0 +1,1145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Resumable Chat Stream — Browser Web Streams Demo</title>
+  <meta name="description" content="Standalone browser demo running Open Resumable Chat Stream over Web ReadableStream with split UTF-8 bytes, reconnects, slow-store backpressure, and AbortController resume.">
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" href="data:,">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-subtle: #eef2f6;
+      --ink: #0e1a20;
+      --ink-soft: #43535e;
+      --line: #d4dce3;
+      --line-strong: #738491;
+      --accent: #1d4ed8;
+      --accent-hover: #1e40af;
+      --accent-ink: #1d4ed8;
+      --accent-soft: #e8effe;
+      --on-accent: #ffffff;
+      --warn: #9a3412;
+      --warn-soft: #ffedd5;
+      --ok: #166534;
+      --ok-soft: #dcfce7;
+      --focus: #1d4ed8;
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        --bg: #0b0d10;
+        --surface: #13171d;
+        --surface-subtle: #1b212a;
+        --ink: #f1f5f9;
+        --ink-soft: #a6b4c4;
+        --line: #27313f;
+        --line-strong: #58697e;
+        --accent: #2563eb;
+        --accent-hover: #3b82f6;
+        --accent-ink: #93c5fd;
+        --accent-soft: #172554;
+        --on-accent: #ffffff;
+        --warn: #fdba74;
+        --warn-soft: #3b1d0c;
+        --ok: #86efac;
+        --ok-soft: #0d2e1b;
+        --focus: #93c5fd;
+      }
+    }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b0d10;
+      --surface: #13171d;
+      --surface-subtle: #1b212a;
+      --ink: #f1f5f9;
+      --ink-soft: #a6b4c4;
+      --line: #27313f;
+      --line-strong: #58697e;
+      --accent: #2563eb;
+      --accent-hover: #3b82f6;
+      --accent-ink: #93c5fd;
+      --accent-soft: #172554;
+      --on-accent: #ffffff;
+      --warn: #fdba74;
+      --warn-soft: #3b1d0c;
+      --ok: #86efac;
+      --ok-soft: #0d2e1b;
+      --focus: #93c5fd;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scrollbar-gutter: stable;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 16px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .skip-link {
+      position: absolute;
+      left: 16px;
+      top: -60px;
+      z-index: 10;
+      padding: 10px 16px;
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      border-radius: var(--radius-sm);
+      background: var(--accent);
+      color: var(--on-accent);
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .skip-link:focus-visible {
+      top: 16px;
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    .page {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: clamp(20px, 4vw, 36px) clamp(16px, 4vw, 32px) 48px;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .title-group {
+      min-width: 0;
+      flex: 1 1 280px;
+    }
+
+    .eyebrow {
+      margin: 0 0 6px;
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      color: var(--ink-soft);
+      letter-spacing: 0.01em;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: clamp(1.5rem, 3vw, 2rem);
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      text-wrap: balance;
+    }
+
+    .lead {
+      margin: 8px 0 0;
+      max-width: 66ch;
+      color: var(--ink-soft);
+      text-wrap: pretty;
+    }
+
+    .file-warning {
+      margin: 20px 0 0;
+      padding: 16px 18px;
+      border: 1px solid var(--warn);
+      border-radius: var(--radius-md);
+      background: var(--warn-soft);
+      color: var(--ink);
+    }
+
+    .file-warning[hidden] {
+      display: none;
+    }
+
+    .file-warning code {
+      font-family: var(--font-mono);
+      font-size: 0.875rem;
+      overflow-wrap: anywhere;
+    }
+
+    main {
+      margin-top: 24px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 24px;
+      align-items: start;
+    }
+
+    main:focus {
+      outline: none;
+    }
+
+    @media (min-width: 900px) {
+      main {
+        grid-template-columns: minmax(0, 364px) minmax(0, 1fr);
+        gap: 28px;
+      }
+    }
+
+    .column {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      min-width: 0;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 20px;
+      min-width: 0;
+    }
+
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: 1rem;
+      line-height: 1.3;
+      letter-spacing: -0.01em;
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      min-height: 44px;
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 0.875rem;
+      font-weight: 500;
+      line-height: 1.2;
+      cursor: pointer;
+      text-align: center;
+      white-space: nowrap;
+    }
+
+    .btn-primary {
+      grid-column: 1 / -1;
+      border-color: var(--accent);
+      background: var(--accent);
+      color: var(--on-accent);
+      font-weight: 600;
+    }
+
+    .btn-quiet {
+      border-color: var(--line);
+      background: var(--surface-subtle);
+    }
+
+    .btn-theme {
+      flex-shrink: 0;
+      min-width: 112px;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .btn:not(:disabled):hover {
+        border-color: var(--ink);
+      }
+
+      .btn-primary:not(:disabled):hover {
+        border-color: var(--accent-hover);
+        background: var(--accent-hover);
+      }
+    }
+
+    .btn:disabled {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    .btn:focus-visible,
+    input[type="checkbox"]:focus-visible,
+    a:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .btn {
+        transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+      }
+    }
+
+    .toggle-row {
+      margin-top: 12px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 44px;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      background: var(--surface-subtle);
+      cursor: pointer;
+      font-size: 0.9375rem;
+    }
+
+    .toggle-row input[type="checkbox"] {
+      width: 20px;
+      height: 20px;
+      margin: 0;
+      flex-shrink: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .metrics {
+      margin: 0;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1px;
+      background: var(--line);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+
+    .metric {
+      background: var(--surface);
+      padding: 12px 14px;
+      min-width: 0;
+    }
+
+    .metric dt {
+      margin: 0;
+      font-size: 0.8125rem;
+      color: var(--ink-soft);
+    }
+
+    .metric dd {
+      margin: 4px 0 0;
+      font-family: var(--font-mono);
+      font-size: 1.25rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+      color: var(--ink);
+    }
+
+    .rule-note {
+      margin: 14px 0 0;
+      font-size: 0.875rem;
+      color: var(--ink-soft);
+      text-wrap: pretty;
+    }
+
+    .rule-note code {
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      color: var(--ink);
+    }
+
+    .status-line {
+      margin: 0 0 14px;
+      padding: 10px 14px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--line);
+      background: var(--surface-subtle);
+      font-family: var(--font-mono);
+      font-size: 0.875rem;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+
+    .status-line[data-tone="warn"] {
+      border-color: var(--warn);
+      background: var(--warn-soft);
+    }
+
+    .status-line[data-tone="ok"] {
+      border-color: var(--ok);
+      background: var(--ok-soft);
+    }
+
+    .events-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      border-top: 1px solid var(--line);
+    }
+
+    .event-item {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: 4px 12px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--line);
+      align-items: baseline;
+    }
+
+    .event-item:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+
+    .event-seq {
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent-ink);
+    }
+
+    .event-text {
+      margin: 0;
+      min-width: 0;
+      overflow-wrap: anywhere;
+      color: var(--ink);
+    }
+
+    .event-meta {
+      grid-column: 2;
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--ink-soft);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .empty-state {
+      margin: 0;
+      padding: 18px 0 4px;
+      color: var(--ink-soft);
+      font-size: 0.9375rem;
+    }
+
+    .selfcheck-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      border: 1px solid var(--line);
+      background: var(--surface-subtle);
+      color: var(--ink);
+    }
+
+    .selfcheck-badge[data-status="pass"] {
+      border-color: var(--ok);
+      background: var(--ok-soft);
+      color: var(--ok);
+    }
+
+    .selfcheck-badge[data-status="fail"] {
+      border-color: var(--warn);
+      background: var(--warn-soft);
+      color: var(--warn);
+    }
+
+    .selfcheck-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      border-top: 1px solid var(--line);
+    }
+
+    .selfcheck-row {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 6px 16px;
+      padding: 10px 0;
+      border-bottom: 1px solid var(--line);
+      font-size: 0.875rem;
+    }
+
+    @media (max-width: 560px) {
+      .selfcheck-row {
+        flex-direction: column;
+        gap: 2px;
+      }
+    }
+
+    .selfcheck-row:last-child {
+      border-bottom: 0;
+      padding-bottom: 0;
+    }
+
+    .selfcheck-label {
+      color: var(--ink-soft);
+    }
+
+    .selfcheck-value {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+
+    footer {
+      margin-top: 32px;
+      padding-top: 16px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px 16px;
+      font-size: 0.875rem;
+      color: var(--ink-soft);
+    }
+
+    footer code {
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      color: var(--ink);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to demo</a>
+  <div class="page">
+    <header class="topbar">
+      <div class="title-group">
+        <p class="eyebrow">@phil8-li/open-resumable-chat-stream · Web Standards demo</p>
+        <h1>Resumable Web Streams in the Browser</h1>
+        <p class="lead">
+          Runs <code>../dist/index.js</code> directly over a WHATWG <code>ReadableStream</code> sliced into 1–5 byte chunks, with reconnects, slow-store backpressure, and <code>AbortController</code> resume.
+        </p>
+      </div>
+      <button type="button" class="btn btn-theme" id="theme-toggle" data-testid="theme-toggle" aria-pressed="false">
+        Dark theme
+      </button>
+    </header>
+
+    <div class="file-warning" id="file-warning" role="alert" hidden>
+      Browsers block ES module imports from <code>file://</code>. Run <code>node site/serve.mjs --root .</code> in the repository and open <code>http://127.0.0.1:4321/examples/browser-readable-stream.html</code>.
+    </div>
+
+    <main id="main" tabindex="-1">
+      <div class="column">
+        <section class="panel" aria-labelledby="controls-heading">
+          <div class="panel-head">
+            <h2 id="controls-heading">Live stream controls</h2>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn btn-primary" id="btn-start" data-testid="start">
+              Run live demo
+            </button>
+            <button type="button" class="btn" id="btn-break" data-testid="break">
+              Break network
+            </button>
+            <button type="button" class="btn" id="btn-stop" data-testid="stop" disabled>
+              Stop (Abort)
+            </button>
+            <button type="button" class="btn btn-quiet" id="btn-reset" data-testid="reset">
+              Start over
+            </button>
+            <button type="button" class="btn btn-quiet" id="btn-selfcheck" data-testid="run-selfcheck">
+              Run self-check
+            </button>
+          </div>
+          <label class="toggle-row" for="opt-slow">
+            <input type="checkbox" id="opt-slow" data-testid="slow">
+            <span>Slow durable store (backpressure)</span>
+          </label>
+          <p class="rule-note">
+            Each frame persists state and <code>cursor</code> before calling <code>ack()</code>. Calling <code>ack()</code> only frees the in-memory queue slot and saves nothing on its own.
+          </p>
+        </section>
+
+        <section class="panel" aria-labelledby="metrics-heading">
+          <div class="panel-head">
+            <h2 id="metrics-heading">Stream state</h2>
+          </div>
+          <dl class="metrics">
+            <div class="metric">
+              <dt>Saved cursor</dt>
+              <dd id="val-cursor" data-testid="cursor">0 / 6</dd>
+            </div>
+            <div class="metric">
+              <dt>Connections</dt>
+              <dd id="val-connections" data-testid="connections">0</dd>
+            </div>
+            <div class="metric">
+              <dt>Duplicates dropped</dt>
+              <dd id="val-duplicates" data-testid="duplicates">0</dd>
+            </div>
+            <div class="metric">
+              <dt>Backpressure waits</dt>
+              <dd id="val-backpressure" data-testid="backpressure">0</dd>
+            </div>
+          </dl>
+        </section>
+      </div>
+
+      <div class="column">
+        <section class="panel" aria-labelledby="stream-heading">
+          <div class="panel-head">
+            <h2 id="stream-heading">Committed notes (1–5 byte UTF-8 chunks)</h2>
+          </div>
+          <p class="status-line" id="live-state" role="status" aria-live="polite" data-testid="state">
+            Ready. Press Run live demo to start.
+          </p>
+          <p class="empty-state" id="empty-state">No notes committed yet.</p>
+          <ol class="events-list" id="events-list" data-testid="events"></ol>
+        </section>
+
+        <section class="panel" aria-labelledby="selfcheck-heading" data-testid="selfcheck">
+          <div class="panel-head">
+            <h2 id="selfcheck-heading">Web Standards self-check (<code>browser-readable-stream.mjs</code>)</h2>
+            <span class="selfcheck-badge" id="selfcheck-badge" data-testid="selfcheck-status" data-status="pending">
+              Pending
+            </span>
+          </div>
+          <ul class="selfcheck-list" id="selfcheck-list">
+            <li class="selfcheck-row">
+              <span class="selfcheck-label">Status</span>
+              <span class="selfcheck-value">Waiting for ES module load</span>
+            </li>
+          </ul>
+        </section>
+      </div>
+    </main>
+
+    <footer>
+      <span>Zero external dependencies · Web Streams + <code>../dist/index.js</code></span>
+      <span>Local server: <code>node site/serve.mjs --root .</code></span>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      if (location.protocol === "file:") {
+        var banner = document.getElementById("file-warning");
+        if (banner) banner.hidden = false;
+        var state = document.getElementById("live-state");
+        if (state) {
+          state.dataset.tone = "warn";
+          state.textContent = "Opened via file://. Serve this repository over HTTP to load ES modules.";
+        }
+        var badge = document.getElementById("selfcheck-badge");
+        if (badge) {
+          badge.dataset.status = "fail";
+          badge.textContent = "Needs HTTP";
+        }
+      }
+    })();
+  </script>
+
+  <script type="module">
+    import {
+      createReplayBuffer,
+      fromReadableStream,
+      longRunning,
+      readResumableFrames,
+    } from "../dist/index.js"
+    import { runBrowserExample } from "./browser-readable-stream.mjs"
+
+    const STREAM_NAME = "reading-notes"
+    const STREAM_EPOCH = "run-1"
+    const NOTES = [
+      "Weather desk: coastal fog clearing by 10:00 — 18°C 🌤️",
+      "Reading note: café essays on resilient streams (naïve → resumable) ☕",
+      "Train timetable: Kyoto → Kanazawa express at platform 4 🚄",
+      "UTF-8 boundary test: 雨中漫步 · 東京 · résumé 🧪",
+      "Packing list: notebook, umbrella, compass — split emoji 👨‍👩‍👧‍👦 ✨",
+      "Trip summary: all six notes committed in sequence 完了 ✅",
+    ]
+
+    const log = createReplayBuffer({ stream: STREAM_NAME, epoch: STREAM_EPOCH, maxFrameBytes: 4096 })
+    for (let i = 0; i < NOTES.length - 1; i++) log.append(NOTES[i])
+    log.end(NOTES[NOTES.length - 1], "completed")
+
+    const $ = id => document.getElementById(id)
+    const btnStart = $("btn-start")
+    const btnBreak = $("btn-break")
+    const btnStop = $("btn-stop")
+    const btnReset = $("btn-reset")
+    const btnSelfCheck = $("btn-selfcheck")
+    const optSlow = $("opt-slow")
+    const themeToggle = $("theme-toggle")
+    const valCursor = $("val-cursor")
+    const valConnections = $("val-connections")
+    const valDuplicates = $("val-duplicates")
+    const valBackpressure = $("val-backpressure")
+    const liveState = $("live-state")
+    const emptyState = $("empty-state")
+    const eventsList = $("events-list")
+    const selfCheckBadge = $("selfcheck-badge")
+    const selfCheckList = $("selfcheck-list")
+
+    // Theme management respecting prefers-color-scheme
+    const darkMedia = window.matchMedia("(prefers-color-scheme: dark)")
+    let explicitTheme = null
+
+    function effectiveTheme() {
+      return explicitTheme ?? (darkMedia.matches ? "dark" : "light")
+    }
+
+    function syncThemeButton() {
+      const dark = effectiveTheme() === "dark"
+      themeToggle.textContent = dark ? "Light theme" : "Dark theme"
+      themeToggle.setAttribute("aria-pressed", String(dark))
+    }
+
+    themeToggle.addEventListener("click", () => {
+      explicitTheme = effectiveTheme() === "dark" ? "light" : "dark"
+      document.documentElement.dataset.theme = explicitTheme
+      syncThemeButton()
+    })
+    darkMedia.addEventListener("change", () => {
+      if (explicitTheme === null) syncThemeButton()
+    })
+    syncThemeButton()
+
+    function setDisabledSafe(button, disabled, fallbackFocus) {
+      if (disabled && document.activeElement === button && fallbackFocus && !fallbackFocus.disabled) {
+        fallbackFocus.focus()
+      }
+      button.disabled = disabled
+    }
+
+    function sleep(ms, signal) {
+      if (ms <= 0) {
+        signal?.throwIfAborted()
+        return Promise.resolve()
+      }
+      return new Promise((resolve, reject) => {
+        if (signal?.aborted) return reject(signal.reason)
+        const onAbort = () => {
+          clearTimeout(timer)
+          reject(signal.reason)
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort)
+          resolve()
+        }, ms)
+        signal?.addEventListener("abort", onAbort, { once: true })
+      })
+    }
+
+    let savedCursor = { stream: STREAM_NAME, afterSequence: 0, epoch: STREAM_EPOCH }
+    let committed = new Map()
+    let totalConnections = 0
+    let totalDuplicates = 0
+    let totalBackpressure = 0
+    let running = false
+    let runId = 0
+    let abortController = null
+    let queuedBreaks = 0
+    let triggerActiveBreak = null
+    let currentStateText = ""
+
+    function setStatus(text, tone = "neutral") {
+      if (text === currentStateText && liveState.dataset.tone === tone) return
+      currentStateText = text
+      liveState.dataset.tone = tone
+      liveState.textContent = text
+    }
+
+    function renderCounters() {
+      valCursor.textContent = `${savedCursor.afterSequence} / ${NOTES.length}`
+      valConnections.textContent = String(totalConnections)
+      valDuplicates.textContent = String(totalDuplicates)
+      valBackpressure.textContent = String(totalBackpressure)
+    }
+
+    function renderEvents() {
+      eventsList.replaceChildren()
+      const entries = [...committed.entries()].sort((a, b) => a[0] - b[0])
+      emptyState.hidden = entries.length > 0
+      for (const [sequence, item] of entries) {
+        const li = document.createElement("li")
+        li.className = "event-item"
+
+        const seq = document.createElement("span")
+        seq.className = "event-seq"
+        seq.textContent = `#${sequence}`
+
+        const text = document.createElement("p")
+        text.className = "event-text"
+        text.textContent = item.data
+
+        const meta = document.createElement("span")
+        meta.className = "event-meta"
+        meta.textContent = `cursor=${sequence} · persisted ${item.delayMs} ms → ack()`
+
+        li.append(seq, text, meta)
+        eventsList.append(li)
+      }
+    }
+
+    function updateButtons() {
+      const done = savedCursor.afterSequence >= NOTES.length
+      if (running) {
+        btnStart.textContent = "Streaming…"
+        setDisabledSafe(btnStart, true, btnBreak)
+        setDisabledSafe(btnBreak, false)
+        setDisabledSafe(btnStop, false)
+      } else {
+        btnStart.textContent = done
+          ? "Run again"
+          : savedCursor.afterSequence > 0
+            ? `Resume from #${savedCursor.afterSequence + 1}`
+            : "Run live demo"
+        setDisabledSafe(btnStart, false)
+        setDisabledSafe(btnBreak, false)
+        setDisabledSafe(btnStop, true, btnStart)
+      }
+    }
+
+    function createSlicedWebStream(cursor, signal, shouldBreakMidStream) {
+      // Replay 1 earlier frame on reconnect so overlap deduplication is visibly exercised.
+      const overlapAfter = totalConnections > 1 && cursor.afterSequence > 0
+        ? cursor.afterSequence - 1
+        : cursor.afterSequence
+      const page = log.page({ stream: cursor.stream, afterSequence: overlapAfter, epoch: cursor.epoch })
+      const wire = page.bytes
+      const pattern = [1, 2, 3, 1, 5, 2, 4, 1, 3]
+      let offset = 0
+      let step = 0
+      let manualBreak = false
+      let streamController = null
+
+      const cutPoint = shouldBreakMidStream && wire.byteLength > 24
+        ? Math.max(12, Math.floor(wire.byteLength * 0.48))
+        : wire.byteLength
+
+      const stream = new ReadableStream({
+        start(controller) {
+          streamController = controller
+        },
+        async pull(controller) {
+          if (signal?.aborted) {
+            controller.error(signal.reason)
+            return
+          }
+          if (manualBreak) {
+            controller.error(new Error("User simulated browser network drop"))
+            return
+          }
+          if (offset >= cutPoint && shouldBreakMidStream) {
+            controller.error(new Error("Simulated browser network drop mid-UTF-8"))
+            return
+          }
+          if (offset >= wire.byteLength) {
+            controller.close()
+            return
+          }
+          const size = pattern[step++ % pattern.length]
+          const nextEnd = Math.min(shouldBreakMidStream ? cutPoint : wire.byteLength, offset + size)
+          controller.enqueue(wire.subarray(offset, nextEnd))
+          offset = nextEnd
+          await sleep(1, signal).catch(() => {})
+        },
+        cancel() {
+          manualBreak = true
+          streamController = null
+        },
+      })
+
+      return {
+        stream,
+        breakNow() {
+          manualBreak = true
+          if (streamController) {
+            try {
+              streamController.error(new Error("User simulated browser network drop"))
+            } catch {
+              // Stream may already be closed or errored.
+            }
+          }
+        },
+      }
+    }
+
+    async function startLiveStream({ autoBreakCount = 0 } = {}) {
+      if (running) return
+      if (savedCursor.afterSequence >= NOTES.length) {
+        savedCursor = { stream: STREAM_NAME, afterSequence: 0, epoch: STREAM_EPOCH }
+        committed = new Map()
+        totalConnections = 0
+        totalDuplicates = 0
+        totalBackpressure = 0
+        renderEvents()
+        renderCounters()
+      }
+      if (autoBreakCount > 0) queuedBreaks += autoBreakCount
+
+      const myRun = ++runId
+      running = true
+      abortController = new AbortController()
+      const { signal } = abortController
+      updateButtons()
+      setStatus(
+        savedCursor.afterSequence > 0
+          ? `Resuming from cursor ${savedCursor.afterSequence}…`
+          : "Streaming 1–5 byte UTF-8 chunks over Web ReadableStream…",
+      )
+
+      const baseDuplicates = totalDuplicates
+      const baseBackpressure = totalBackpressure
+
+      const reader = readResumableFrames(
+        async (cursor, connectSignal) => {
+          totalConnections++
+          renderCounters()
+          let breakMid = false
+          if (queuedBreaks > 0) {
+            queuedBreaks--
+            breakMid = true
+          }
+          const { stream: rawStream, breakNow } = createSlicedWebStream(cursor, connectSignal, breakMid)
+          const iterable = fromReadableStream(rawStream)
+          return (async function* () {
+            let activeAbort = null
+            triggerActiveBreak = () => {
+              activeAbort = new Error("User simulated browser network drop")
+              breakNow()
+            }
+            try {
+              for await (const chunk of iterable) {
+                if (activeAbort) throw activeAbort
+                yield chunk
+              }
+            } finally {
+              triggerActiveBreak = null
+            }
+          })()
+        },
+        {
+          ...longRunning({ firstDelayMs: 60, baseDelayMs: 90, maxDelayMs: 200 }),
+          cursor: { ...savedCursor },
+          parse: String,
+          maxQueuedFrames: 1,
+          maxQueuedBytes: 4096,
+          backpressure: "wait",
+          highWaterMarkFrames: 1,
+          signal,
+          onDiagnostic(event) {
+            if (myRun !== runId) return
+            if (event.type === "reconnect_scheduled") {
+              setStatus(`Network dropped — reconnecting from cursor ${savedCursor.afterSequence}…`, "warn")
+            } else if (event.type === "connected" && totalConnections > 1) {
+              setStatus(`Reconnected (connection #${totalConnections}) — continuing in order…`)
+            }
+          },
+        },
+      )
+
+      let nextPull = null
+      try {
+        // Pull frames explicitly so slow-store mode visibly exercises pull-based backpressure.
+        nextPull = reader.next()
+        while (true) {
+          const step = await nextPull
+          nextPull = null
+          if (step.done) break
+          const { frame, ack } = step.value
+          const writeDelayMs = optSlow.checked ? 260 : 45
+          // Start pulling the following frame while this one is still persisting so maxQueuedFrames=1 pauses cleanly.
+          nextPull = reader.next()
+          try {
+            await sleep(writeDelayMs, signal)
+            signal.throwIfAborted()
+          } catch (error) {
+            nextPull.catch(() => {})
+            nextPull = null
+            throw error
+          }
+          if (myRun !== runId) break
+          // Persist state and cursor BEFORE calling ack().
+          committed.set(frame.sequence, { data: frame.data, delayMs: writeDelayMs })
+          savedCursor = ack()
+          const st = reader.stats()
+          totalDuplicates = baseDuplicates + st.duplicatesSuppressed
+          totalBackpressure = baseBackpressure + st.backpressureWaits
+          renderEvents()
+          renderCounters()
+        }
+        if (myRun !== runId) return
+        const finalStats = reader.stats()
+        totalDuplicates = baseDuplicates + finalStats.duplicatesSuppressed
+        totalBackpressure = baseBackpressure + finalStats.backpressureWaits
+        renderCounters()
+        setStatus(
+          `Completed: ${committed.size}/${NOTES.length} notes committed across ${totalConnections} connection${totalConnections === 1 ? "" : "s"} (${totalDuplicates} duplicate${totalDuplicates === 1 ? "" : "s"} dropped).`,
+          "ok",
+        )
+      } catch (error) {
+        if (nextPull) nextPull.catch(() => {})
+        if (myRun !== runId) return
+        const st = reader.stats()
+        totalDuplicates = baseDuplicates + st.duplicatesSuppressed
+        totalBackpressure = baseBackpressure + st.backpressureWaits
+        renderCounters()
+        if (signal.aborted) {
+          setStatus(
+            `Stopped via AbortController before ack(). Durable cursor stayed at #${savedCursor.afterSequence}. Press Resume to continue.`,
+            "warn",
+          )
+        } else {
+          setStatus(`Stopped with error: ${error?.message ?? String(error)}`, "warn")
+        }
+      } finally {
+        if (myRun === runId) {
+          running = false
+          abortController = null
+          triggerActiveBreak = null
+          updateButtons()
+        }
+      }
+    }
+
+    function resetDemo() {
+      runId++
+      if (abortController) abortController.abort(new Error("Reset"))
+      running = false
+      abortController = null
+      triggerActiveBreak = null
+      savedCursor = { stream: STREAM_NAME, afterSequence: 0, epoch: STREAM_EPOCH }
+      committed = new Map()
+      totalConnections = 0
+      totalDuplicates = 0
+      totalBackpressure = 0
+      queuedBreaks = 0
+      renderEvents()
+      renderCounters()
+      setStatus("Reset. Ready to run from cursor 0.")
+      updateButtons()
+    }
+
+    async function runSelfCheck() {
+      selfCheckBadge.dataset.status = "pending"
+      selfCheckBadge.textContent = "Running…"
+      setDisabledSafe(btnSelfCheck, true, btnStart)
+      try {
+        const result = await runBrowserExample()
+        const rows = [
+          ["Web Standards only", result.webStandardsOnly ? "Yes (zero Node APIs)" : "No"],
+          ["Direct readFrames (1–3 B chunks)", `${result.directReadFramesDelivered} / 2 frames`],
+          ["Resumable committed", `${result.resumable.committedCount} / 6 (cursor ${result.resumable.finalCursor.afterSequence})`],
+          ["Reconnects / overlap deduped", `${result.resumable.stats.reconnects} reconnect · ${result.resumable.stats.duplicatesSuppressed} duplicate dropped`],
+          ["Pull-based backpressure waits", String(result.resumable.backpressureWaitObserved)],
+          ["AbortController stop & resume", `stopped at #${result.cancellationAndResume.abortedAtDurableSequence} → resumed to #${result.cancellationAndResume.finalCursorAfterResume.afterSequence}`],
+          ["Diagnostics payload check", "0 payload bytes leaked"],
+        ]
+        selfCheckList.replaceChildren()
+        for (const [label, value] of rows) {
+          const li = document.createElement("li")
+          li.className = "selfcheck-row"
+          const k = document.createElement("span")
+          k.className = "selfcheck-label"
+          k.textContent = label
+          const v = document.createElement("span")
+          v.className = "selfcheck-value"
+          v.textContent = value
+          li.append(k, v)
+          selfCheckList.append(li)
+        }
+        selfCheckBadge.dataset.status = "pass"
+        selfCheckBadge.textContent = "✓ Passed"
+      } catch (error) {
+        selfCheckBadge.dataset.status = "fail"
+        selfCheckBadge.textContent = "✕ Failed"
+        selfCheckList.replaceChildren()
+        const li = document.createElement("li")
+        li.className = "selfcheck-row"
+        const k = document.createElement("span")
+        k.className = "selfcheck-label"
+        k.textContent = "Error"
+        const v = document.createElement("span")
+        v.className = "selfcheck-value"
+        v.textContent = error?.message ?? String(error)
+        li.append(k, v)
+        selfCheckList.append(li)
+      } finally {
+        setDisabledSafe(btnSelfCheck, false)
+      }
+    }
+
+    btnStart.addEventListener("click", () => {
+      void startLiveStream()
+    })
+
+    btnBreak.addEventListener("click", () => {
+      if (running && triggerActiveBreak) {
+        triggerActiveBreak()
+      } else {
+        queuedBreaks++
+        setStatus(`Queued ${queuedBreaks} simulated network drop${queuedBreaks === 1 ? "" : "s"} for the next run.`, "warn")
+      }
+    })
+
+    btnStop.addEventListener("click", () => {
+      if (abortController) {
+        abortController.abort(new Error("User clicked Stop"))
+      }
+    })
+
+    btnReset.addEventListener("click", () => {
+      resetDemo()
+    })
+
+    btnSelfCheck.addEventListener("click", () => {
+      void runSelfCheck()
+    })
+
+    renderCounters()
+    renderEvents()
+    updateButtons()
+
+    // Automatically run the real Web Standards self-check and one live stream pass (with 1 simulated drop) on HTTP load.
+    await runSelfCheck()
+    await startLiveStream({ autoBreakCount: 1 })
+  </script>
+</body>
+</html>

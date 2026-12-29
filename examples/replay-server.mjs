@@ -2,7 +2,8 @@ import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
 import { encode } from '../dist/index.js'
 
-// Synthetic loopback fixture. ?drop=N closes the socket after N complete frames.
+// Synthetic loopback fixture without any authorization check. Never expose this route without checking the caller.
+// ?drop=N closes the socket after N complete frames.
 export function replayServer() {
   const log = Array.from({ length: 10 }, (_, i) => encode({
     stream: 'news', sequence: i + 1, cursor: (i + 1) * 3, data: `Message ${i + 1} 🌍`,

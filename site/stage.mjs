@@ -66,5 +66,15 @@ for (const entry of fs.readdirSync(DIST)) {
   copied++;
 }
 
+// Copy the standalone browser demo into examples/ so ../dist/index.js resolves under /<repo>/examples/
+const examplesDest = path.join(OUT, "examples");
+fs.mkdirSync(examplesDest, { recursive: true });
+for (const entry of ["browser-readable-stream.html", "browser-readable-stream.mjs"]) {
+  const src = path.join(ROOT, "examples", entry);
+  if (!fs.existsSync(src)) throw new Error(`Missing required example asset: examples/${entry}`);
+  fs.copyFileSync(src, path.join(examplesDest, entry));
+  copied++;
+}
+
 fs.writeFileSync(path.join(OUT, ".nojekyll"), "");
 console.log(`STAGED ${copied} files + .nojekyll -> ${OUT}`);

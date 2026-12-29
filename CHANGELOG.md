@@ -17,6 +17,10 @@ All 0.1.0 and 0.2.1 defaults, wire lines, stored cursors and `applySequence` beh
 - **Unhandled promise rejections from synchronous callbacks.** Rejected promises returned where a synchronous value is expected are drained before failing in `consumeDurable` (`apply`), `reader` (`accept`), `eventId`, `replay.check`, `replay.reset` and `onReplayMismatch`, and drained and ignored in the `onCommit` observer.
 - **`session.open` abort signal after stream end arrives.** Keeping the per-stream `signal` listener active until buffered deliveries finish draining ensures aborting while an earlier event is still in flight stops remaining queued events and invalidates pending acknowledgements.
 
+### Changed
+
+- **Browser demo, authorization and `ack()` warnings, and packed README quickstart check.** Added the standalone open-and-view Web Streams page `examples/browser-readable-stream.html` (staged with the site in `examples/` and linked from `README.md`), made `resolve` authorization and `ack()` queue-only warnings explicit in `README.md`, `site/setup.md`, examples and docs, and added a check in `test-pack.sh` that runs the verbatim README quick start against the installed archive in an empty directory.
+
 ## 0.2.1
 
 Types and documents only. The compiled JavaScript is the same as in 0.2.0.
