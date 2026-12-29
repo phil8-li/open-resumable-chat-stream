@@ -104,6 +104,9 @@ function parseRetryAfterMs(header) {
             return MAX_RETRY_AFTER_MS;
         return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000);
     }
+    // Every RFC 9110 HTTP-date contains alphabetic day/month names; reject numeric-only forms like "-1".
+    if (!/[a-z]/i.test(trimmed))
+        return undefined;
     const timestamp = Date.parse(trimmed);
     if (Number.isNaN(timestamp))
         return undefined;
@@ -327,9 +330,20 @@ export function fetchFrames(options) {
             const mediaType = contentType.split(";")[0].trim().toLowerCase();
             if (mediaType === "text/html") {
                 const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
-                await cancelBody(response);
-                cleanup();
-                throw withHttp(new StreamInterruptedError(`HTTP ${status} returned text/html.`, "HTTP_STATUS", retryAfterMs), errorDetails ? { status, body: "html" } : undefined);
+                let htmlDetails;
+                if (errorDetails) {
+                    try {
+                        htmlDetails = await readHttpError(response, mergedSignal);
+                    }
+                    finally {
+                        cleanup();
+                    }
+                }
+                else {
+                    await cancelBody(response);
+                    cleanup();
+                }
+                throw withHttp(new StreamInterruptedError(`HTTP ${status} returned text/html.`, "HTTP_STATUS", retryAfterMs), htmlDetails?.details);
             }
             if (response.body === null) {
                 cleanup();

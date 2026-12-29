@@ -179,7 +179,7 @@ test("opt-in errorDetails across all retryable, rejected, replay-gone, and 200 t
   assert.equal(err200.code, "HTTP_STATUS")
   assert.equal(err200.message, "HTTP 200 returned text/html.")
   assert.deepEqual(err200.http, { status: 200, body: "html" })
-  assert.deepEqual(html200.stats(), { pulls: 0, cancels: 1 })
+  assert.equal(err200.http.message, undefined)
 
   // 409 and 410 with errorDetails: true preserve notice AND attach error.http
   for (const status of [409, 410]) {
@@ -272,18 +272,25 @@ test("JSON formats, field precedence, code/type rules, and safe plain text fixtu
       expected: { status: 404, body: "json", message: "Stream not found" },
     },
     {
-      name: "top-level JSON array with object",
+      name: "top-level JSON array yields json with no message (non-actionable shape)",
       status: 400,
       contentType: "application/json",
       body: JSON.stringify([{ message: "First problem", code: 1001 }]),
-      expected: { status: 400, body: "json", message: "First problem", code: 1001 },
+      expected: { status: 400, body: "json" },
     },
     {
-      name: "top-level JSON string",
+      name: "top-level JSON string array yields json with no message",
+      status: 500,
+      contentType: "application/json",
+      body: JSON.stringify(["weather", "notes"]),
+      expected: { status: 500, body: "json" },
+    },
+    {
+      name: "top-level JSON string yields json with no message",
       status: 503,
       contentType: "application/json",
       body: JSON.stringify("Upstream restarting"),
-      expected: { status: 503, body: "json", message: "Upstream restarting" },
+      expected: { status: 503, body: "json" },
     },
     {
       name: "top-level JSON primitive yields json with no message",
@@ -343,11 +350,18 @@ test("JSON formats, field precedence, code/type rules, and safe plain text fixtu
       expected: { status: 422, body: "text", message: "Missing <id> in List<string>" },
     },
     {
-      name: "plain text with tabs and newlines stays text",
+      name: "plain text with tabs and newlines collapses whitespace runs",
       status: 503,
       contentType: "text/plain",
       body: "  Line 1\n\tLine 2\r\n  ",
-      expected: { status: 503, body: "text", message: "Line 1\n\tLine 2" },
+      expected: { status: 503, body: "text", message: "Line 1 Line 2" },
+    },
+    {
+      name: "plain text with stray control chars strips them and keeps readable text",
+      status: 429,
+      contentType: "text/plain",
+      body: "  Queue \u0007rebuilding.\r\n\tTry again.\b  ",
+      expected: { status: 429, body: "text", message: "Queue rebuilding. Try again." },
     },
     {
       name: "plain text with missing content-type",
@@ -387,10 +401,17 @@ test("JSON formats, field precedence, code/type rules, and safe plain text fixtu
       expected: { status: 500, body: "unusable" },
     },
     {
-      name: "control character ANSI escape in text/plain -> unusable",
+      name: "control-only text/plain -> unusable",
       status: 400,
       contentType: "text/plain",
-      body: "\u001b[31mRed error\u001b[0m",
+      body: "\u0001\u0002\u0007\u001b\u001f\u007f",
+      expected: { status: 400, body: "unusable" },
+    },
+    {
+      name: "NUL byte in text/plain -> unusable",
+      status: 400,
+      contentType: "text/plain",
+      body: "Bad\u0000input",
       expected: { status: 400, body: "unusable" },
     },
     {
@@ -415,11 +436,22 @@ test("JSON formats, field precedence, code/type rules, and safe plain text fixtu
   assert.deepEqual(nullErr.http, { status: 503, body: "empty" })
 
   // Unsupported media types are not read at all
-  for (const ct of ["application/xml", "text/xml", "text/event-stream", "application/x-ndjson", "application/octet-stream", "image/png", "text/css"]) {
+  for (const ct of ["text/event-stream", "application/x-ndjson", "image/png", "text/css"]) {
     const { response, stats } = makeTrackedResponse(["some body"], { status: 503, headers: { "content-type": ct } })
     const error = await callFetch(response, { errorDetails: true })
     assert.deepEqual(error.http, { status: 503, body: "unusable" }, ct)
     assert.deepEqual(stats(), { pulls: 0, cancels: 1 }, ct)
+  }
+
+  // application/octet-stream, application/xml, text/xml: never surface text, sniff markup as html
+  for (const ct of ["application/octet-stream", "application/xml", "text/xml"]) {
+    const plainRes = new Response("plain non-markup text", { status: 503, headers: { "content-type": ct } })
+    const plainErr = await callFetch(plainRes, { errorDetails: true })
+    assert.deepEqual(plainErr.http, { status: 503, body: "unusable" }, `${ct} non-markup`)
+
+    const markupRes = new Response("<html><body>503</body></html>", { status: 503, headers: { "content-type": ct } })
+    const markupErr = await callFetch(markupRes, { errorDetails: true })
+    assert.deepEqual(markupErr.http, { status: 503, body: "html" }, `${ct} markup`)
   }
 })
 
@@ -479,16 +511,19 @@ test("header vs body precedence: status, Retry-After, and HTML", async () => {
   )
   assert.ok(errDateHeaderWins.retryAfterMs >= 0 && errDateHeaderWins.retryAfterMs <= 7000)
 
-  // Body retry hints apply when Retry-After header is absent or unparseable
+  // Body retry hints apply when Retry-After header is absent or unparseable (including negative "-1")
   const hintCases = [
     { body: { retry_after_ms: 1500 }, header: null, expected: 1500 },
-    { body: { retryAfterMs: "2500.2" }, header: "not-a-date", expected: 2501 },
-    { body: { retry_after: 4 }, header: null, expected: 4000 },
-    { body: { retryAfter: "1.5" }, header: "", expected: 1500 },
+    { body: { retryAfterMs: 2500.2 }, header: "not-a-date", expected: 2501 },
+    { body: { retryAfterMs: 3750 }, header: "-1", expected: 3750 },
+    { body: { retry_after: 4 }, header: "-5", expected: 4000 },
+    { body: { retryAfter: 1.5 }, header: "", expected: 1500 },
     { body: { error: { retry_after: 3 }, retry_after: 99 }, header: null, expected: 3000 },
     { body: { retry_after_ms: 0 }, header: null, expected: 0 },
     { body: { retry_after: 99_999_999 }, header: null, expected: 0x7fffffff },
     { body: { retry_after: -5 }, header: null, expected: undefined },
+    { body: { retry_after: "30" }, header: null, expected: undefined },
+    { body: { retryAfterMs: "5000" }, header: null, expected: undefined },
     { body: { retry_after: "soon" }, header: null, expected: undefined },
   ]
   for (const hc of hintCases) {
@@ -498,16 +533,15 @@ test("header vs body precedence: status, Retry-After, and HTML", async () => {
     assert.equal(err.retryAfterMs, hc.expected, JSON.stringify(hc))
   }
 
-  // 3. HTML Content-Type ALWAYS wins (without reading body!)
-  for (const ct of ["text/html", "text/html; charset=utf-8", "application/xhtml+xml"]) {
-    const { response, stats } = makeTrackedResponse(
-      [JSON.stringify({ message: "Looks like JSON but header says HTML" })],
-      { status: 502, headers: { "content-type": ct } },
-    )
-    const error = await callFetch(response, { errorDetails: true })
+  // 3. HTML / XHTML / SVG Content-Type ALWAYS wins
+  for (const ct of ["text/html", "text/html; charset=utf-8", "application/xhtml+xml", "image/svg+xml"]) {
+    const res = new Response(JSON.stringify({ message: "Looks like JSON but header says markup" }), {
+      status: 502,
+      headers: { "content-type": ct },
+    })
+    const error = await callFetch(res, { errorDetails: true })
     assert.deepEqual(error.http, { status: 502, body: "html" }, ct)
     assert.equal(error.http.message, undefined)
-    assert.deepEqual(stats(), { pulls: 0, cancels: 1 }, ct)
   }
 
   // 4. HTML markup sniffed in body ALWAYS wins regardless of Content-Type
@@ -624,15 +658,25 @@ test("oversized bodies: exact 16,384 vs 16,385 bytes, 64 KiB, 1 MiB stop reading
     assert.ok(pulls <= 6, `expected <= 6 pulls for ${totalBytes}B body, got ${pulls}`)
   }
 
-  // Oversized JSON (> 16 KiB) -> unusable, never surfaces broken JSON text
+  // Oversized JSON (> 16 KiB) -> unusable + truncated: true, never surfaces broken JSON text
   const bigJson = makeTrackedResponse([`{"message":"${"x".repeat(20_000)}"}`], {
     status: 500,
     headers: { "content-type": "application/json" },
   })
   const errBigJson = await callFetch(bigJson.response, { errorDetails: true })
   assert.equal(errBigJson.http.body, "unusable")
+  assert.equal(errBigJson.http.truncated, true)
   assert.equal(errBigJson.http.message, undefined)
   assert.equal(bigJson.stats().cancels, 1)
+
+  // Oversized HTML (> 16 KiB) -> html + truncated: true, zero message
+  const bigHtml = makeTrackedResponse([`<html><body>${"h".repeat(20_000)}</body></html>`], {
+    status: 502,
+    headers: { "content-type": "text/html" },
+  })
+  const errBigHtml = await callFetch(bigHtml.response, { errorDetails: true })
+  assert.deepEqual(errBigHtml.http, { status: 502, body: "html", truncated: true })
+  assert.equal(bigHtml.stats().cancels, 1)
 })
 
 test("multi-byte UTF-8 split across chunks and cut right across byte 16,383..16,385", async () => {
@@ -1143,15 +1187,15 @@ test("self-contained 1,000-response labeled HTTP error classification suite (0 F
     } else if (variant === 2) {
       add({ status, headers: { "content-type": "text/plain" }, body: Uint8Array.of(0x41, 0xff, 0xfe, i & 0x7f), action, expectedBody: "unusable", expectMessage: false, isHtml: false })
     } else if (variant === 3) {
-      add({ status, headers: { "content-type": "text/plain" }, body: `\u001b[31mANSI ${i}\u001b[0m`, action, expectedBody: "unusable", expectMessage: false, isHtml: false })
+      add({ status, headers: { "content-type": "text/plain" }, body: `\u0001\u0002\u0007\u001b\u001f\u007f`, action, expectedBody: "unusable", expectMessage: false, isHtml: false })
     } else if (variant === 4) {
       add({ status, headers: { "content-type": "application/json" }, body: JSON.stringify({ stream: "s", sequence: i + 1, data: "secret" }), action, expectedBody: "unusable", expectMessage: false, isHtml: false })
     } else if (variant === 5) {
       add({ status, headers: { "content-type": "text/plain" }, body: `data: {"stream":"s","sequence":${i}}\n\n`, action, expectedBody: "unusable", expectMessage: false, isHtml: false })
     } else if (variant === 6) {
-      add({ status, headers: { "content-type": "application/octet-stream" }, body: `binary ${i}`, action, expectedBody: "unusable", expectMessage: false, isHtml: false })
+      add({ status, headers: { "content-type": "application/octet-stream" }, body: Uint8Array.of(0x89, 0x50, 0x4e, 0x47, i & 0xff), action, expectedBody: "unusable", expectMessage: false, isHtml: false })
     } else {
-      add({ status, headers: { "content-type": "application/xml" }, body: `<err>${i}</err>`, action, expectedBody: "unusable", expectMessage: false, isHtml: false })
+      add({ status, headers: { "content-type": "image/png" }, body: `png ${i}`, action, expectedBody: "unusable", expectMessage: false, isHtml: false })
     }
   }
 

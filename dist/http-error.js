@@ -102,13 +102,13 @@ export function looksLikeMarkup(text) {
         /<(?:br|hr|center|div|style|script|iframe|svg|img|meta|link|base|form|table)(?:\s[^<>]*)?\/?>/i.test(plain) ||
         /^<(?:a|b|p|i|u|h[1-6]|ul|ol|li|span|font|title|pre|main|section|article|header|footer|nav|div|noscript|svg|form|table|iframe|img|meta|link|script|style)(?=[\s>/]|$)/i.test(plain));
 }
-/** Control characters mean that it is no text, or a text that can change a terminal. */
-const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+/** Non-whitespace C0/C1/DEL control characters (excluding NUL, which rejects the string). */
+const STRIP_CONTROL = /[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
 function textOf(value) {
-    if (typeof value !== "string")
+    if (typeof value !== "string" || value.includes("\u0000"))
         return undefined;
-    const text = value.trim();
-    return text === "" || CONTROL.test(text) || looksLikeMarkup(text) ? undefined : text;
+    const text = value.replace(STRIP_CONTROL, "").replace(/\s+/g, " ").trim();
+    return text === "" || looksLikeMarkup(text) ? undefined : text;
 }
 function firstText(fields, names) {
     for (const field of fields) {
@@ -133,42 +133,31 @@ function retryHint(fields) {
             ["retryAfter", 1000],
         ]) {
             const value = field[name];
-            const amount = typeof value === "number"
-                ? value
-                : typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim())
-                    ? Number(value)
-                    : NaN;
-            if (amount >= 0)
-                return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(amount * factor));
+            if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+                return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(value * factor));
+            }
         }
     }
     return undefined;
 }
-function describeJson(status, value, problem) {
-    const root = Array.isArray(value) ? value[0] : value;
-    if (typeof root === "string") {
-        const message = textOf(root);
-        return {
-            details: {
-                status,
-                body: message === undefined && looksLikeMarkup(root) ? "html" : "json",
-                ...(message !== undefined && { message }),
-            },
-        };
+function describeJson(status, value, problem, truncated) {
+    const mark = truncated ? ({ truncated: true }) : {};
+    if (typeof value === "string" && looksLikeMarkup(value)) {
+        return { details: { status, body: "html", ...mark } };
     }
-    if (!isFields(root))
-        return { details: { status, body: "json" } };
+    if (!isFields(value))
+        return { details: { status, body: "json", ...mark } };
     // An event of a stream is no error description.
-    if ("sequence" in root && "stream" in root)
-        return { details: { status, body: "unusable" } };
-    const first = Array.isArray(root.errors) ? root.errors[0] : undefined;
-    const inner = isFields(root.error) ? root.error : isFields(first) ? first : undefined;
-    const fields = inner === undefined ? [root] : [inner, root];
+    if ("sequence" in value && "stream" in value)
+        return { details: { status, body: "unusable", ...mark } };
+    const first = Array.isArray(value.errors) ? value.errors[0] : undefined;
+    const inner = isFields(value.error) ? value.error : isFields(first) ? first : undefined;
+    const fields = inner === undefined ? [value] : [inner, value];
     const message = firstText(fields, problem ? ["detail", "title", "message"] : ["message", "detail", "error_description", "error", "title"]);
     const code = fields
         .map(({ code }) => (typeof code === "number" && Number.isFinite(code) ? code : labelOf(code)))
         .find((item) => item !== undefined) ??
-        (root.error_description === undefined ? undefined : labelOf(root.error));
+        (value.error_description === undefined ? undefined : labelOf(value.error));
     const type = fields
         .map(({ type }) => labelOf(type))
         .find((item) => item !== undefined && item !== "about:blank");
@@ -180,6 +169,7 @@ function describeJson(status, value, problem) {
             ...(message !== undefined && { message }),
             ...(code !== undefined && { code }),
             ...(type !== undefined && { type }),
+            ...mark,
         },
         ...(retryAfterMs !== undefined && { retryAfterMs }),
     };
@@ -194,30 +184,39 @@ export async function readHttpError(response, signal, notice = false) {
         signal.throwIfAborted();
     }
     const { status } = response;
+    const mediaType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    const html = mediaType === "text/html" ||
+        mediaType === "application/xhtml+xml" ||
+        mediaType === "image/svg+xml";
+    const json = /[/+]json$/.test(mediaType);
+    const known = json || mediaType === "" || mediaType === "text/plain";
+    const sniffOnly = mediaType === "application/octet-stream" ||
+        mediaType === "application/xml" ||
+        mediaType === "text/xml";
+    if (!known && !html && !sniffOnly && !notice) {
+        void response.body?.cancel().catch(() => { });
+        return { details: { status, body: "unusable" }, retryAfterMs: undefined, text: undefined };
+    }
+    const { bytes, ended } = await readPrefix(response, signal);
+    const truncated = ended === "limit";
     const only = (body, text) => ({
-        details: { status, body },
+        details: { status, body, ...(truncated && { truncated: true }) },
         retryAfterMs: undefined,
         text,
     });
-    const mediaType = (response.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
-    const html = mediaType === "text/html" || mediaType === "application/xhtml+xml";
-    const json = /[/+]json$/.test(mediaType);
-    const known = json || mediaType === "" || mediaType === "text/plain";
-    if (!known && !notice) {
-        void response.body?.cancel().catch(() => { });
-        return only(html ? "html" : "unusable");
-    }
-    const { bytes, ended } = await readPrefix(response, signal);
-    const text = decode(bytes, ended === "limit");
+    const text = decode(bytes, truncated);
     if (html)
         return only("html", text);
-    if (!known || text === undefined)
+    if (!known) {
+        return only(text !== undefined && looksLikeMarkup(text) ? "html" : "unusable", text);
+    }
+    if (text === undefined)
         return only("unusable", text);
     if (text.trim() === "")
         return only(ended === "end" ? "empty" : "unusable", text);
     if (json || /^\s*[{[]/.test(text)) {
         try {
-            const { details, retryAfterMs } = describeJson(status, JSON.parse(text), mediaType === "application/problem+json");
+            const { details, retryAfterMs } = describeJson(status, JSON.parse(text), mediaType === "application/problem+json", truncated);
             return { details, retryAfterMs, text };
         }
         catch {
@@ -236,7 +235,7 @@ export async function readHttpError(response, signal, notice = false) {
             status,
             body: "text",
             message,
-            ...(ended === "limit" && { truncated: true }),
+            ...(truncated && { truncated: true }),
         },
         retryAfterMs: undefined,
         text,
