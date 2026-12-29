@@ -1,4 +1,5 @@
 import { type Cursor, type Frame } from "./wire.js";
+export type { HttpErrorDetails } from "./decoder.js";
 export type { Cursor, Frame } from "./wire.js";
 export type FetchFramesRequest = {
     url: string | URL;
@@ -8,6 +9,8 @@ export type FetchFramesOptions = {
     request: (cursor: Cursor, signal?: AbortSignal) => FetchFramesRequest | Promise<FetchFramesRequest>;
     fetch?: typeof globalThis.fetch;
     maxBytes?: number;
+    /** Read up to 16 KiB of a refused response and put what it says into `error.http` (default false). */
+    errorDetails?: boolean;
 };
 /**
  * Create a `connect` function for `readResumableFrames` backed by `fetch`.

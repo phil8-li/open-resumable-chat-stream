@@ -6,7 +6,7 @@ Import the adapters from the `/adapters` subpath or the package root. Every adap
 
 ## HTTP Streaming and SSE: `fetchFrames`
 
-`fetchFrames({ request, fetch?, maxBytes? })` returns a `connect` function for `readResumableFrames`.
+`fetchFrames({ request, fetch?, maxBytes?, errorDetails? })` returns a `connect` function for `readResumableFrames`.
 
 ```js
 import { readResumableFrames } from "@phil8-li/open-resumable-chat-stream"
@@ -39,7 +39,36 @@ for await (const { frame, ack } of readResumableFrames(connect, {
 | `409`, `410` | any | Reads up to 4 KiB (stopping at the first complete JSON notice line or after 1 s) for a JSON notice (`requested`, `earliest`, `latest`, optional `reason` and `epoch`), cancels the rest, and throws `ReplayWindowExpiredError`. Falls back to the requested cursor and zeros if the body has no notice. |
 | Other `4xx` | any | Cancels body and throws `ChatProtocolError(..., "REQUEST_REJECTED")` (fatal, never retried). |
 
-Error messages include the HTTP status code and never include the response body or the URL query string.
+Error messages include the HTTP status code and never include the response body or the URL query string. With `errorDetails`, `error.http` has the parts that a person can use.
+
+### Error response bodies: `errorDetails`
+
+By default (`errorDetails: false`), `fetchFrames` cancels refused response bodies immediately without reading them (except the 4 KiB replay notice on `409` / `410`) and leaves `error.http` absent.
+
+With `errorDetails: true`, `fetchFrames` reads up to **16 KiB** (16,384 bytes) within **1 second**, decodes strict UTF-8 (dropping an incomplete trailing character only when cut at the 16 KiB limit), and attaches an `HttpErrorDetails` object to `error.http`. `error.message`, statistics and diagnostics never include body text.
+
+#### Precedence
+
+| Question | Who decides | The body |
+| --- | --- | --- |
+| Retry, reject, or snapshot | **The status, alone.** `408`, `425`, `429`, `5xx` retry. `409`, `410` ask for a snapshot. Other `3xx` and `4xx` reject. | Never. `"retryable": false` in a `503` still retries; `"retryable": true` in a `400` still rejects. A status inside the body is ignored. |
+| How long to wait | 1. A valid `Retry-After` header, even when shorter. 2. The body. | `retry_after_ms`, `retryAfterMs` (ms), `retry_after`, `retryAfter` (seconds), number or numeric text, in the error object first and then at the top. Capped at `2^31 - 1` ms. Only for retryable statuses. |
+| Is it HTML | Both. **Either one is enough to refuse.** `text/html` and `application/xhtml+xml` are not read (`409` and `410` are read for the notice only). | Sniffed in every other case, including inside each JSON field and entity-escaped brackets. HTML never becomes `error.http.message`. |
+| JSON or text | `application/json`, `*+json`, `text/json`: JSON or nothing. `text/plain` and missing type: JSON when it starts with `{` or `[`, else text. | Broken JSON is `"unusable"` and is never shown as text. Stream events (`stream` + `sequence`, NDJSON, `data:` / `event:` lines) and control characters are `"unusable"`. |
+| Any other type | Nothing is shown (event streams, NDJSON, XML, images, binary). | Not read. |
+
+In JSON, fields are checked on `error` (when an object) or `errors[0]` first, then at the top level. For `application/problem+json`, `message` checks `detail`, `title`, `message`; for all other JSON it checks `message`, `detail`, `error_description`, `error` (string), `title`. `code` accepts a finite number or a string up to 256 characters (with `error_description`, string `error` becomes `code`); `type` uses the same limit and ignores `"about:blank"`. Always render `error.http.message` as plain text (for example `textContent`), never as HTML.
+
+```js
+import { fetchFrames, readResumableFrames } from "@phil8-li/open-resumable-chat-stream"
+
+const connect = fetchFrames({ request: () => ({ url: "/api/stream" }), errorDetails: true })
+try {
+  for await (const { ack } of readResumableFrames(connect, { cursor: { stream: "chat-1", afterSequence: 0 }, parse: v => v })) ack()
+} catch (error) {
+  showError(error.http?.message ?? "The server did not answer.") // as text, for example with textContent
+}
+```
 
 ## Web `ReadableStream`: `fromReadableStream`
 

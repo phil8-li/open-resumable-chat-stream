@@ -31,6 +31,7 @@ More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test t
 | --- | --- | --- |
 | [test.mjs](../test.mjs), [test-robustness.mjs](../test-robustness.mjs) | Everything that 0.1.0 promised | Unit tests, cuts at each byte, live HTTP. **Do not edit them:** they prove compatibility. |
 | [test-wire.mjs](../test-wire.mjs) | Scanner, encoder, events, adapters | The new scanner against a frozen copy of the old decoder: every cut of a corpus and 20,000 random changes |
+| [test-http-errors.mjs](../test-http-errors.mjs) | Opt-in HTTP error bodies (`errorDetails`) | Off-by-default parity, header-vs-body precedence, 16 KiB cuts, UTF-8 splits, timeouts, aborts, 1,000-response classification and [examples/http-errors.mjs](../examples/http-errors.mjs) |
 | [test-log.mjs](../test-log.mjs) | Log, parts, `restore`, sender | 50,000 random operations against a plain array |
 | [test-recovery.mjs](../test-recovery.mjs) | Receive rules, readers, retry, `consumeDurable` | Virtual clock for outages. 100 real `SIGKILL` at four points. |
 | [test-two-phase.mjs](../test-two-phase.mjs) | Two-phase effects and bounded replay checks | Failures before and after a write, interrupted transports, snapshots, replay mismatches and callback rejections |

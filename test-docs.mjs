@@ -196,7 +196,10 @@ const SAMPLES = {
        stored(511)
        assert.equal(outbox.size, 1)`],
   ],
-  "docs/TRANSPORTS.md": [[`const log = logOf("chat-1", "r", 1, 2); serveLog(() => log)`, ""]],
+  "docs/TRANSPORTS.md": [
+    [`const log = logOf("chat-1", "r", 1, 2); serveLog(() => log)`, ""],
+    [`globalThis.fetch = async () => Response.json({ error: { message: "Sign in again" } }, { status: 401 }); const shown = [], showError = text => { shown.push(text) }`, `assert.deepEqual(shown, ["Sign in again"])`],
+  ],
   "docs/EVENTS.md": [[`
       const cursor = { stream: "s", afterSequence: 0 }, connect = connectTo(logOf("s", "r", { type: "text.delta", id: "1", text: "a" }, { type: "own" }))`, ""]],
   "docs/TROUBLESHOOTING.md": [[`
@@ -294,7 +297,7 @@ test("docs: every public name and every error code is described", () => {
   const publicTypes = { wire: ["Cursor", "Frame", "StreamEnd"], protocol: ["Priority", "Retry", "StreamNotice", "StreamRequest"] }
   for (const file of readdirSync(join(root, "src"))) {
     const name = file.slice(0, -3)
-    if (["scanner", "lane", "parts", "index"].includes(name)) continue
+    if (["scanner", "lane", "parts", "http-error", "index"].includes(name)) continue
     if (publicTypes[name]) for (const type of publicTypes[name]) declared.add(type)
     else for (const [, type] of read(`src/${file}`).matchAll(/^export type (\w+)/gm)) declared.add(type)
   }
@@ -339,7 +342,7 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
       stream: "", epoch: "a b", after: -1, maxFrames: 0, maxBytes: 0, maxFrameBytes: 100, maxValueBytes: 0,
     }],
     createFairSender: [{ resolve: hook }, lib.createFairSender, { resolve: undefined, onCancel: 1, maxStreams: 0, pageBytes: 0, heartbeatMs: -1, closeWhenDone: 1 }],
-    fetchFrames: [{ request: hook }, lib.fetchFrames, { request: undefined, fetch: 1, maxBytes: 0 }],
+    fetchFrames: [{ request: hook }, lib.fetchFrames, { request: undefined, fetch: 1, maxBytes: 0, errorDetails: 1 }],
     fromMessages: [{}, o => lib.fromMessages(new EventTarget(), o), { maxBufferedBytes: 0 }],
     fromSse: [{}, o => lib.fromSse([], o), { maxBytes: 0 }],
   }

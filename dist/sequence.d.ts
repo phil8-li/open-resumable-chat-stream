@@ -1,6 +1,6 @@
-import { ChatProtocolError, type ChatErrorCode } from "./decoder.js";
+import { ChatProtocolError, type ChatErrorCode, type HttpErrorDetails } from "./decoder.js";
 import type { Frame } from "./wire.js";
-export type { ChatErrorCode } from "./decoder.js";
+export type { ChatErrorCode, HttpErrorDetails } from "./decoder.js";
 export type { Frame } from "./wire.js";
 export type SequenceState = {
     lastSequence: number;
@@ -39,6 +39,7 @@ export type StreamInterruptedCode = "CONNECT_TIMEOUT" | "HTTP_STATUS" | "IDLE_TI
 export declare class StreamInterruptedError extends Error {
     readonly code: StreamInterruptedCode;
     readonly retryAfterMs?: number | undefined;
+    readonly http?: HttpErrorDetails;
     constructor(message: string, code: StreamInterruptedCode, retryAfterMs?: number | undefined);
 }
 export type StreamErrorKind = "recoverable" | "resync_required" | "protocol" | "aborted";

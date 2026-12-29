@@ -42,6 +42,8 @@ Every buffer has a limit, and every limit has an answer. Nothing is dropped with
 | **Adapters** | | | |
 | Messages that wait in `fromMessages` | `maxBufferedBytes` | 8 MiB | closes the port, `STREAM_INCOMPLETE` |
 | One SSE event | `maxBytes` | 8 MiB | `FRAME_BYTE_LIMIT` |
+| Body of a refused response, with `errorDetails` | `errorDetails` | 16 KiB | cut, `truncated` |
+| Time to read a refused response body | `errorDetails` | 1 s | uses only complete JSON |
 
 Every timer waits at most 2^31 - 1 ms (24.8 days), because a longer one fires at once.
 
@@ -65,7 +67,7 @@ Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are throw
 | `STREAM_INCOMPLETE` | The input ended before the stream did, or in the middle of an event | The server does not call `log.end()`, or it answers 204. Or a proxy closes long responses. |
 | `IDLE_TIMEOUT` | No byte for `idleTimeoutMs` | The server sends no heartbeat, or a proxy holds it back. |
 | `CONNECT_TIMEOUT` | `connect` or one `send` took too long | The server does not send its headers at once. Call `flushHeaders()`. |
-| `HTTP_STATUS` | 408, 425, 429, 5xx, or an HTML page | Look at the server. `retryAfterMs` has its `Retry-After`. |
+| `HTTP_STATUS` | 408, 425, 429, 5xx, or an HTML page | Look at the server. `retryAfterMs` has its `Retry-After` (or a body retry hint with `errorDetails`). With `errorDetails`, `error.http` has safe server details. |
 
 ### Codes of `ChatProtocolError`
 
@@ -74,7 +76,7 @@ Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are throw
 | `REPLAY_CONFLICT` | A repeated position carries a different `eventId` (or a different `epoch` when calling `createReplayCheck` directly or reusing it across runs without `reset()`; in a reader, normal epoch changes raise `REPLAY_WINDOW_EXPIRED` first) | Stops the reader before `shouldReconnect` (never retried). A conflict never sets `end`, even if `onReplayMismatch` returns `"continue"`. Check the history, or resync and reset on a new run. |
 | `REPLAY_UNVERIFIED` | A repeat cannot be compared: evicted from the window, after a restart with an empty window, or a repeated value in parts | Stops the reader before `shouldReconnect` (never retried). Restarting exactly at the end of a finished stream with an empty window triggers this on the repeated final frame; return `"continue"` from `onReplayMismatch` (for `outcome: "evicted"` and `dropped: true`) to accept that `end` marker, or load a snapshot. Unacknowledged redeliveries (`dropped: false`) always stop even when returning `"continue"`. |
 | `REPLAY_WINDOW_EXPIRED` | The history after the cursor is gone. `reason`: `evicted`, `ahead` or `epoch` | Snapshot. If `evicted` is frequent, keep more in the log. |
-| `REQUEST_REJECTED` | The server refused: a 4xx, or a `refused` notice | Sign in again, or tell the user. A retry does not help. |
+| `REQUEST_REJECTED` | The server refused: a 4xx, or a `refused` notice | Sign in again, or tell the user (with `errorDetails`, `error.http` has safe server details). A retry does not help. |
 | `SEQUENCE_GAP` | An event is missing (`IncompleteChatStreamError`) | The sender skipped one. Load a snapshot, and repair the sender. |
 | `STREAM_ENDED` | An event after the last one | Append nothing after `end()`. A new run needs a new `epoch`. |
 | `WRONG_STREAM` | A line or a cursor of another stream | Repair the route on the server. Use a session for a shared connection. |

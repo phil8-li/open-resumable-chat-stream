@@ -99,6 +99,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | `replay.ts` | The log | `/replay` |
 | `sender.ts` | The fair sender, `parseStreamRequest` | `/sender` |
 | `adapters.ts` | Transports to and from NDJSON bytes | `/adapters` |
+| `http-error.ts` | Bounded error-body reading and markup refusal for `fetchFrames` | internal |
 | `events.ts` | Optional event types. It imports nothing. | `/events` |
 | `transport.ts` | The fault fixture for tests | `/transport` |
 
@@ -114,6 +115,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | Flow control says "you may send up to sequence N" | A lost, late or repeated message does no harm. A count of credits breaks after one lost message. |
 | A stream without room parks and opens again | To block everything stops 99 other tasks. To drop events loses data. |
 | Event types live in `data` | A reader of 0.1.0 removes unknown fields of the envelope. |
+| Refused HTTP bodies stay off by default and separate from `error.message` | Reading an error body costs extra work and risks leaking markup or payload into logs. Opt-in `errorDetails` caps reads at 16 KiB and 1 s, puts safe fields on `error.http`, and leaves `error.message`, stats and diagnostics unchanged. |
 | State and cursor are one write | Two writes lose or repeat an event when the process dies between them. |
 | Two-phase acceptance is a wrapper above the reader | Transport breaks and external-effect outcomes need different policies. Separating `validate -> apply -> ack()` lets hosts persist `PendingEvent` and reconcile `unknown` outcomes without retrying consumer errors or changing 0.1.0 defaults. |
 | Replay verification is opt-in, bounded and reader-only | Comparing repeats requires bounded memory and a host-defined `eventId`. Keeping `createReplayCheck` opt-in preserves default overhead, and distinguishing `"evicted"` from `"duplicate"` avoids claiming equality after eviction or restart. |
