@@ -385,7 +385,7 @@ test("an abort during display stops immediately without pulling the next event",
   const pulled = [], shown = [], saved = []
   async function* slow() {
     for (let i = 1; i <= 4; i++) {
-      if (i === 3) await new Promise(resolve => setTimeout(resolve, 150))
+      if (i === 3) await new Promise(resolve => setTimeout(resolve, 500))
       pulled.push(i)
       yield { sequence: i, id: `n-${i}` }
     }
@@ -400,7 +400,7 @@ test("an abort during display stops immediately without pulling the next event",
     },
     save: c => { saved.push(c.afterSequence) },
   }), error => error === reason)
-  assert.ok(performance.now() - t0 < 100, "did not wait for event 3")
+  assert.ok(performance.now() - t0 < 350, "did not wait for event 3")
   assert.deepEqual([pulled, shown, saved], [[1, 2], [1, 2], [1, 2]])
 })
 

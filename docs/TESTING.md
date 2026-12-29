@@ -53,7 +53,7 @@ A test name that begins with a letter and a number, for example `R04`, belongs t
 | Budget | Limit | Check |
 | --- | --- | --- |
 | Runtime dependencies | 0 | `test-pack.sh` |
-| `dist/`, each file with gzip | 120,431 bytes (116,923 measured with display-confirmed advancement, opt-in HTTP error details and durable log recovery, plus 3 %) | `test-pack.sh` |
+| `dist/`, each file with gzip | 120,431 bytes (116,923 measured on Node 22/24 and 117,341 on Node 26 with display-confirmed advancement, opt-in HTTP error details and durable log recovery, plus 3 %) | `test-pack.sh` |
 | Bytes in front of a ready chat event, next to a 5.8 MB value | 65,536 | `test-log.mjs` |
 | Memory of an acknowledged event after a small collection | 100 bytes | `test-mux.mjs` |
 | Memory that an adapter keeps for each chunk that it gave away | 100 bytes | `test-wire.mjs` |

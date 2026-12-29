@@ -207,7 +207,7 @@ export async function runNodeConsumerExample() {
     try {
       for await (const { ack } of protocolStream) {
         protocolDelivered++
-        ack()
+        ack() // frees the in-memory queue slot only; persist state and cursor before ack()
       }
       assert.fail("Expected fatal protocol error")
     } catch (error) {

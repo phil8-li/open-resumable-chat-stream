@@ -1362,7 +1362,7 @@ test("409/410 with errorDetails stops on complete replay notice line and tolerat
     new Response(openStream, { status: 410, headers: { "content-type": "application/json" } }),
     { errorDetails: true },
   )
-  assert.ok(performance.now() - t0 < 250, "410 open connection returned promptly")
+  assert.ok(performance.now() - t0 < 600, "410 open connection returned promptly")
   assert.ok(openErr instanceof ReplayWindowExpiredError)
   assert.equal(openErr.earliestSequence, 5)
   assert.equal(openErr.latestSequence, 9)

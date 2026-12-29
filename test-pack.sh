@@ -30,7 +30,7 @@ if (actual !== expected) throw Error(`The quick start of the README printed:\n${
 console.log('the quick start of README.md prints what it says')
 JS
 
-# Size guard: 116,923 bytes with display-confirmed advancement, opt-in HTTP error details and durable log recovery, plus 3 %.
+# Size guard: 116,923 bytes on Node 22/24 (117,341 on Node 26) with display-confirmed advancement, opt-in HTTP error details and durable log recovery, plus 3 %.
 # Raise it only together with the reason.
 node - <<'JS'
 const { readFileSync, readdirSync } = require('node:fs')
