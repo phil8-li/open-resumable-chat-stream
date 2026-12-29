@@ -57,8 +57,16 @@ export async function openDurableLog(options) {
         throw new ChatProtocolError("This runtime cannot make an epoch. Pass epoch.", "INVALID_OPTIONS");
     let cursor = { ...input.cursor(), epoch };
     const limits = { ...bufferOptions, epoch };
-    const log = createReplayBuffer(lines.byteLength > 0 ? limits : { ...limits, after: cursor });
+    let log = createReplayBuffer(limits);
     const { frames: restoredFrames } = log.restore(lines);
+    if (restoredFrames === 0 && cursor.afterSequence > 0) {
+        log = createReplayBuffer({ ...limits, after: cursor });
+    }
+    else if (restoredFrames > 0 && log.latestCursor().cursor === undefined && cursor.cursor !== undefined) {
+        const startAfter = Math.max(0, log.latestCursor().afterSequence - restoredFrames);
+        log = createReplayBuffer({ ...limits, after: { stream, afterSequence: startAfter, epoch, cursor: cursor.cursor } });
+        log.restore(lines);
+    }
     if (log.latestCursor().afterSequence !== cursor.afterSequence || (stored?.end !== undefined && log.ended === undefined)) {
         throw new IncompleteChatStreamError("The stored lines end before the stored state");
     }
@@ -178,7 +186,7 @@ export async function openDurableLog(options) {
         if (log.ended !== undefined)
             throw new ChatProtocolError("The log has ended", "STREAM_ENDED");
         if (applying)
-            throw new ChatProtocolError("Reentrant append from apply is not allowed");
+            throw new ChatProtocolError("Reentrant append from apply is not allowed", "INVALID_CALLBACK");
         const before = staged.latestCursor();
         const { encoded, frame } = end === undefined ? staged.append(data, position) : staged.end(data, end, position);
         let state, copy;

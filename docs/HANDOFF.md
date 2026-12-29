@@ -22,6 +22,9 @@ For the person or the agent that takes over. Read [ARCHITECTURE.md](ARCHITECTURE
 | A stream that stops | `stats(stream)`, then the states in `src/multiplexer.ts` | the window in `src/sender.ts` |
 | Priority and fairness | `take()` in `src/sender.ts` | |
 | A lost history | `checkGap` and `restore` in `src/replay.ts` | |
+| Display-confirmed advancement | `src/display.ts` | `test-display.mjs` |
+| Automatic server restart recovery | `src/recovery.ts` | `test-auto-recovery.mjs` |
+| Refused HTTP error bodies | `src/http-error.ts` | `fetchFrames` in `src/adapters.ts`, `test-http-errors.mjs` |
 
 A bug in a random test prints its seed. Run it again with that seed.
 

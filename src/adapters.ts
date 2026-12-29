@@ -115,7 +115,7 @@ function isNonNegSafeInt(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
 }
 
-function parseRetryAfterMs(header: string | null): number | undefined {
+function parseRetryAfterMs(header: string | null, strict = false): number | undefined {
   if (!header) return undefined
   const trimmed = header.trim()
   if (trimmed.length === 0) return undefined
@@ -124,8 +124,8 @@ function parseRetryAfterMs(header: string | null): number | undefined {
     if (!Number.isFinite(seconds)) return MAX_RETRY_AFTER_MS
     return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000)
   }
-  // Every RFC 9110 HTTP-date contains alphabetic day/month names; reject numeric-only forms like "-1".
-  if (!/[a-z]/i.test(trimmed)) return undefined
+  // Every RFC 9110 HTTP-date contains alphabetic day/month names; reject numeric-only forms like "-1" when strict.
+  if (strict && !/[a-z]/i.test(trimmed)) return undefined
   const timestamp = Date.parse(trimmed)
   if (Number.isNaN(timestamp)) return undefined
   return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, timestamp - Date.now()))
@@ -363,7 +363,7 @@ export function fetchFrames(
       const contentType = response.headers.get("content-type") ?? ""
       const mediaType = contentType.split(";")[0].trim().toLowerCase()
       if (mediaType === "text/html") {
-        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"))
+        const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), errorDetails)
         let htmlDetails: HttpErrorBody | undefined
         if (errorDetails) {
           try {
@@ -466,7 +466,7 @@ export function fetchFrames(
     }
 
     if (status === 408 || status === 425 || status === 429 || (status >= 500 && status < 600)) {
-      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after")) ?? http?.retryAfterMs
+      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), errorDetails) ?? http?.retryAfterMs
       if (http === undefined) await cancelBody(response)
       cleanup()
       throw withHttp(

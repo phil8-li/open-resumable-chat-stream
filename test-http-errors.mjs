@@ -1274,3 +1274,111 @@ test("examples/http-errors.mjs runs cleanly as a child process", async () => {
   assert.match(stdout, /400/)
   assert.match(stdout, /html/i)
 })
+
+test("errorDetails off keeps exact baseline Retry-After parsing for numeric-only non-integer headers", async () => {
+  for (const [header, expectZero] of [["-1", true], ["-5", true], ["5.5", true], ["2030-01-01", false]]) {
+    for (const status of [429, 503]) {
+      const errOff = await callFetch(new Response("busy", { status, headers: { "retry-after": header } }))
+      assert.equal(errOff.http, undefined)
+      if (expectZero) {
+        assert.equal(errOff.retryAfterMs, 0, `off ${status} Retry-After: ${header}`)
+      } else {
+        assert.ok(typeof errOff.retryAfterMs === "number" && errOff.retryAfterMs > 0, `off ${status} Retry-After: ${header}`)
+      }
+      const errOn = await callFetch(
+        new Response(JSON.stringify({ retry_after: 7, message: "slow down" }), {
+          status,
+          headers: { "content-type": "application/json", "retry-after": header },
+        }),
+        { errorDetails: true },
+      )
+      assert.equal(errOn.retryAfterMs, 7000, `on ${status} Retry-After: ${header} falls back to body`)
+    }
+  }
+})
+
+test("markup fragments anywhere in text or JSON fields are never surfaced as error.http.message", async () => {
+  const htmlFragments = [
+    "503 Service Unavailable\n<p>The server is busy",
+    "<strong>503 Service Unavailable",
+    'Error <a href="https://e.test/login">sign in',
+    "<input autofocus onfocus=alert(1)>",
+    "<details open ontoggle=alert(1)>",
+    "Oops <img src=x onerror=alert(1)",
+    "<button>Retry",
+    "<em>Temporarily unavailable",
+    "<blockquote>Proxy notice",
+    "<dl><dt>Error",
+    "<select><option>503",
+    "<video src=x>",
+    "<object data=x>",
+    "<embed src=x>",
+    "<frameset>",
+  ]
+  for (const fragment of htmlFragments) {
+    const textErr = await callFetch(new Response(fragment, { status: 503, headers: { "content-type": "text/plain" } }), { errorDetails: true })
+    assert.equal(textErr.http?.body, "html", `text/plain: ${fragment}`)
+    assert.equal(textErr.http?.message, undefined, `text/plain message: ${fragment}`)
+    const jsonErr = await callFetch(
+      new Response(JSON.stringify({ error: { message: fragment } }), { status: 503, headers: { "content-type": "application/json" } }),
+      { errorDetails: true },
+    )
+    assert.equal(jsonErr.http?.message, undefined, `json message: ${fragment}`)
+  }
+  for (const safe of ["value must be < 10", "Missing <id> in List<string>", "a<b and b>c"]) {
+    const okErr = await callFetch(new Response(safe, { status: 400, headers: { "content-type": "text/plain" } }), { errorDetails: true })
+    assert.equal(okErr.http?.body, "text", `safe text: ${safe}`)
+    assert.equal(okErr.http?.message, safe, `safe message: ${safe}`)
+  }
+})
+
+test("stream payloads after line 1, with leading spaces, or nested in JSON error are unusable", async () => {
+  const cases = [
+    new Response('noise\n{"stream":"s","sequence":2,"data":"SECRET"}', { status: 503, headers: { "content-type": "text/plain" } }),
+    new Response("  data: SECRET", { status: 503, headers: { "content-type": "text/plain" } }),
+    new Response(JSON.stringify({ error: { stream: "s", sequence: 2, data: "SECRET" } }), {
+      status: 503,
+      headers: { "content-type": "application/json" },
+    }),
+  ]
+  for (const resp of cases) {
+    const err = await callFetch(resp, { errorDetails: true })
+    assert.equal(err.http?.body, "unusable")
+    assert.equal(err.http?.message, undefined)
+  }
+})
+
+test("409/410 with errorDetails stops on complete replay notice line and tolerates trailing bad UTF-8", async () => {
+  const notice = '{"requested":10,"earliest":5,"latest":9,"reason":"evicted"}\n'
+  const enc = new TextEncoder()
+  const openStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(enc.encode(notice))
+      // Keep stream open to prove we do not stall for 1000 ms.
+    },
+  })
+  const t0 = performance.now()
+  const openErr = await callFetch(
+    new Response(openStream, { status: 410, headers: { "content-type": "application/json" } }),
+    { errorDetails: true },
+  )
+  assert.ok(performance.now() - t0 < 250, "410 open connection returned promptly")
+  assert.ok(openErr instanceof ReplayWindowExpiredError)
+  assert.equal(openErr.earliestSequence, 5)
+  assert.equal(openErr.latestSequence, 9)
+  assert.equal(openErr.reason, "evicted")
+
+  const noticeBytes = enc.encode(notice)
+  const trailingBad = new Uint8Array(noticeBytes.byteLength + 2)
+  trailingBad.set(noticeBytes, 0)
+  trailingBad[noticeBytes.byteLength] = 0xff
+  trailingBad[noticeBytes.byteLength + 1] = 0xfe
+  const badErr = await callFetch(
+    new Response(trailingBad, { status: 409, headers: { "content-type": "application/json" } }),
+    { errorDetails: true },
+  )
+  assert.ok(badErr instanceof ReplayWindowExpiredError)
+  assert.equal(badErr.earliestSequence, 5)
+  assert.equal(badErr.latestSequence, 9)
+  assert.equal(badErr.reason, "evicted")
+})

@@ -12,9 +12,9 @@ Open-source (MIT) dependency-free TypeScript library v0.2.1 (@phil8-li/open-resu
 
 ## Facts
 
-- **Runtime dependencies**: 0. The packed archive has 41 files and 99 kB.
-- **Tests**: 337, on Node.js 22, 24 and 26
-- **Entry points**: 11, with 42 runtime names
+- **Runtime dependencies**: 0. The packed archive has 45 files and 108 kB.
+- **Tests**: 372, on Node.js 22, 24 and 26
+- **Entry points**: 11, with 43 runtime names
 - **Measured** (development machine, Apple M5 Pro, Node.js 24.24, under load from other work; 0.1.0 (4d01e6e) against 0.2.0 (e3b549d)):
   - Isolation: 100 % of the events of 98 working streams arrive while one consumer is stopped, and the stopped stream loses 0 of 1,000. A chat event that is ready waits for at most 41,749 bytes behind a 5.8 MB result (node bench-isolation.mjs)
   - Multiplexer: 0.68 of the CPU time of 0.1.0 for short text and 0.80 to 0.85 for objects, 100 streams
@@ -36,7 +36,7 @@ Open-source (MIT) dependency-free TypeScript library v0.2.1 (@phil8-li/open-resu
 ## Entry points
 
 - `@phil8-li/open-resumable-chat-stream` — Readers, retry policy and encoders (encode, encodeBatch, reader, readFrames, readResumableFrames, createRetry, longRunning, and everything below)
-- `@phil8-li/open-resumable-chat-stream/durable` — Follows one stream and stores your state and its cursor in one write (consumeDurable, consumeDisplayed, consumeTwoPhase, settlePending)
+- `@phil8-li/open-resumable-chat-stream/durable` — Follows one stream with durable or display-confirmed checkpoints, and keeps a server log that survives restarts (consumeDurable, consumeDisplayed, consumeTwoPhase, openDurableLog, settlePending)
 - `@phil8-li/open-resumable-chat-stream/session` — Many streams over one connection that repairs itself, one async iterator for each (createStreamSession)
 - `@phil8-li/open-resumable-chat-stream/multiplexer` — The synchronous core of a session, for hosts that own the connection (createStreamMultiplexer, DEFAULT_MAX_STREAMS, DEFAULT_MAX_QUEUED_FRAMES_PER_STREAM, DEFAULT_MAX_QUEUED_BYTES)
 - `@phil8-li/open-resumable-chat-stream/replay` — The bounded log of one stream, with run identity, end, pages, parts and restore (createReplayBuffer, DEFAULT_REPLAY_MAX_FRAMES)

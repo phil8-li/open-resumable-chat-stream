@@ -11,8 +11,41 @@ export function withHttp(error, details) {
 function isFields(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
+const REPLAY_NOTICE_KEYS = [
+    "requested",
+    "requestedAfterSequence",
+    "earliest",
+    "earliestSequence",
+    "latest",
+    "latestSequence",
+    "reason",
+];
+function joinBytes(chunks, total) {
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return bytes;
+}
+function isCompleteReplayNoticeLine(bytes) {
+    const decoded = decode(bytes, false);
+    if (decoded === undefined)
+        return false;
+    const trimmed = decoded.replace(/^\uFEFF/, "").trimStart();
+    if (!trimmed.startsWith("{"))
+        return false;
+    try {
+        const parsed = JSON.parse(trimmed);
+        return isFields(parsed) && REPLAY_NOTICE_KEYS.some((key) => key in parsed);
+    }
+    catch {
+        return false;
+    }
+}
 /** "end": the whole body. "limit": cut at the limit. "broken": the connection or the time ended first. */
-async function readPrefix(response, signal) {
+async function readPrefix(response, signal, stopAtNotice = false) {
     if (signal?.aborted) {
         void response.body?.cancel().catch(() => { });
         signal.throwIfAborted();
@@ -20,6 +53,8 @@ async function readPrefix(response, signal) {
     const chunks = [];
     let size = 0;
     let ended = "broken";
+    let streamDone = false;
+    let checkedFirstLine = false;
     if (response.body === null)
         return { bytes: new Uint8Array(0), ended: "end" };
     const reader = response.body.getReader();
@@ -37,6 +72,7 @@ async function readPrefix(response, signal) {
             if (step === undefined)
                 break;
             if (step.done) {
+                streamDone = true;
                 ended = "end";
                 break;
             }
@@ -45,6 +81,21 @@ async function readPrefix(response, signal) {
             const room = BODY_LIMIT_BYTES - size;
             if (len > 0 && room > 0) {
                 const kept = new Uint8Array(value.subarray(0, room));
+                if (stopAtNotice && !checkedFirstLine) {
+                    const lf = kept.indexOf(10);
+                    if (lf >= 0) {
+                        checkedFirstLine = true;
+                        const beforeLf = kept.subarray(0, lf);
+                        const candidate = joinBytes(beforeLf.byteLength > 0 ? [...chunks, beforeLf] : chunks, size + lf);
+                        if (isCompleteReplayNoticeLine(candidate)) {
+                            chunks.length = 0;
+                            chunks.push(candidate);
+                            size = candidate.byteLength;
+                            ended = "end";
+                            break;
+                        }
+                    }
+                }
                 chunks.push(kept);
                 size += kept.byteLength;
             }
@@ -61,7 +112,7 @@ async function readPrefix(response, signal) {
         clearTimeout(timer);
         signal?.removeEventListener("abort", stop);
         // Not awaited: a dead peer may never answer a close.
-        if (ended !== "end") {
+        if (!streamDone) {
             void reader.cancel().catch(() => { });
         }
         else {
@@ -74,13 +125,7 @@ async function readPrefix(response, signal) {
         }
     }
     signal?.throwIfAborted();
-    const bytes = new Uint8Array(size);
-    let offset = 0;
-    for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-    }
-    return { bytes, ended };
+    return { bytes: joinBytes(chunks, size), ended };
 }
 /** Strict UTF-8. Only a body that was cut at the limit may end inside a character, which is then left out. */
 function decode(bytes, cut) {
@@ -91,16 +136,42 @@ function decode(bytes, cut) {
         return undefined;
     }
 }
+/** Known HTML/SVG/MathML element names matched as open tags anywhere in text (closed or cut). */
+const HTML_TAG_ANYWHERE = /<(?:html|head|body|title|link|meta|style|script|noscript|template|slot|header|footer|nav|main|section|article|aside|h[1-6]|hgroup|address|search|div|pre|blockquote|ol|ul|menu|li|dl|dt|dd|figure|figcaption|span|strong|em|small|abbr|cite|dfn|kbd|samp|sub|sup|mark|bdi|bdo|wbr|ruby|rt|rp|ins|del|img|picture|iframe|embed|object|video|audio|canvas|svg|math|table|caption|colgroup|col|tbody|thead|tfoot|tr|td|th|form|fieldset|legend|label|input|button|select|datalist|optgroup|option|textarea|output|progress|meter|details|summary|dialog|center|font|frameset|frame|noframes|applet|marquee|blink|strike|big|tt|xmp|plaintext)(?=[\s>/]|$)/i;
+/** Short HTML tag names that require `>` or an attribute (`name=`) to avoid prose false positives like `a<b`. */
+const HTML_SHORT_TAG = /<(?:a|b|i|u|s|p|q|br|hr|base)(?:\s*\/?>|\s+[a-z][a-z0-9:-]*\s*=)/i;
+/** Common placeholder-like HTML element names matched when carrying an attribute (`name=`). */
+const HTML_ATTR_TAG = /<(?:code|data|map|var|time|source|track|area|param)\s+[a-z][a-z0-9:-]*\s*=/i;
 /** Errs on the side of "yes": a lost message is better than a page of markup in an interface. */
 export function looksLikeMarkup(text) {
     const plain = text
         .replace(/&(?:lt|#0*60|#x0*3c);?/gi, "<")
         .replace(/&(?:gt|#0*62|#x0*3e);?/gi, ">")
         .trimStart();
-    return (/<!doctype|<!--|<!\[cdata|<\?xml|<\/?(?:html|head|body)(?=[\s>/]|$)/i.test(plain) ||
+    return (/<!doctype|<!--|<!\[cdata|<\?xml/i.test(plain) ||
         /<\/[a-z][a-z0-9:-]*\s*>/i.test(plain) ||
-        /<(?:br|hr|center|div|style|script|iframe|svg|img|meta|link|base|form|table)(?:\s[^<>]*)?\/?>/i.test(plain) ||
-        /^<(?:a|b|p|i|u|h[1-6]|ul|ol|li|span|font|title|pre|main|section|article|header|footer|nav|div|noscript|svg|form|table|iframe|img|meta|link|script|style)(?=[\s>/]|$)/i.test(plain));
+        HTML_TAG_ANYWHERE.test(plain) ||
+        HTML_SHORT_TAG.test(plain) ||
+        HTML_ATTR_TAG.test(plain));
+}
+function hasStreamPayloadLine(text) {
+    for (const raw of text.split(/\r?\n/)) {
+        const line = raw.trimStart();
+        if (/^(?:data|event):/.test(line))
+            return true;
+        if (line.startsWith("{")) {
+            try {
+                const parsed = JSON.parse(line);
+                if (isFields(parsed) && "sequence" in parsed && "stream" in parsed)
+                    return true;
+            }
+            catch {
+                if (/"stream"\s*:/.test(line) && /"sequence"\s*:/.test(line))
+                    return true;
+            }
+        }
+    }
+    return false;
 }
 /** Non-whitespace C0/C1/DEL control characters (excluding NUL, which rejects the string). */
 const STRIP_CONTROL = /[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
@@ -152,6 +223,9 @@ function describeJson(status, value, problem, truncated) {
         return { details: { status, body: "unusable", ...mark } };
     const first = Array.isArray(value.errors) ? value.errors[0] : undefined;
     const inner = isFields(value.error) ? value.error : isFields(first) ? first : undefined;
+    if (inner !== undefined && "sequence" in inner && "stream" in inner) {
+        return { details: { status, body: "unusable", ...mark } };
+    }
     const fields = inner === undefined ? [value] : [inner, value];
     const message = firstText(fields, problem ? ["detail", "title", "message"] : ["message", "detail", "error_description", "error", "title"]);
     const code = fields
@@ -197,7 +271,7 @@ export async function readHttpError(response, signal, notice = false) {
         void response.body?.cancel().catch(() => { });
         return { details: { status, body: "unusable" }, retryAfterMs: undefined, text: undefined };
     }
-    const { bytes, ended } = await readPrefix(response, signal);
+    const { bytes, ended } = await readPrefix(response, signal, notice);
     const truncated = ended === "limit";
     const only = (body, text) => ({
         details: { status, body, ...(truncated && { truncated: true }) },
@@ -227,7 +301,7 @@ export async function readHttpError(response, signal, notice = false) {
         return only("html", text);
     const message = textOf(text);
     // Lines of an event stream, bytes that are no text, or a text whose end never came.
-    if (message === undefined || ended === "broken" || /^(?:data|event):/m.test(text)) {
+    if (message === undefined || ended === "broken" || hasStreamPayloadLine(text)) {
         return only("unusable", text);
     }
     return {

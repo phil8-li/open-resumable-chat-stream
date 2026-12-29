@@ -92,7 +92,7 @@ function isByteChunk(value) {
 function isNonNegSafeInt(value) {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
-function parseRetryAfterMs(header) {
+function parseRetryAfterMs(header, strict = false) {
     if (!header)
         return undefined;
     const trimmed = header.trim();
@@ -104,8 +104,8 @@ function parseRetryAfterMs(header) {
             return MAX_RETRY_AFTER_MS;
         return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000);
     }
-    // Every RFC 9110 HTTP-date contains alphabetic day/month names; reject numeric-only forms like "-1".
-    if (!/[a-z]/i.test(trimmed))
+    // Every RFC 9110 HTTP-date contains alphabetic day/month names; reject numeric-only forms like "-1" when strict.
+    if (strict && !/[a-z]/i.test(trimmed))
         return undefined;
     const timestamp = Date.parse(trimmed);
     if (Number.isNaN(timestamp))
@@ -329,7 +329,7 @@ export function fetchFrames(options) {
             const contentType = response.headers.get("content-type") ?? "";
             const mediaType = contentType.split(";")[0].trim().toLowerCase();
             if (mediaType === "text/html") {
-                const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+                const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), errorDetails);
                 let htmlDetails;
                 if (errorDetails) {
                     try {
@@ -426,7 +426,7 @@ export function fetchFrames(options) {
             }), http?.details);
         }
         if (status === 408 || status === 425 || status === 429 || (status >= 500 && status < 600)) {
-            const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after")) ?? http?.retryAfterMs;
+            const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"), errorDetails) ?? http?.retryAfterMs;
             if (http === undefined)
                 await cancelBody(response);
             cleanup();

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedDate": "2026-12-29",
+  "updatedDate": "2026-12-30",
   "name": "Open Resumable Chat Stream",
   "packageName": "@phil8-li/open-resumable-chat-stream",
   "siteName": "Open Resumable Chat Stream",
@@ -43,11 +43,11 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 337,
+    "tests": 372,
     "entryPoints": 11,
-    "runtimeExports": 42,
-    "packedFiles": 41,
-    "packedSizeKb": 99,
+    "runtimeExports": 43,
+    "packedFiles": 45,
+    "packedSizeKb": 108,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,
@@ -69,8 +69,8 @@
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/durable",
-      "exports": "consumeDurable, consumeDisplayed, consumeTwoPhase, settlePending",
-      "role": "Follows one stream and stores your state and its cursor in one write"
+      "exports": "consumeDurable, consumeDisplayed, consumeTwoPhase, openDurableLog, settlePending",
+      "role": "Follows one stream with durable or display-confirmed checkpoints, and keeps a server log that survives restarts"
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/session",

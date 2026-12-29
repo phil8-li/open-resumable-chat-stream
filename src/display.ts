@@ -111,14 +111,23 @@ export async function consumeDisplayed(source: DisplaySource<any>, options: Disp
       const events = open === undefined ? source : await open({ ...last }, signal)
       if (!isIterable(events)) throw new ChatProtocolError("Expected source to return an iterable", "INVALID_OPTIONS")
       const from = events.committed?.()
-      // A reader that starts too early would show old events again and move the saved position back.
-      if (from !== undefined && from.afterSequence < last.afterSequence && from.epoch === last.epoch) throw notAtCursor()
+      // A reader that starts on another stream, too early, or on another run would show wrong or old events.
+      if (from !== undefined) {
+        if (from.stream !== last.stream) throw new ChatProtocolError("Wrong stream", "WRONG_STREAM")
+        if (from.afterSequence < last.afterSequence || (last.epoch !== undefined && from.epoch !== last.epoch)) {
+          throw notAtCursor()
+        }
+      }
       for await (const item of events) {
         signal?.throwIfAborted()
         const delivery = isDelivery(item) ? item : undefined
         let next: Cursor
         if (delivery) {
-          last = events.committed?.() ?? last // a snapshot moves a reader between two events
+          const synced = events.committed?.() // a snapshot moves a reader between two events
+          if (synced !== undefined) {
+            if (synced.stream !== last.stream) throw new ChatProtocolError("Wrong stream", "WRONG_STREAM")
+            last = synced
+          }
           next = deliveredCursor(delivery, last)
         } else {
           const { stream, sequence, cursor, epoch, end: mark } = (item ?? {}) as Partial<RawFrame>
@@ -148,8 +157,9 @@ export async function consumeDisplayed(source: DisplaySource<any>, options: Disp
           break
         }
         last = next
-        end = delivery ? delivery.frame.end : lane.end
-        if (lane.end !== undefined) break
+        end = delivery ? (isStreamEnd(delivery.frame.end) ? delivery.frame.end : undefined) : lane.end
+        if (end !== undefined) break
+        signal?.throwIfAborted()
       }
       if (failure === undefined) {
         // Read now, not before: a source that starts at its end learns it without an event.

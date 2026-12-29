@@ -15,7 +15,7 @@ npm run test:integration
 | --- | --- | --- |
 | `npm run test:smoke` | `test.mjs` alone: decoder, readers, log, multiplexer as in 0.1.0 | 5 to 60 s |
 | `npm test`, `npm run test:regression` | builds, then every `test*.mjs` | 2 to 4 min |
-| `npm run test:integration` | six examples, then the packed archive in an empty project: strict types, every entry point, size limit, and the quick start of the README | 30 s to 4 min |
+| `npm run test:integration` | nine examples, then the packed archive in an empty project: strict types, every entry point, size limit, and the quick start of the README | 30 s to 4 min |
 | `npm run test:compatibility` | wire lines and cursors of 0.1.0 | 5 to 60 s |
 | `npm run test:performance` | `bench.mjs` and `bench-isolation.mjs`. It prints numbers and has no limit. | 10 to 40 s |
 | `npm run stress`, `npm run test:stress` | 100,000 events, 100 streams, 1,000 breaks, a slow consumer, limits of the log | 5 to 30 s |
@@ -53,7 +53,7 @@ A test name that begins with a letter and a number, for example `R04`, belongs t
 | Budget | Limit | Check |
 | --- | --- | --- |
 | Runtime dependencies | 0 | `test-pack.sh` |
-| `dist/`, each file with gzip | 106,673 bytes (103,566 measured with two-phase consumption, bounded replay checks and session abort fix, plus 3 %) | `test-pack.sh` |
+| `dist/`, each file with gzip | 120,431 bytes (116,923 measured with display-confirmed advancement, opt-in HTTP error details and durable log recovery, plus 3 %) | `test-pack.sh` |
 | Bytes in front of a ready chat event, next to a 5.8 MB value | 65,536 | `test-log.mjs` |
 | Memory of an acknowledged event after a small collection | 100 bytes | `test-mux.mjs` |
 | Memory that an adapter keeps for each chunk that it gave away | 100 bytes | `test-wire.mjs` |
@@ -61,7 +61,7 @@ A test name that begins with a letter and a number, for example `R04`, belongs t
 
 If a needed change passes a size limit, measure again and change the number in the same commit, with the reason.
 
-The goal for the archive was 70 kB. It has 39 files and about 97 kB, and nothing was removed to reach the goal.
+The goal for the archive was 70 kB. It has 45 files and about 108 kB, and nothing was removed to reach the goal.
 
 ## Site
 

@@ -43,7 +43,7 @@
         --line: #27313f;
         --line-strong: #58697e;
         --accent: #2563eb;
-        --accent-hover: #3b82f6;
+        --accent-hover: #1d4ed8;
         --accent-ink: #93c5fd;
         --accent-soft: #172554;
         --on-accent: #ffffff;
@@ -69,7 +69,7 @@
       --line: #27313f;
       --line-strong: #58697e;
       --accent: #2563eb;
-      --accent-hover: #3b82f6;
+      --accent-hover: #1d4ed8;
       --accent-ink: #93c5fd;
       --accent-soft: #172554;
       --on-accent: #ffffff;
@@ -726,7 +726,6 @@
 
     function syncThemeButton() {
       const dark = effectiveTheme() === "dark"
-      themeToggle.textContent = dark ? "Light theme" : "Dark theme"
       themeToggle.setAttribute("aria-pressed", String(dark))
     }
 
@@ -983,7 +982,7 @@
           const step = await nextPull
           nextPull = null
           if (step.done) break
-          const { frame, ack } = step.value
+          const { frame, cursor, ack } = step.value
           const writeDelayMs = optSlow.checked ? 260 : 45
           // Start pulling the following frame while this one is still persisting so maxQueuedFrames=1 pauses cleanly.
           nextPull = reader.next()
@@ -998,7 +997,8 @@
           if (myRun !== runId) break
           // Persist state and cursor BEFORE calling ack().
           committed.set(frame.sequence, { data: frame.data, delayMs: writeDelayMs })
-          savedCursor = ack()
+          savedCursor = { ...cursor }
+          ack() // only frees the in-memory queue slot; state and cursor are already saved
           const st = reader.stats()
           totalDuplicates = baseDuplicates + st.duplicatesSuppressed
           totalBackpressure = baseBackpressure + st.backpressureWaits

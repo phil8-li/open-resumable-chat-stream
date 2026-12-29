@@ -355,7 +355,53 @@ test("deliveries of another stream, of another run or from an older position nev
   await assert.rejects(run([delivery(3, { epoch: "b" })], at(2, { epoch: "a" })), code("INVALID_CURSOR"))
   // A function that forgets the cursor would show old events again and move the saved position back.
   await assert.rejects(run(() => readResumableFrames(connectTo(five), { cursor: at(0), parse }), at(2)), code("INVALID_CURSOR"))
+  // Even when the saved cursor has an epoch and the forgotten reader has none.
+  await assert.rejects(run(() => readResumableFrames(connectTo(five), { cursor: at(0), parse }), at(2, { epoch: "a" })), code("INVALID_CURSOR"))
+  // A function that returns a reader for another stream must be rejected with WRONG_STREAM.
+  const otherLog = createReplayBuffer({ stream: "other" })
+  otherLog.end({ id: "x", text: "y" })
+  await assert.rejects(run(() => readResumableFrames(connectTo(otherLog), { cursor: { stream: "other", afterSequence: 0 }, parse }), at(0)), code("WRONG_STREAM"))
   assert.deepEqual(seen, [])
+})
+
+test("a FrameDelivery source stops immediately on frame.end without displaying later deliveries", async () => {
+  const shown = [], saved = []
+  const deliveries = [
+    { frame: { stream: "notes", sequence: 1, data: "first", end: "completed" }, ack: () => at(1) },
+    { frame: { stream: "notes", sequence: 2, data: "after-end" }, ack: () => at(2) },
+  ]
+  const res = await consumeDisplayed(deliveries, {
+    cursor: at(0),
+    display: frame => { shown.push(frame.sequence) },
+    save: c => { saved.push(c.afterSequence) },
+  })
+  assert.deepEqual(shown, [1])
+  assert.deepEqual(saved, [1])
+  assert.deepEqual(res, { cursor: at(1), end: "completed" })
+})
+
+test("an abort during display stops immediately without pulling the next event", async () => {
+  const controller = new AbortController(), reason = new Error("stop-now")
+  const pulled = [], shown = [], saved = []
+  async function* slow() {
+    for (let i = 1; i <= 4; i++) {
+      if (i === 3) await new Promise(resolve => setTimeout(resolve, 150))
+      pulled.push(i)
+      yield { sequence: i, id: `n-${i}` }
+    }
+  }
+  const t0 = performance.now()
+  await assert.rejects(consumeDisplayed(slow(), {
+    cursor: at(0),
+    signal: controller.signal,
+    display: event => {
+      shown.push(event.sequence)
+      if (event.sequence === 2) controller.abort(reason)
+    },
+    save: c => { saved.push(c.afterSequence) },
+  }), error => error === reason)
+  assert.ok(performance.now() - t0 < 100, "did not wait for event 3")
+  assert.deepEqual([pulled, shown, saved], [[1, 2], [1, 2], [1, 2]])
 })
 
 // --- Kinds of sources ---

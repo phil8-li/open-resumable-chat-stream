@@ -10,7 +10,7 @@ You stream answers, tool calls or progress of tasks that take seconds or hours. 
 
 | It does | It does not do |
 | --- | --- |
-| Continues after a break, a silent connection or a restart, without a missing or repeated event | Store your data. You save the state and the cursor. |
+| Continues after a break, a silent connection or a restart, without a missing or repeated event | Store your data. You bring the store; `openDurableLog` and `consumeDurable` say when and in which order. |
 | Says when the history is gone, so that you load a snapshot | Authorize. `resolve(stream)` asks you. |
 | Shows a short stream as interrupted, never as finished | Share a log between server processes. A log is in memory. |
 | Carries many streams on one connection. A stopped reader or a 5 MB result delays nobody. | Merge edits of several people |
@@ -136,6 +136,9 @@ Each one is a program in a clone. It checks its own result.
 | Command | Shows |
 | --- | --- |
 | `node examples/multi-agent.mjs` | Three agents on one connection: text, a table of 1 MB, a stop by the user, one break |
+| `node examples/display-confirmed.mjs` | The position moves only after your display worked |
+| `node examples/http-errors.mjs` | What a refused request says, without HTML pages |
+| `node examples/file-durable-recovery.mjs` | A server that dies and continues the same run from files |
 | `node examples/node-async-consumer.mjs` | State in a file that survives a crash, a snapshot, a cancel |
 | `node examples/browser-readable-stream.mjs` | Only Web APIs: cut characters, a reconnect, a slow consumer |
 | `node site/serve.mjs --root .` → [examples/browser-readable-stream.html](examples/browser-readable-stream.html) | Open-and-view browser page ([live demo](https://phil8-li.github.io/open-resumable-chat-stream/examples/browser-readable-stream.html)): live Web Streams, network drops, slow-store backpressure, and `AbortController` resume |

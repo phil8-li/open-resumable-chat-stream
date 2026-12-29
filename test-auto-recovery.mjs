@@ -734,6 +734,51 @@ test("openDurableLog: what a store must not give back", async () => {
   await assert.rejects(open(undefined, lines(0), { initial: async () => start }), code("INVALID_CALLBACK"))
 })
 
+test("openDurableLog: blank-line-only lines with non-zero checkpoint, inherited explicit cursor, and reentrant append code", async () => {
+  const cp = { state: { count: 4, hash: 0 }, cursor: { stream: "blank-s", afterSequence: 4, epoch: "e1", cursor: 100 } }
+  const store = lineStore(cp)
+  const task = await openDurableLog({
+    stream: "blank-s",
+    store: { ...store, readLines: async () => new TextEncoder().encode("\n\n") },
+    initial: () => ({ count: 0, hash: 0 }),
+    apply: (s, { data }) => ({ count: s.count + 1, hash: s.hash + data }),
+  })
+  assert.deepEqual(task.checkpoint().cursor, cp.cursor)
+  await task.close()
+
+  const s2 = lineStore()
+  const first = await openDurableLog({
+    stream: "cur-s", store: s2, maxFrames: 4, snapshotEveryFrames: 8, epoch: "e2",
+    initial: () => 0, apply: (n, { data }) => n + data,
+  })
+  await first.append(1, 100)
+  for (let i = 2; i <= 20; i++) await first.append(1)
+  await first.close()
+  const second = await openDurableLog({
+    stream: "cur-s", store: s2, maxFrames: 4, snapshotEveryFrames: 8, epoch: "e2",
+    initial: () => 0, apply: (n, { data }) => n + data,
+  })
+  assert.equal(second.checkpoint().cursor.cursor, 100)
+  assert.equal(second.log.latestCursor().cursor, 100)
+  await second.close()
+
+  let reentrantError
+  const s3 = lineStore()
+  const t3 = await openDurableLog({
+    stream: "re-s", store: s3, initial: () => 0,
+    apply(n, { data }) {
+      if (data === 1) {
+        t3.append(2).catch(err => { reentrantError = err })
+      }
+      return n + data
+    },
+  })
+  await t3.append(1)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(reentrantError instanceof ChatProtocolError && reentrantError.code === "INVALID_CALLBACK")
+  await t3.close()
+})
+
 test("openDurableLog: INVALID_OPTIONS names the option, before the store is used", async () => {
   const touched = () => assert.fail("the store was used")
   const store = { load: touched, save: touched, readLines: touched, appendLines: touched, forgetLines: touched }

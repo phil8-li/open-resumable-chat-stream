@@ -91,7 +91,7 @@ async function showTable() {
   let rows = 0
   for await (const { frame, ack } of session.open(start("researcher"), { priority: "background" })) {
     if (frame.data.table) rows = frame.data.table.length
-    ack()
+    ack() // only frees the in-memory queue slot; save state and cursor before calling ack()
   }
   console.log(`researcher: a table with ${rows} rows`)
   return rows
@@ -103,7 +103,7 @@ async function showCode() {
   for await (const { frame, ack } of stream) {
     assert.equal(frame.data.step, last + 1)
     last = frame.data.step
-    ack()
+    ack() // only frees the in-memory queue slot; save state and cursor before calling ack()
     if (last === 5) stream.cancel() // the user clicks Stop
   }
   console.log(`coder: stopped after step ${last}`)
