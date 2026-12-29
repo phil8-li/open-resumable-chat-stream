@@ -162,13 +162,15 @@ function createBrowserDurableStore(stream, writeDelayMs = 8) {
         .sort((a, b) => a[0] - b[0])
         .map(([, text]) => text)
     },
-    async persistAndCommit(frame, ack, signal) {
+    async persistAndCommit(frame, cursor, ack, signal) {
       // Simulate async IndexedDB write latency before calling ack().
       await delay(writeDelayMs, signal)
       signal?.throwIfAborted()
       committedMessages.set(frame.sequence, frame.data)
-      // Call ack() ONLY AFTER durable persistence completes.
-      checkpoint = ack()
+      checkpoint = { ...cursor }
+      // ack() only frees the in-memory queue slot and saves nothing on its own;
+      // call it ONLY AFTER durable state and cursor persistence completes.
+      ack()
       return checkpoint
     },
   }
@@ -210,7 +212,7 @@ export async function runBrowserExample() {
   })
   for await (const { frame, ack } of directStream) {
     directDelivered.push(frame.data)
-    ack()
+    ack() // only frees the in-memory queue slot; save state and cursor before calling ack()
   }
   assertCondition(directDelivered.length === 2, "direct readFrames delivered 2 frames")
   assertCondition(directDelivered[1] === payloads[1], "UTF-8 CJK + emoji preserved across 1-byte splits")
@@ -249,8 +251,8 @@ export async function runBrowserExample() {
     resumableOptions,
   )
 
-  for await (const { frame, ack } of resumable) {
-    await store.persistAndCommit(frame, ack)
+  for await (const { frame, cursor, ack } of resumable) {
+    await store.persistAndCommit(frame, cursor, ack)
   }
 
   const resumableStats = resumable.stats()
@@ -293,15 +295,15 @@ export async function runBrowserExample() {
     // Pull frame 1, kick off slow durable commit, and immediately pull frame 2 while unacked.
     const first = await bpStream.next()
     assertCondition(!first.done, "backpressure demo received frame 1")
-    const commit1 = bpStore.persistAndCommit(first.value.frame, first.value.ack)
+    const commit1 = bpStore.persistAndCommit(first.value.frame, first.value.cursor, first.value.ack)
     // Calling next() while frame 1 is unacked triggers `backpressure: "wait"` until commit1 acks.
     const secondPromise = bpStream.next()
     await commit1
     const second = await secondPromise
     assertCondition(!second.done, "backpressure demo received frame 2 after ack 1")
-    await bpStore.persistAndCommit(second.value.frame, second.value.ack)
-    for await (const { frame, ack } of bpStream) {
-      await bpStore.persistAndCommit(frame, ack)
+    await bpStore.persistAndCommit(second.value.frame, second.value.cursor, second.value.ack)
+    for await (const { frame, cursor, ack } of bpStream) {
+      await bpStore.persistAndCommit(frame, cursor, ack)
     }
     const bpStats = bpStream.stats()
     backpressureWaitObserved = bpStats.backpressureWaits ?? 0
@@ -347,12 +349,12 @@ export async function runBrowserExample() {
 
   let caughtAbort = null
   try {
-    for await (const { frame, ack } of cancellableStream) {
+    for await (const { frame, cursor, ack } of cancellableStream) {
       if (frame.sequence === 3) {
         // User cancels while frame 3 is mid-persistence (BEFORE ack()!).
         setTimeout(() => controller.abort(cancelReason), 8)
       }
-      await cancelStore.persistAndCommit(frame, ack, controller.signal)
+      await cancelStore.persistAndCommit(frame, cursor, ack, controller.signal)
     }
   } catch (error) {
     caughtAbort = error
@@ -380,8 +382,8 @@ export async function runBrowserExample() {
       maxReconnects: 2,
     },
   )
-  for await (const { frame, ack } of resumedStream) {
-    await cancelStore.persistAndCommit(frame, ack)
+  for await (const { frame, cursor, ack } of resumedStream) {
+    await cancelStore.persistAndCommit(frame, cursor, ack)
   }
 
   assertCondition(cancelStore.messages().length === payloads.length, "resume delivered remaining frames")

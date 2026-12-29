@@ -5,7 +5,7 @@
 // - User cancellation through AbortController, then a resume from the file
 // - Payload-free diagnostics
 import assert from "node:assert/strict"
-import { mkdtemp, open, readFile, rename, rm } from "node:fs/promises"
+import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -16,46 +16,9 @@ import {
   encode,
   readResumableFrames,
 } from "../dist/index.js"
+import { createFileStore } from "./file-durable-recovery.mjs"
 
-/**
- * A CheckpointStore on plain files. `rename` replaces the old checkpoint in one step, so a crash leaves
- * either the old or the new one. The fsync of the file makes the new content durable before the rename,
- * and the fsync of the folder makes the rename durable. `beforeRename` exists for crash tests.
- */
-export function createFileStore(dir, { beforeRename } = {}) {
-  const path = stream => join(dir, `${encodeURIComponent(stream)}.checkpoint.json`)
-
-  async function sync(target, flags, text) {
-    const file = await open(target, flags)
-    try {
-      if (text !== undefined) await file.writeFile(text, "utf8")
-      await file.sync()
-    } finally {
-      await file.close()
-    }
-  }
-
-  return {
-    async load(stream) {
-      try {
-        return JSON.parse(await readFile(path(stream), "utf8"))
-      } catch (error) {
-        // Only a missing file means "start at the beginning". A damaged file must not lose data in silence.
-        if (error.code === "ENOENT") return undefined
-        throw error
-      }
-    },
-    async save(stream, checkpoint) {
-      const target = path(stream)
-      const temporary = `${target}.${process.pid}.tmp`
-      await sync(temporary, "w", JSON.stringify(checkpoint))
-      await beforeRename?.(checkpoint)
-      await rename(temporary, target)
-      // Windows cannot open a folder. NTFS keeps the rename in its own journal.
-      if (process.platform !== "win32") await sync(dir, "r")
-    },
-  }
-}
+export { createFileStore }
 
 /**
  * Helper to stream replay-buffer entries in small split chunks with optional
@@ -244,7 +207,7 @@ export async function runNodeConsumerExample() {
     try {
       for await (const { ack } of protocolStream) {
         protocolDelivered++
-        ack()
+        ack() // frees the in-memory queue slot only; persist state and cursor before ack()
       }
       assert.fail("Expected fatal protocol error")
     } catch (error) {

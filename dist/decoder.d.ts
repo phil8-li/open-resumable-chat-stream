@@ -1,7 +1,20 @@
 export declare const CHAT_STREAM_MAX_FRAME_BYTES: number;
 export type ChatErrorCode = "DECODER_FAILED" | "FRAME_BYTE_LIMIT" | "INVALID_ACK" | "INVALID_CALLBACK" | "INVALID_CHUNK" | "INVALID_CURSOR" | "INVALID_FRAME" | "INVALID_JSON" | "INVALID_OPTIONS" | "INVALID_SEQUENCE" | "INVALID_SEQUENCE_STATE" | "INVALID_UTF8" | "MIXED_SEQUENCE_MODE" | "PARSE_ERROR" | "PENDING_BYTE_LIMIT" | "PENDING_CHUNK_LIMIT" | "PROTOCOL_ERROR" | "QUEUE_BYTE_LIMIT" | "QUEUE_FRAME_LIMIT" | "READER_CLOSED" | "REPLAY_CONFLICT" | "REPLAY_UNVERIFIED" | "REPLAY_WINDOW_EXPIRED" | "REQUEST_REJECTED" | "SEQUENCE_GAP" | "STREAM_CANCELLED" | "STREAM_ENDED" | "STREAM_LIMIT" | "UNKNOWN_STREAM" | "WRONG_STREAM";
+/** What a refused HTTP response said. Only with `errorDetails` of `fetchFrames`. */
+export type HttpErrorDetails = {
+    status: number;
+    /** What the body was. Only "json" and "text" can give a message. "unusable": cut, broken, binary, or not an error text. */
+    body: "json" | "text" | "html" | "empty" | "unusable";
+    /** For a person, from the server. Show it as text, never as HTML. */
+    message?: string;
+    code?: string | number;
+    type?: string;
+    /** The body was longer than 16 KiB, and `message` is its beginning. */
+    truncated?: true;
+};
 export declare class ChatProtocolError extends Error {
     readonly code: ChatErrorCode;
+    readonly http?: HttpErrorDetails;
     constructor(message: string, code?: ChatErrorCode);
 }
 export declare class ChatNdjsonDecoder {

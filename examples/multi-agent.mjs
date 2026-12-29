@@ -46,7 +46,9 @@ let connections = 0
 function connect(requests, signal) {
   const first = ++connections === 1
   const sender = createFairSender({
-    resolve: stream => logs.get(stream), // check here that this user may read the stream
+    // WARNING: returning logs.get(stream) unchecked lets any caller read any stream.
+    // Check who may read `stream` here, and return undefined to refuse.
+    resolve: stream => logs.get(stream),
     onCancel: stream => stopped.add(stream),
     signal,
   })
@@ -79,7 +81,7 @@ async function showPlan() {
   const words = []
   for await (const { frame, ack } of session.open(start("planner"), { priority: "interactive" })) {
     words.push(frame.data.word)
-    ack()
+    ack() // only frees the in-memory queue slot; save state and cursor before calling ack()
   }
   console.log(`planner: ${words.join(" ")}`)
   return words
@@ -89,7 +91,7 @@ async function showTable() {
   let rows = 0
   for await (const { frame, ack } of session.open(start("researcher"), { priority: "background" })) {
     if (frame.data.table) rows = frame.data.table.length
-    ack()
+    ack() // only frees the in-memory queue slot; save state and cursor before calling ack()
   }
   console.log(`researcher: a table with ${rows} rows`)
   return rows
@@ -101,7 +103,7 @@ async function showCode() {
   for await (const { frame, ack } of stream) {
     assert.equal(frame.data.step, last + 1)
     last = frame.data.step
-    ack()
+    ack() // only frees the in-memory queue slot; save state and cursor before calling ack()
     if (last === 5) stream.cancel() // the user clicks Stop
   }
   console.log(`coder: stopped after step ${last}`)

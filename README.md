@@ -10,7 +10,7 @@ You stream answers, tool calls or progress of tasks that take seconds or hours. 
 
 | It does | It does not do |
 | --- | --- |
-| Continues after a break, a silent connection or a restart, without a missing or repeated event | Store your data. You save the state and the cursor. |
+| Continues after a break, a silent connection or a restart, without a missing or repeated event | Store your data. You bring the store; `openDurableLog` and `consumeDurable` say when and in which order. |
 | Says when the history is gone, so that you load a snapshot | Authorize. `resolve(stream)` asks you. |
 | Shows a short stream as interrupted, never as finished | Share a log between server processes. A log is in memory. |
 | Carries many streams on one connection. A stopped reader or a 5 MB result delays nobody. | Merge edits of several people |
@@ -23,12 +23,12 @@ If you only need notifications from a server to a browser, `EventSource` is simp
 The package is not on the npm registry. Install one commit from GitHub. You need Node.js 22 or newer, or a browser with ES modules.
 
 ```sh
-npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/4f89cb235c0fb94fb821bf3cb3652a76b9d20f4e
 ```
 
 ## Quick start
 
-Save this as `quickstart.mjs` and run `node quickstart.mjs`. A server writes a sentence, the connection breaks in the middle, and the client continues.
+Save this as `quickstart.mjs` and run `node quickstart.mjs`. A server writes a sentence, the connection breaks in the middle, and the client continues. To try the library in a browser first without cloning, open the [standalone browser demo](https://phil8-li.github.io/open-resumable-chat-stream/examples/browser-readable-stream.html) (or in a clone run `node site/serve.mjs --root .` and open [examples/browser-readable-stream.html](examples/browser-readable-stream.html) over `http://127.0.0.1:4321/examples/browser-readable-stream.html`).
 
 ```js
 import { createServer } from "node:http"
@@ -51,7 +51,9 @@ let connections = 0
 const server = createServer((req, res) => {
   const query = new URL(req.url, "http://localhost").searchParams
   const sender = createFairSender({
-    resolve: () => log, // check here who may read the stream
+    // WARNING: `() => log` lets everyone who reaches this port read the stream. Check the user of `req` here,
+    // and return undefined to refuse.
+    resolve: () => log,
     closeWhenDone: true,
   })
   try {
@@ -80,8 +82,8 @@ const stream = readResumableFrames(connect, {
   parse: String, // validate your events here
 })
 for await (const { frame, cursor, ack } of stream) {
-  console.log(cursor.afterSequence, frame.data) // save your state and `cursor` in one write
-  ack()
+  console.log(cursor.afterSequence, frame.data) // here: save your state and `cursor` in one write, and wait for it
+  ack() // only frees the place in the queue. It saves nothing, so call it after the save
 }
 console.log(`${stream.ended()} after ${connections} connections`)
 server.close()
@@ -112,7 +114,7 @@ Next: [save the state and survive a crash](docs/RECOVERY.md#survive-a-crash-cons
 | **Epoch** | The name of one run of a task. A server that starts again uses a new one, so that nobody mixes two runs. |
 | **End** | A mark on the last event: `completed`, `failed` or `cancelled` |
 | **Cursor** | "I have everything up to here." Plain JSON that you store |
-| **Ack** | You are done with an event. Its place in the queue is free. |
+| **Ack** | You are done with an event. Its place in the queue is free. Nothing is saved. |
 | **Log** | The last events of a stream on the server, with a limit |
 | **Sender** | Picks for one connection what goes next: fair, with priorities |
 | **Snapshot** | The state from your storage when the log does not go back far enough |
@@ -134,8 +136,12 @@ Each one is a program in a clone. It checks its own result.
 | Command | Shows |
 | --- | --- |
 | `node examples/multi-agent.mjs` | Three agents on one connection: text, a table of 1 MB, a stop by the user, one break |
+| `node examples/display-confirmed.mjs` | The position moves only after your display worked |
+| `node examples/http-errors.mjs` | What a refused request says, without HTML pages |
+| `node examples/file-durable-recovery.mjs` | A server that dies and continues the same run from files |
 | `node examples/node-async-consumer.mjs` | State in a file that survives a crash, a snapshot, a cancel |
 | `node examples/browser-readable-stream.mjs` | Only Web APIs: cut characters, a reconnect, a slow consumer |
+| `node site/serve.mjs --root .` → [examples/browser-readable-stream.html](examples/browser-readable-stream.html) | Open-and-view browser page ([live demo](https://phil8-li.github.io/open-resumable-chat-stream/examples/browser-readable-stream.html)): live Web Streams, network drops, slow-store backpressure, and `AbortController` resume |
 | `node examples/task-server.mjs --self-test` | An HTTP server for several tasks. Without the option it listens on port 8081. |
 | `node examples/reply-profile/check.mjs` | Recorded chat replies, including a break, a stop and a withdrawal |
 

@@ -86,6 +86,19 @@ const SAMPLES = {
      assert.equal((await lib.consumeDurable(options)).state, 6)
      assert.equal((await lib.consumeDurable({ ...options, connect: () => assert.fail("finished") })).state, 6)`],
     [`
+      const items = {}, shown = [], showNote = async text => { shown.push(text) }
+      Object.defineProperty(globalThis, "localStorage", { value: { getItem: key => items[key] ?? null, setItem: (key, text) => { items[key] = text } } })
+      const log = logOf("notes-1", "r", "a", "b", "c")
+      serveLog(() => log)`,
+    `assert.deepEqual(shown, ["a", "b", "c"])
+     assert.deepEqual(JSON.parse(items["notes-1"]), { stream: "notes-1", afterSequence: 3, epoch: "r" })`],
+    [`
+      const items = {}, rows = new Map([["n1", "one"]]) // the last run showed note 1 and stopped before it saved
+      Object.defineProperty(globalThis, "localStorage", { value: { getItem: key => items[key] ?? null, setItem: (key, text) => { items[key] = text } } })
+      const openNotes = ({ afterSequence }) => [1, 2].slice(afterSequence).map(sequence => ({ sequence, id: "n" + sequence, text: "note " + sequence }))`,
+    `assert.deepEqual([...rows], [["n1", "note 1"], ["n2", "note 2"]])
+     assert.deepEqual(JSON.parse(items["notes-1"]), { stream: "notes-1", afterSequence: 2 })`],
+    [`
       const connect = connectTo(logOf("station-north", "run-1", { id: "r1", tempC: 18 }, { id: "r2", tempC: 19 }, { id: "r3", tempC: 20 }, { id: "r4", tempC: "invalid" }))
       const recorded = new Map(), checked = []
       let lostOnce = false
@@ -167,6 +180,18 @@ const SAMPLES = {
      ws.emit("message", "no JSON")
      assert.deepEqual(closed, [1008])`],
     [`
+      const { createReplayBuffer } = lib, before = createReplayBuffer({ stream: "import-1", epoch: "run-1" })
+      for (let i = 0; i < 4; i++) before.append({ rows: 1 })
+      const lines = [before.page(0).bytes], store = { // the state covers two events, the lines have four
+        load: async () => ({ state: { rows: 2 }, cursor: { stream: "import-1", afterSequence: 2, epoch: "run-1" } }), save: async () => {},
+        readLines: async () => Buffer.concat(lines), appendLines: async (_, added) => { lines.push(added) }, forgetLines: async () => {},
+      }`,
+    `assert.deepEqual(snapshot, { state: { rows: 7 }, cursor: { stream: "import-1", afterSequence: 5, epoch: "run-1" } })
+     assert.equal(task.stats().replayedFrames, 2)
+     sender.request({ type: "open", stream: "import-1", afterSequence: 4 })
+     assert.match(Buffer.from(sender.take()).toString(), /"sequence":5,.*"data":{"rows":3}/)
+     assert.equal(lines.length, 2)`],
+    [`
       const { createReplayBuffer } = lib, before = createReplayBuffer({ stream: "task-1", epoch: "run-1" })
       before.append(1)
       before.append(2)
@@ -196,7 +221,10 @@ const SAMPLES = {
        stored(511)
        assert.equal(outbox.size, 1)`],
   ],
-  "docs/TRANSPORTS.md": [[`const log = logOf("chat-1", "r", 1, 2); serveLog(() => log)`, ""]],
+  "docs/TRANSPORTS.md": [
+    [`const log = logOf("chat-1", "r", 1, 2); serveLog(() => log)`, ""],
+    [`globalThis.fetch = async () => Response.json({ error: { message: "Sign in again" } }, { status: 401 }); const shown = [], showError = text => { shown.push(text) }`, `assert.deepEqual(shown, ["Sign in again"])`],
+  ],
   "docs/EVENTS.md": [[`
       const cursor = { stream: "s", afterSequence: 0 }, connect = connectTo(logOf("s", "r", { type: "text.delta", id: "1", text: "a" }, { type: "own" }))`, ""]],
   "docs/TROUBLESHOOTING.md": [[`
@@ -294,7 +322,7 @@ test("docs: every public name and every error code is described", () => {
   const publicTypes = { wire: ["Cursor", "Frame", "StreamEnd"], protocol: ["Priority", "Retry", "StreamNotice", "StreamRequest"] }
   for (const file of readdirSync(join(root, "src"))) {
     const name = file.slice(0, -3)
-    if (["scanner", "lane", "parts", "index"].includes(name)) continue
+    if (["scanner", "lane", "parts", "http-error", "index"].includes(name)) continue
     if (publicTypes[name]) for (const type of publicTypes[name]) declared.add(type)
     else for (const [, type] of read(`src/${file}`).matchAll(/^export type (\w+)/gm)) declared.add(type)
   }
@@ -326,6 +354,9 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
       source: {}, cursor: undefined, apply: undefined, validate: null, eventId: null, onCommit: null,
     }],
     settlePending: [{}, o => lib.settlePending({ cursor, committed: cursor }, o.outcome), { outcome: "maybe" }],
+    consumeDisplayed: [{ source: [], cursor, display: hook, save: hook }, ({ source, ...o }) => lib.consumeDisplayed(source, o), {
+      source: {}, cursor: undefined, display: null, save: undefined, retry, signal: {},
+    }],
     createReplayCheck: [{ eventId: hook }, lib.createReplayCheck, { eventId: null, maxEntries: 0 }],
     createStreamSession: [{ connect, parse, retry }, lib.createStreamSession, {
       connect: undefined, retry: {}, parse: undefined, idleTimeoutMs: 0, connectTimeoutMs: NaN, closeTimeoutMs: "1", maxStreams: 0,
@@ -338,8 +369,11 @@ test("docs: the message of INVALID_OPTIONS names the option, as LIMITS.md says",
     createReplayBuffer: [{ stream: "s" }, lib.createReplayBuffer, {
       stream: "", epoch: "a b", after: -1, maxFrames: 0, maxBytes: 0, maxFrameBytes: 100, maxValueBytes: 0,
     }],
+    openDurableLog: [{ stream: "s", store: { ...store, readLines: async () => new Uint8Array(0), appendLines: hook, forgetLines: hook }, initial: hook, apply: hook }, lib.openDurableLog, {
+      stream: "", store, initial: 0, apply: undefined, epoch: "a b", maxFrames: 0, snapshotEveryFrames: 0, snapshotEveryBytes: 0.5, maxPendingBytes: 0,
+    }],
     createFairSender: [{ resolve: hook }, lib.createFairSender, { resolve: undefined, onCancel: 1, maxStreams: 0, pageBytes: 0, heartbeatMs: -1, closeWhenDone: 1 }],
-    fetchFrames: [{ request: hook }, lib.fetchFrames, { request: undefined, fetch: 1, maxBytes: 0 }],
+    fetchFrames: [{ request: hook }, lib.fetchFrames, { request: undefined, fetch: 1, maxBytes: 0, errorDetails: 1 }],
     fromMessages: [{}, o => lib.fromMessages(new EventTarget(), o), { maxBufferedBytes: 0 }],
     fromSse: [{}, o => lib.fromSse([], o), { maxBytes: 0 }],
   }

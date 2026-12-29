@@ -152,6 +152,38 @@ Follows one stream to its end and keeps your state and its cursor in one write. 
 
 The other options of `readResumableFrames` work too, except `cursor`, `keepDeliveries`, `onResync`, `backpressure` and `maxQueuedFrames`, which it sets itself.
 
+### Show, then save
+
+```ts
+function consumeDisplayed<E extends DisplayEvent | FrameDelivery<unknown>>(
+  source: DisplaySource<E>,
+  options: DisplayOptions<E extends FrameDelivery<infer T> ? Frame<T> : E>,
+): Promise<DisplayResult>
+type DisplayEvent = { sequence: number; cursor?: number }
+type DisplayEvents<E> = AsyncIterable<E> | Iterable<E>
+type DisplaySource<E> =
+  | DisplayEvents<E>
+  | ((cursor: Cursor, signal?: AbortSignal) => DisplayEvents<E> | Promise<DisplayEvents<E>>)
+type DisplayResult = { cursor: Cursor; end?: StreamEnd }
+```
+
+For each event: `display`, then `save`, then `ack()` if there is one. The position moves only after `display` succeeded. An error of `display`, `save` or `ack()` is thrown unchanged and never tried again. Call it again with the saved cursor to continue. If the process stops between `display` and `save`, the event comes again: delivery is at least once. [Guide, and what to do about a repeat](RECOVERY.md#show-then-save)
+
+| `DisplayOptions` | Default | Meaning |
+| --- | --- | --- |
+| `display` | required | `(event, cursor) => unknown`. A promise is awaited. `cursor` is the position after this event. |
+| `save` | required | `(cursor, event) => unknown`. Stores the position. A promise is awaited. If you store nothing, write `save: () => {}`. |
+| `cursor` | required, except for a reader | The last saved position. An open reader knows its own, and then this option is ignored. |
+| `retry` | none | A [`Retry`](#retry). Opens a function source again after an error that `classifyStreamError` calls recoverable. Any other source with it throws `INVALID_OPTIONS`. |
+| `signal` | none | Goes to a function source, and is checked before each event. It does not interrupt `display`, `save` or a source that ignores it. |
+
+There are two kinds of events, and each one is recognized by its shape:
+
+- **A delivery** has `frame` and `ack`: from `readFrames`, `readResumableFrames`, a session stream or a multiplexer. `display` gets the `Frame`. The position is the `cursor` of the delivery. One at or before the current position, or of another run, throws `INVALID_CURSOR`.
+- **An ordinary event** has `sequence`, and `cursor` if you have a log position. `display` gets your object unchanged. Repeats are skipped. `SEQUENCE_GAP`, `INVALID_SEQUENCE` and `INVALID_CURSOR` stop it. The fields `stream`, `epoch` and `end` count when they have the types of a `Frame`.
+
+`end` in the result comes from the last event or from the source. Without it, the source ended and did not say how.
+
 ### Effects outside the checkpoint
 
 ```ts
@@ -191,6 +223,47 @@ For each event:
 3. Only `"accepted"` calls `ack()`, then optional `onCommit(cursor)` observes a copy of the acknowledged cursor (observer errors and returned promise rejections are ignored). A failed `ack()` gives `status: "stale"`.
 
 Stream errors are thrown; an error while closing the source after a stop does not hide the `rejected`, `unknown` or `stale` result. When the source finishes, `end` comes from the last frame or `source.ended` (even when no new event arrived). `PendingEvent` is plain JSON. Reconcile the effect **before reopening the same run**. `settlePending` returns a fresh copy of `pending.cursor` for `"applied"` or `pending.committed` for `"not_applied"`; it does not write to storage or check whether a new run has started. [Guide and failure table](RECOVERY.md#two-phase-consumption-without-a-database)
+
+### A log that survives a restart
+
+```ts
+function openDurableLog<T, S>(options: DurableLogOptions<T, S>): Promise<DurableLog<T, S>>
+type DurableLogStore<S> = CheckpointStore<S> & {
+  readLines(stream: string): Promise<Uint8Array>
+  appendLines(stream: string, lines: Uint8Array, through: number): Promise<void>
+  forgetLines(stream: string, through: number): Promise<void>
+}
+```
+
+The server side of `consumeDurable`: it stores each event, saves your state, and continues the same run after a restart. [Guide](SERVER.md#recover-by-itself-opendurablelog)
+
+| `DurableLogOptions` | Default | Meaning |
+| --- | --- | --- |
+| `stream`, `store` | required | The name, and your storage. |
+| `initial` | required | `() => state` before the first event. |
+| `apply` | required | `(state, frame) => next state`. Synchronous. Changes neither the old state nor the event. Runs again for some events after a restart. |
+| `snapshotEveryFrames` | 4,096 | The most lines that a restart applies. A save starts at half of them. |
+| `snapshotEveryBytes` | 64 MiB | The same for the bytes of these lines. |
+| `maxPendingBytes` | 32 MiB | Bytes given to `append` that the store does not have yet. |
+| `epoch` | a random UUID | The name of a new run. A stored run keeps its own. |
+| `maxFrames`, `maxBytes`, `maxFrameBytes`, `maxValueBytes` | as `/replay` | The log in memory. |
+
+| `DurableLog` | Meaning |
+| --- | --- |
+| `append(data, cursor?)`, `end(data, end?, cursor?)` | Resolve with the `Cursor` of the event when the store has it. Then the senders see it. Await them, or handle their errors. |
+| `log` | A `SenderLog` for `resolve` of a sender, or for `log.page()`. Only for reading. |
+| `checkpoint()` | `Checkpoint<S>`: the state and the cursor that it covers. Only stored events count. |
+| `stats()` | `DurableLogStats`: `restoredFrames` and `replayedFrames` of the last start, `unsavedFrames`, `unsavedBytes`, `pendingBytes`, `snapshots`. |
+| `close()` | Finishes the writes and saves the state. The next start then applies nothing. Throws the error of a write that failed. |
+
+| `DurableLogStore` | Must | May |
+| --- | --- | --- |
+| `load`, `save` | as a [`CheckpointStore`](RECOVERY.md#stores) | |
+| `readLines` | give all kept lines in order, without an append that a crash cut | |
+| `appendLines` | store all lines or none, and resolve when they survive a crash | use `through`, the last sequence, as a key: one row of a table for each call |
+| `forgetLines` | remove the lines up to `through`, the oldest first | keep more than asked |
+
+`save` can run beside the other calls. Nothing else overlaps.
 
 ## `/session`
 
@@ -337,7 +410,7 @@ function toSse(source: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array>
 function fromFrames<T>(frames: Iterable<Frame<T>> | AsyncIterable<Frame<T>>): AsyncIterable<Uint8Array>
 ```
 
-`FetchFramesOptions` is `{ request, fetch?, maxBytes? }`. `request(cursor, signal)` returns a `FetchFramesRequest`: `{ url, init? }`. `FromMessagesOptions` is `{ maxBufferedBytes?, signal? }`. `FromSseOptions` is `{ maxBytes? }`. `MessageSource` and `MessageEventLike` describe the parts of a `WebSocket`, `MessagePort` or `Worker` that are used. [Rules of each adapter](TRANSPORTS.md)
+`FetchFramesOptions` is `{ request, fetch?, maxBytes?, errorDetails? }`. `request(cursor, signal)` returns a `FetchFramesRequest`: `{ url, init? }`. With `errorDetails: true`, refused HTTP responses attach `HttpErrorDetails` to `error.http` (re-exported here, from `/decoder` and `/sequence`). `FromMessagesOptions` is `{ maxBufferedBytes?, signal? }`. `FromSseOptions` is `{ maxBytes? }`. `MessageSource` and `MessageEventLike` describe the parts of a `WebSocket`, `MessagePort` or `Worker` that are used. [Rules of each adapter](TRANSPORTS.md)
 
 ## `/events`
 
@@ -362,7 +435,19 @@ class ChatNdjsonDecoder {
   detach(): void
   readonly decodedBytes: number; readonly bufferedBytes: number; readonly lastLineBytes: number
 }
-class ChatProtocolError extends Error { constructor(message: string, code?: ChatErrorCode); readonly code: ChatErrorCode }
+type HttpErrorDetails = {
+  status: number
+  body: "json" | "text" | "html" | "empty" | "unusable"
+  message?: string
+  code?: string | number
+  type?: string
+  truncated?: true
+}
+class ChatProtocolError extends Error {
+  constructor(message: string, code?: ChatErrorCode)
+  readonly code: ChatErrorCode
+  readonly http?: HttpErrorDetails
+}
 const CHAT_STREAM_MAX_FRAME_BYTES = 8_388_608
 ```
 
@@ -378,7 +463,7 @@ class ReplayWindowExpiredError extends IncompleteChatStreamError {
 }
 class StreamInterruptedError extends Error {
   constructor(message: string, code: StreamInterruptedCode, retryAfterMs?: number)
-  readonly code: StreamInterruptedCode; readonly retryAfterMs?: number
+  readonly code: StreamInterruptedCode; readonly retryAfterMs?: number; readonly http?: HttpErrorDetails
 }
 type ReplayExpiryReason = "evicted" | "ahead" | "epoch"
 type StreamInterruptedCode = "CONNECT_TIMEOUT" | "HTTP_STATUS" | "IDLE_TIMEOUT" | "STREAM_INCOMPLETE"

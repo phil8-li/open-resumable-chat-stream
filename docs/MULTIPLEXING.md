@@ -31,7 +31,7 @@ const session = createStreamSession({
 
 for await (const { frame, cursor, ack } of session.open({ stream: "task-1", afterSequence: 0 })) {
   await saveEffectAndCursor(frame, cursor) // one write
-  ack()
+  ack() // only frees the in-memory queue slot; it saves nothing, so call it after the write
 }
 ```
 

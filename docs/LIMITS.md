@@ -20,6 +20,7 @@ Every buffer has a limit, and every limit has an answer. Nothing is dropped with
 | Event IDs in `createReplayCheck` | `maxEntries` | 1,024 | Evicts the oldest position and advances `evictedThrough`; repeats outside the window return `"evicted"` (unverified) |
 | Length of an `eventId` | none | 1 to 1,024 UTF-16 code units | `INVALID_CALLBACK` outside this range (or when not a string) |
 | Events that `consumeDurable` applied and did not save | 2 x `saveEveryFrames` | 128 | the reader waits for the save |
+| Events that `consumeDisplayed` showed and did not save | none | 1 | the next event waits for `save` |
 | **Session and multiplexer** | | | with `isolate`, which a session always uses |
 | Events without `ack()`, each stream | `maxQueuedFramesPerStream` | 64 | the stream parks |
 | Their bytes, each stream | `maxQueuedBytesPerStream` | off | the stream parks |
@@ -39,9 +40,16 @@ Every buffer has a limit, and every limit has an answer. Nothing is dropped with
 | One page | `pageBytes` | 32 KiB | the next page. A longer line goes out whole. |
 | Heartbeat | `heartbeatMs` | 15 s, at most 2^31 - 1, 0 is off | sends an empty line |
 | Stream name in a request | | 1,024 characters | `INVALID_FRAME` |
+| **Durable log** | | | |
+| Lines after the saved state, so what a restart applies | `snapshotEveryFrames` | 4,096 | the store gets no more lines until the save is done. One value in more parts than this still passes. |
+| Their bytes | `snapshotEveryBytes` | 64 MiB | the same |
+| Bytes that the store does not have yet | `maxPendingBytes` | 32 MiB | `append` rejects with `QUEUE_BYTE_LIMIT` and changes nothing |
+| Lines in memory | `maxFrames` | 1,024 | drops the oldest value from memory. A client that needs it gets `checkpoint()`. |
 | **Adapters** | | | |
 | Messages that wait in `fromMessages` | `maxBufferedBytes` | 8 MiB | closes the port, `STREAM_INCOMPLETE` |
 | One SSE event | `maxBytes` | 8 MiB | `FRAME_BYTE_LIMIT` |
+| Body of a refused response, with `errorDetails` | `errorDetails` | 16 KiB | cut, `truncated` |
+| Time to read a refused response body | `errorDetails` | 1 s | uses only complete JSON |
 
 Every timer waits at most 2^31 - 1 ms (24.8 days), because a longer one fires at once.
 
@@ -56,7 +64,7 @@ Every timer waits at most 2^31 - 1 ms (24.8 days), because a longer one fires at
 | `protocol` | other `ChatProtocolError` | throw, never retry | See the code below. Never skip the bad event. |
 | `aborted` | your `signal`, `AbortError` | stop | Nothing. |
 
-Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are thrown to you unchanged. Nobody retries them. (In `consumeTwoPhase`, errors from `eventId`, `validate`, `apply` and `ack()` are returned in `result.error` instead of thrown.) The function does not know them, so `classifyStreamError` calls them `recoverable`: test for your own errors first.
+Errors of your `parse`, `consumeDurable` `apply`, `consumeDisplayed` `display`, `save` and loop body are thrown to you unchanged. Nobody retries them. (In `consumeTwoPhase`, errors from `eventId`, `validate`, `apply` and `ack()` are returned in `result.error` instead of thrown.) The function does not know them, so `classifyStreamError` calls them `recoverable`: test for your own errors first.
 
 ### Interruptions
 
@@ -65,7 +73,7 @@ Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are throw
 | `STREAM_INCOMPLETE` | The input ended before the stream did, or in the middle of an event | The server does not call `log.end()`, or it answers 204. Or a proxy closes long responses. |
 | `IDLE_TIMEOUT` | No byte for `idleTimeoutMs` | The server sends no heartbeat, or a proxy holds it back. |
 | `CONNECT_TIMEOUT` | `connect` or one `send` took too long | The server does not send its headers at once. Call `flushHeaders()`. |
-| `HTTP_STATUS` | 408, 425, 429, 5xx, or an HTML page | Look at the server. `retryAfterMs` has its `Retry-After`. |
+| `HTTP_STATUS` | 408, 425, 429, 5xx, or an HTML page | Look at the server. `retryAfterMs` has its `Retry-After` (or a body retry hint with `errorDetails`). With `errorDetails`, `error.http` has safe server details. |
 
 ### Codes of `ChatProtocolError`
 
@@ -74,7 +82,7 @@ Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are throw
 | `REPLAY_CONFLICT` | A repeated position carries a different `eventId` (or a different `epoch` when calling `createReplayCheck` directly or reusing it across runs without `reset()`; in a reader, normal epoch changes raise `REPLAY_WINDOW_EXPIRED` first) | Stops the reader before `shouldReconnect` (never retried). A conflict never sets `end`, even if `onReplayMismatch` returns `"continue"`. Check the history, or resync and reset on a new run. |
 | `REPLAY_UNVERIFIED` | A repeat cannot be compared: evicted from the window, after a restart with an empty window, or a repeated value in parts | Stops the reader before `shouldReconnect` (never retried). Restarting exactly at the end of a finished stream with an empty window triggers this on the repeated final frame; return `"continue"` from `onReplayMismatch` (for `outcome: "evicted"` and `dropped: true`) to accept that `end` marker, or load a snapshot. Unacknowledged redeliveries (`dropped: false`) always stop even when returning `"continue"`. |
 | `REPLAY_WINDOW_EXPIRED` | The history after the cursor is gone. `reason`: `evicted`, `ahead` or `epoch` | Snapshot. If `evicted` is frequent, keep more in the log. |
-| `REQUEST_REJECTED` | The server refused: a 4xx, or a `refused` notice | Sign in again, or tell the user. A retry does not help. |
+| `REQUEST_REJECTED` | The server refused: a 4xx, or a `refused` notice | Sign in again, or tell the user (with `errorDetails`, `error.http` has safe server details). A retry does not help. |
 | `SEQUENCE_GAP` | An event is missing (`IncompleteChatStreamError`) | The sender skipped one. Load a snapshot, and repair the sender. |
 | `STREAM_ENDED` | An event after the last one | Append nothing after `end()`. A new run needs a new `epoch`. |
 | `WRONG_STREAM` | A line or a cursor of another stream | Repair the route on the server. Use a session for a shared connection. |
@@ -82,11 +90,11 @@ Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are throw
 | `INVALID_FRAME` | A line without the right fields, parts out of order, or a bad request of a client | An older reader and a server with parts? See [MIGRATION.md](MIGRATION.md). |
 | `INVALID_JSON`, `INVALID_UTF8` | The bytes are not what a sender wrote | Look for a proxy or a log message in the response. |
 | `FRAME_BYTE_LIMIT` | One line or value is larger than `maxBytes` or the log | Send a reference to the file, or raise the limit on both sides. |
-| `QUEUE_FRAME_LIMIT`, `QUEUE_BYTE_LIMIT` | You hold more events than allowed, or one value never fits | Call `ack()`, use `backpressure: "wait"` or `isolate`, or raise the limit. |
+| `QUEUE_FRAME_LIMIT`, `QUEUE_BYTE_LIMIT` | You hold more events than allowed, or one value never fits. In `openDurableLog`: too many bytes wait for the store | Call `ack()`, use `backpressure: "wait"` or `isolate`, or raise the limit. Await `append`. |
 | `INVALID_ACK` | Out of order, or the connection or stream of this event is over | Acknowledge in order. Use `keepDeliveries` to acknowledge across a reconnect. |
 | `INVALID_CHUNK` | The source gives text or another type | Use an [adapter](TRANSPORTS.md). |
 | `INVALID_OPTIONS` | A wrong option, or `connect` returned no source | Repair the call. The message names the option. |
-| `INVALID_CALLBACK` | `accept` returned a value, durable `apply` or `replay.reset` returned a promise, `eventId` did not return 1 to 1,024 characters, or `replay.check` / two-phase `apply` returned an invalid value | Keep `accept`, durable `apply`, `eventId`, `replay.check` and `replay.reset` synchronous; return a valid value (two-phase `apply` may be async and must resolve to `"accepted"`, `"rejected"` or `"unknown"`). |
+| `INVALID_CALLBACK` | `accept` returned a value, durable `apply` or `initial`, or `replay.reset`, returned a promise, `eventId` did not return 1 to 1,024 characters, or `replay.check` / two-phase `apply` returned an invalid value | Keep `accept`, durable `apply`, `eventId`, `replay.check` and `replay.reset` synchronous; return a valid value (two-phase `apply` may be async and must resolve to `"accepted"`, `"rejected"` or `"unknown"`). |
 | `STREAM_LIMIT` | More live streams than `maxStreams` | Close some, or raise the limit. |
 | `UNKNOWN_STREAM` | A name that is not registered | `register()` it, or it ended. |
 | `STREAM_CANCELLED` | You cancelled this stream. `kind` is `aborted`. | Nothing. |
@@ -104,8 +112,12 @@ Errors of your `parse`, `consumeDurable` `apply`, `save` and loop body are throw
 - **`replay` works only in `readFrames` and `readResumableFrames`.** `createStreamSession` and `createStreamMultiplexer` do not accept `replay` because they drop repeats earlier.
 - **Repeated values in parts are not re-joined.** With `replay`, a repeated multi-part value reports `"evicted"` without calling `parse` or `replay.check`.
 - **Keep `maxEntries` at least as large as unacknowledged queued frames.** If an unacknowledged event leaves `createReplayCheck` before a reconnect redelivers it (`dropped: false`), the reader stops with `REPLAY_UNVERIFIED` and `onReplayMismatch` cannot override it.
+- **`consumeDisplayed` shows an event again when the process dies before `save` finished.** Write to a place with the id of the event, and do not append. It awaits `display` and `save` also after an abort. [What to do](RECOVERY.md#when-the-same-event-comes-again)
 - **`consumeTwoPhase` awaits `apply` even after abort.** It has no `signal` option; enforce a host timeout inside `apply` and return `"unknown"` if the call can hang.
 - **The log is in the memory of one process.** Several server processes need one owner for each stream, or shared storage that you write.
+- **`openDurableLog` has no lock.** One process owns a stream and its files. Two of them damage what is stored.
+- **`openDurableLog` stops at the first failed write or save.** Every later call rejects with that error. It is not known if the event was stored: open the log again and look at `checkpoint().cursor`.
+- **A start reads all kept lines at once:** those that the state does not cover, and those of the log in memory. With the defaults and the file store of the example, a run of 1,000,000 events with 1,000 restarts on real files read at most 4,771.
 - **One consumer for each stream and store.** Two `consumeDurable` calls with one store overwrite each other.
 - **Two refusals in a row stop the reader.** If the server refuses the cursor of a snapshot, `ReplayWindowExpiredError` reaches you also with `onResync` or `snapshot`. This prevents endless snapshots. A second restart is no such case when the connection in between brought an event, or stayed open for 500 ms, also without a byte. If the server restarts faster than that, start the call again.
 - **Without an `epoch`, a log takes a value that is too large for a default reader.** Set `maxValueBytes`, or an `epoch`.

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedDate": "2026-12-29",
+  "updatedDate": "2026-12-30",
   "name": "Open Resumable Chat Stream",
   "packageName": "@phil8-li/open-resumable-chat-stream",
   "siteName": "Open Resumable Chat Stream",
@@ -29,7 +29,7 @@
   "licenseName": "MIT",
   "codeRepository": "https://github.com/phil8-li/open-resumable-chat-stream",
   "issuesUrl": "https://github.com/phil8-li/open-resumable-chat-stream/issues",
-  "installCommand": "npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564",
+  "installCommand": "npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/4f89cb235c0fb94fb821bf3cb3652a76b9d20f4e",
   "owner": {
     "type": "Person",
     "name": "Phil Li",
@@ -43,11 +43,11 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 300,
+    "tests": 372,
     "entryPoints": 11,
-    "runtimeExports": 41,
-    "packedFiles": 39,
-    "packedSizeKb": 97,
+    "runtimeExports": 43,
+    "packedFiles": 45,
+    "packedSizeKb": 108,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,
@@ -69,8 +69,8 @@
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/durable",
-      "exports": "consumeDurable, consumeTwoPhase, settlePending",
-      "role": "Follows one stream and stores your state and its cursor in one write"
+      "exports": "consumeDurable, consumeDisplayed, consumeTwoPhase, openDurableLog, settlePending",
+      "role": "Follows one stream with durable or display-confirmed checkpoints, and keeps a server log that survives restarts"
     },
     {
       "path": "@phil8-li/open-resumable-chat-stream/session",

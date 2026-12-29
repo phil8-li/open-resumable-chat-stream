@@ -10,7 +10,27 @@ printf '%s\n' '{"private":true,"type":"module"}' > package.json
 npm install --offline --ignore-scripts --no-audit --no-fund ./*.tgz
 node example.mjs
 
-# Size guard: 103,566 bytes with two-phase consumption, bounded replay checks and session abort fix, plus 3 %.
+# The first program of the README, word for word, against the installed package. It must print what the README says.
+node - "$root/README.md" <<'JS'
+const { readFileSync, writeFileSync } = require('node:fs')
+const { execFileSync } = require('node:child_process')
+const readme = readFileSync(process.argv[2], 'utf8')
+const block = (language, from) => {
+  const fence = `\n\`\`\`${language}\n`
+  const start = readme.indexOf(fence, from)
+  if (start < 0) throw Error(`README.md has no ${language} block`)
+  const at = start + fence.length
+  return { at, text: readme.slice(at, readme.indexOf('\n```\n', at) + 1) }
+}
+const program = block('js', 0)
+const expected = block('text', program.at).text
+writeFileSync('quickstart.mjs', program.text)
+const actual = execFileSync(process.execPath, ['quickstart.mjs'], { encoding: 'utf8', timeout: 60000 })
+if (actual !== expected) throw Error(`The quick start of the README printed:\n${actual}\nand not:\n${expected}`)
+console.log('the quick start of README.md prints what it says')
+JS
+
+# Size guard: 116,923 bytes on Node 22/24 (117,341 on Node 26) with display-confirmed advancement, opt-in HTTP error details and durable log recovery, plus 3 %.
 # Raise it only together with the reason.
 node - <<'JS'
 const { readFileSync, readdirSync } = require('node:fs')
@@ -23,11 +43,11 @@ if (readdirSync('node_modules/@phil8-li').length !== 1 || readdirSync('node_modu
 }
 let bytes = 0
 for (const name of readdirSync(`${root}/dist`)) bytes += gzipSync(readFileSync(`${root}/dist/${name}`), { level: 9 }).length
-console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 106673)`)
-if (bytes > 106673) throw Error(`compiled files grew to ${bytes} compressed bytes`)
+console.log(`compiled files: ${bytes} bytes, each compressed alone (limit 120431)`)
+if (bytes > 120431) throw Error(`compiled files grew to ${bytes} compressed bytes`)
 JS
 cat > private.mjs <<'JS'
-for (const name of ['scanner', 'lane', 'parts', 'wire', 'protocol']) {
+for (const name of ['scanner', 'lane', 'parts', 'wire', 'protocol', 'http-error']) {
   await import(`@phil8-li/open-resumable-chat-stream/${name}`).then(
     () => { throw Error(`${name} is importable`) },
     error => { if (error.code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw error },
@@ -152,18 +172,19 @@ import {
   type StreamEvent, type UnknownEvent,
 } from '@phil8-li/open-resumable-chat-stream'
 import {
-  consumeDurable, consumeTwoPhase, settlePending, type Acceptance, type FrameDelivery,
+  consumeDisplayed, consumeDurable, consumeTwoPhase, openDurableLog, settlePending,
+  type Acceptance, type DurableLogStore, type FrameDelivery,
 } from '@phil8-li/open-resumable-chat-stream/durable'
 import { createReplayCheck, type Frame } from '@phil8-li/open-resumable-chat-stream/sequence'
 import { createStreamSession } from '@phil8-li/open-resumable-chat-stream/session'
 import { createFairSender, parseStreamRequest } from '@phil8-li/open-resumable-chat-stream/sender'
 import { isKnownEvent, parseEvent } from '@phil8-li/open-resumable-chat-stream/events'
 import {
-  fetchFrames, fromFrames, fromMessages, fromReadableStream, fromSse, toSse,
+  fetchFrames, fromFrames, fromMessages, fromReadableStream, fromSse, toSse, type HttpErrorDetails,
 } from '@phil8-li/open-resumable-chat-stream/adapters'
 
 const subpaths = {
-  consumeDurable, consumeTwoPhase, settlePending, createReplayCheck,
+  consumeDisplayed, consumeDurable, consumeTwoPhase, openDurableLog, settlePending, createReplayCheck,
   createStreamSession, createFairSender, parseStreamRequest, isKnownEvent, parseEvent,
   fetchFrames, fromFrames, fromMessages, fromReadableStream, fromSse, toSse,
 }
@@ -224,6 +245,61 @@ const source = root.readFrames((async function* () {
 const stopped = await consumeTwoPhase(source, { apply: async (): Promise<Acceptance> => 'unknown' })
 if (stopped.status !== 'unknown' || settlePending(stopped.pending, 'applied').afterSequence !== 1 ||
     source.committed?.().afterSequence !== 0) throw Error('two-phase')
+
+// Display-confirmed consumption on both ordinary events and a FrameReader.
+const shownNotes: number[] = []
+const displayedList = await consumeDisplayed([{ sequence: 1, text: 'a' }, { sequence: 2, text: 'b' }], {
+  cursor: { stream: 'notes', afterSequence: 0 },
+  display: note => { shownNotes.push(note.sequence) },
+  save: () => {},
+})
+if (displayedList.cursor.afterSequence !== 2 || shownNotes.join() !== '1,2') throw Error('consumeDisplayed-list')
+const displayedReader = await consumeDisplayed(
+  readResumableFrames(connect, { cursor: { stream: 'task', afterSequence: 0 }, parse: parseEvent }),
+  { display: () => {}, save: () => {} },
+)
+if (displayedReader.end !== 'completed') throw Error('consumeDisplayed-reader')
+
+// Durable server log with an in-memory store.
+let logSaved: Checkpoint<number> | undefined
+const logLines: Uint8Array[] = []
+const durableStore: DurableLogStore<number> = {
+  load: async () => logSaved,
+  save: async (_, cp) => { logSaved = cp },
+  readLines: async () => {
+    const total = logLines.reduce((n, b) => n + b.byteLength, 0)
+    const out = new Uint8Array(total)
+    let off = 0
+    for (const chunk of logLines) { out.set(chunk, off); off += chunk.byteLength }
+    return out
+  },
+  appendLines: async (_, lines) => { logLines.push(lines) },
+  forgetLines: async () => {},
+}
+const durableLog = await openDurableLog<{ rows: number }, number>({
+  stream: 'srv', store: durableStore, initial: () => 0, apply: (n, frame) => n + frame.data.rows,
+})
+await durableLog.append({ rows: 4 })
+await durableLog.close()
+if (durableLog.checkpoint().state !== 4) throw Error('openDurableLog')
+
+// Opt-in HTTP error body extraction.
+const failingConnect = fetchFrames({
+  request: () => ({ url: 'https://example.test/fail' }),
+  fetch: async () => new Response(JSON.stringify({ error: { message: 'Quota exceeded' } }), {
+    status: 429, headers: { 'content-type': 'application/json' },
+  }),
+  errorDetails: true,
+})
+let httpDetails: HttpErrorDetails | undefined
+try {
+  await failingConnect({ stream: 's', afterSequence: 0 })
+  throw Error('expected 429')
+} catch (err) {
+  if (!(err instanceof root.StreamInterruptedError)) throw Error('expected StreamInterruptedError')
+  httpDetails = err.http
+}
+if (httpDetails?.message !== 'Quota exceeded') throw Error('errorDetails')
 TS
 "$root/node_modules/.bin/tsc" --noEmit --strict --exactOptionalPropertyTypes --noUncheckedIndexedAccess --target es2022 --module nodenext consumer.mts tasks.mts
 node --experimental-strip-types consumer.mts

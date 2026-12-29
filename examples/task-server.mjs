@@ -73,6 +73,8 @@ export function createTaskServer(options = {}) {
       const url = new URL(req.url ?? "/", "http://127.0.0.1")
 
       // GET /stream?stream=chat&after=0&epoch=run-1
+      // WARNING: local demo without authentication. Check who may read `streamName` before reading `logs.get(streamName)`,
+      // and return 403/404 to refuse unauthorized callers.
       if (req.method === "GET" && url.pathname === "/stream") {
         const streamName = url.searchParams.get("stream") ?? "chat"
         const afterParam = url.searchParams.get("after") ?? "0"
@@ -204,6 +206,8 @@ export function createTaskServer(options = {}) {
         const linkId = `link-${++nextLinkId}`
         const closeWhenDone = body && typeof body === "object" && body.closeWhenDone === true
         const sender = createFairSender({
+          // WARNING: returning logs.get(name) unchecked lets everyone who reaches this port read any stream.
+          // Check who may read `name` from `req` here, and return undefined to refuse.
           resolve: name => logs.get(name),
           onCancel: name => {
             cancelled.push(name)

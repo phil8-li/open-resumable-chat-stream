@@ -14,7 +14,7 @@ Repository: https://github.com/phil8-li/open-resumable-chat-stream
 The package is not on the npm registry. Install one commit:
 
 ```sh
-npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/8511afcdcb2410bea4273e28e391ff5ce6a9e564
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/4f89cb235c0fb94fb821bf3cb3652a76b9d20f4e
 ```
 
 ## Step 2: Check the installation
@@ -65,7 +65,12 @@ export function startTask(stream) {
 // GET /stream?stream=<name>&after=<sequence>&epoch=<epoch>
 export async function serve(req, res) {
   const query = new URL(req.url, "http://localhost").searchParams
-  const sender = createFairSender({ resolve: stream => logs.get(stream), closeWhenDone: true }) // authorize here
+  const sender = createFairSender({
+    // WARNING: `stream => logs.get(stream)` lets everyone who reaches this route read any stream.
+    // Check the user of `req` here, and return undefined to refuse.
+    resolve: stream => logs.get(stream),
+    closeWhenDone: true,
+  })
   try {
     sender.request(parseStreamRequest({
       type: "open", stream: query.get("stream"), afterSequence: Number(query.get("after")), epoch: query.get("epoch") ?? undefined,
@@ -98,4 +103,4 @@ npm test
 npm run test:integration
 ```
 
-Expected: 0 type errors, 300 tests pass, and the packed archive works in an empty project. Then read https://github.com/phil8-li/open-resumable-chat-stream/blob/main/AGENTS.md
+Expected: 0 type errors, 372 tests pass, and the packed archive works in an empty project. Then read https://github.com/phil8-li/open-resumable-chat-stream/blob/main/AGENTS.md
