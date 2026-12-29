@@ -1,105 +1,137 @@
-// Shared motion for the open-source landing pages. MIT. No dependencies.
+// Shared motion v4 for the open-source landing pages. MIT. No dependencies.
 // import { initFamily, copyText, announce } from "./family-motion.js"; initFamily();
+// It never listens to the wheel or to touch, never snaps the scroll, and never changes what a visitor typed.
 const reduce = matchMedia("(prefers-reduced-motion: reduce)");
-const finePointer = matchMedia("(hover: hover) and (pointer: fine)");
-const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+const clamp = (n, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, n));
 const html = document.documentElement;
 const quiet = { passive: true };
 
-/* Hero cover. The paper rises over a pinned hero; the hero contents fall back on a spring. */
-export function initCover() {
-  const hero = document.querySelector("[data-hero]");
-  const scene = hero?.querySelector("[data-hero-scene]");
-  const paper = document.querySelector("[data-paper]");
+/* Scroll choreography: the paper covers the hero, one beat steps through its states, the page lifts off the footer. */
+export function initScroll() {
   const nav = document.querySelector("[data-nav]");
-  const footer = document.querySelector("footer");
-  if (!hero || !scene || !paper) return;
-  let target = 0, x = 0, v = 0, last = 0, frame = 0, queued = false;
+  const main = document.querySelector("main");
+  const hero = document.querySelector("[data-hero]");
+  const paper = document.querySelector("[data-paper]");
+  const footer = document.querySelector("[data-footer]");
+  const chapters = paper ? [...paper.querySelectorAll(":scope > [data-scheme]")] : [];
+  const beats = [...document.querySelectorAll("[data-beat]")].map((root) => ({
+    root, pin: root.querySelector(".beat-pin"),
+    frames: [...root.querySelectorAll(".beat-stage > *")], buttons: [...root.querySelectorAll(".beat-nav button")],
+  }));
+  if (!main || !paper) return;
 
-  const paint = () => {
-    const still = reduce.matches || x < 0.0005;
-    scene.style.setProperty("--hero-scale", still ? "1" : (1 - 0.14 * x).toFixed(4));
-    scene.style.setProperty("--hero-radius", still ? "0px" : `${(16 * x).toFixed(2)}px`);
-  };
-  const step = (now) => {
-    const dt = Math.min(1 / 30, (now - last) / 1000);
+  // The height with the phone's address bar open. It does not change while the bar slides away, so no pin flips mid-scroll.
+  const probe = document.createElement("div");
+  probe.style.cssText = "position:absolute;top:0;width:0;height:100svh;visibility:hidden;pointer-events:none";
+  document.body.append(probe);
+
+  let target = 0, x = 0, last = 0, frame = 0, queued = false;
+  const settle = (now) => {
+    const k = 1 - Math.exp(-Math.min(64, now - last) / 40); // about 40 ms: follows the wheel, hides its steps
     last = now;
-    v += (170 * (target - x) - 26 * v) * dt;
-    x = clamp(x + v * dt, 0, 1);
-    const settled = Math.abs(target - x) < 0.0005 && Math.abs(v) < 0.005;
-    if (settled) { x = target; v = 0; }
-    paint();
-    frame = settled ? 0 : requestAnimationFrame(step);
+    x += (target - x) * k;
+    if (Math.abs(target - x) < 0.0005) x = target;
+    hero.style.setProperty("--hero-scale", (1 - 0.2 * x).toFixed(4));
+    frame = x === target ? 0 : requestAnimationFrame(settle);
   };
-  // Raw scroll position decides the nav ground and inert. Only the picture is smoothed.
+
+  const show = (beat, i) => {
+    if (Number(beat.root.dataset.at ?? -1) === i) return;
+    beat.root.dataset.at = i;
+    // Earlier frames stay in place under the new one, so the last result holds until it is covered.
+    beat.frames.forEach((el, n) => { el.classList.toggle("is-shown", n <= i); el.inert = n !== i; });
+    beat.buttons.forEach((el, n) => (n === i ? el.setAttribute("aria-current", "step") : el.removeAttribute("aria-current")));
+  };
+  const step = (beat) => {
+    const box = beat.root.getBoundingClientRect(), count = beat.frames.length;
+    const at = clamp(-box.top / (box.height - beat.pin.offsetHeight)) * count;
+    const old = Number(beat.root.dataset.at ?? -1);
+    let i = Math.min(count - 1, Math.floor(at));
+    if (old >= 0 && Math.abs(i - old) === 1 && Math.abs(at - Math.max(i, old)) < 0.06) i = old; // no flicker on a boundary
+    show(beat, i);
+  };
+
+  // One read per frame. Layout classes are never changed here.
   const read = () => {
     queued = false;
-    const top = paper.getBoundingClientRect().top;
-    const raw = clamp(1 - top / innerHeight, 0, 1);
+    const vh = innerHeight, still = reduce.matches;
+    const top = paper.getBoundingClientRect().top, end = main.getBoundingClientRect().bottom;
     if (nav) {
       const line = nav.offsetHeight;
-      const foot = footer ? footer.getBoundingClientRect().top <= line : false;
-      nav.dataset.on = foot ? "end" : top <= line ? "paper" : "stage";
+      const under = chapters.find((el) => { const r = el.getBoundingClientRect(); return r.top <= line && r.bottom > line; });
+      const on = end <= line ? "end" : top > line ? "stage" : under?.dataset.scheme ?? "white";
+      if (nav.dataset.on !== on) nav.dataset.on = on;
     }
-    hero.inert = !reduce.matches && raw >= 0.98 && !hero.contains(document.activeElement);
-    target = reduce.matches ? 0 : raw;
-    if (reduce.matches) { x = v = 0; paint(); }
-    else if (!frame && target !== x) { last = performance.now(); frame = requestAnimationFrame(step); }
+    if (hero) {
+      target = still ? 0 : clamp(1 - top / vh);
+      if (still) { x = 0; hero.style.setProperty("--hero-scale", "1"); }
+      else if (!frame && target !== x) { last = performance.now(); frame = requestAnimationFrame(settle); }
+    }
+    for (const beat of beats) if (beat.root.classList.contains("is-pinned")) step(beat);
+    if (footer) footer.style.setProperty("--foot", still ? "1" : clamp((vh - end) / Math.min(vh, footer.offsetHeight)).toFixed(3));
   };
   const queue = () => { if (!queued) { queued = true; requestAnimationFrame(read); } };
-  // A hero taller than the screen pins at its own bottom edge, so nothing in it is skipped.
+
+  // Layout decisions: on load, on resize and after the fonts arrive. Never during a scroll.
   const measure = () => {
-    hero.style.setProperty("--hero-top", `${Math.min(0, innerHeight - hero.offsetHeight)}px`);
-    queue();
+    const vh = innerHeight, small = probe.offsetHeight || vh, still = reduce.matches;
+    // Large text can make the bar taller. Every offset on the page follows its real height.
+    if (nav) html.style.setProperty("--nav-h", `${nav.offsetHeight}px`);
+    if (hero) {
+      // A hero taller than the screen pins at its own bottom edge, so nothing in it is skipped.
+      hero.style.setProperty("--hero-top", `${Math.min(0, vh - hero.offsetHeight)}px`);
+      html.classList.toggle("hero-flows", still || hero.offsetHeight > vh + 1);
+    }
+    // A pinned footer taller than the screen would hide its own top for good. That one scrolls normally.
+    const under = Boolean(footer) && !still && footer.offsetHeight <= small;
+    if (footer && footer.classList.contains("is-under") !== under) {
+      // The footer moves behind the page, where nobody sees it. Hide it for two frames, or browsers count a layout shift.
+      if (main.getBoundingClientRect().bottom > vh) {
+        footer.style.visibility = "hidden";
+        requestAnimationFrame(() => requestAnimationFrame(() => { footer.style.visibility = ""; }));
+      }
+      footer.classList.toggle("is-under", under);
+    }
+    for (const beat of beats) {
+      beat.root.style.setProperty("--steps", beat.frames.length);
+      beat.root.classList.add("is-pinned");
+      // Centered overflow is missing from scrollHeight, so measure the content itself.
+      const need = beat.pin.firstElementChild.offsetHeight + parseFloat(getComputedStyle(beat.pin).paddingTop) + 20;
+      if (still || need > small) {
+        beat.root.classList.remove("is-pinned");
+        delete beat.root.dataset.at;
+        for (const el of beat.frames) { el.inert = false; el.classList.remove("is-shown"); }
+        for (const el of beat.buttons) el.removeAttribute("aria-current");
+      }
+    }
+    read();
   };
-  // Keyboard focus must never land under the paper.
-  hero.addEventListener("focusin", (event) => {
-    const covered = paper.getBoundingClientRect().top < event.target.getBoundingClientRect().bottom;
-    if (covered && event.target.matches(":focus-visible")) scrollTo({ top: 0, behavior: "instant" });
+
+  for (const beat of beats) beat.buttons.forEach((button, n) => button.addEventListener("click", () => {
+    const box = beat.root.getBoundingClientRect(), travel = box.height - beat.pin.offsetHeight;
+    scrollTo({ top: scrollY + box.top + (travel * (n + 0.5)) / beat.frames.length, behavior: reduce.matches ? "instant" : "smooth" });
+  }));
+
+  // Keyboard focus must never sit under another layer. A pointer already hit something visible, so it never moves the page.
+  let pointer = false;
+  addEventListener("pointerdown", () => { pointer = true; }, { capture: true, passive: true });
+  addEventListener("keydown", () => { pointer = false; }, { capture: true, passive: true });
+  hero?.addEventListener("focusin", ({ target: el }) => {
+    if (!pointer && paper.getBoundingClientRect().top < el.getBoundingClientRect().bottom) scrollTo({ top: 0, behavior: "instant" });
   });
+  footer?.addEventListener("focusin", ({ target: el }) => {
+    if (!pointer && main.getBoundingClientRect().bottom > el.getBoundingClientRect().top) scrollTo({ top: html.scrollHeight, behavior: "instant" });
+  });
+
   addEventListener("scroll", queue, quiet);
   addEventListener("resize", measure, quiet);
-  new ResizeObserver(measure).observe(hero);
-  reduce.addEventListener("change", queue);
+  reduce.addEventListener("change", measure);
+  document.fonts?.ready.then(measure);
+  const sizes = new ResizeObserver(measure);
+  if (nav) sizes.observe(nav);
+  if (hero) sizes.observe(hero);
+  if (footer) sizes.observe(footer);
   measure();
-}
-
-/* Pointer tilt. Writes --tx and --ty from -1 to 1 on [data-stage-tilt]; the scene CSS decides what they do.
-   Keyboard focus aims the stage at the focused control, so both inputs get the same view. */
-export function initTilt() {
-  let scrolledAt = -1e3;
-  addEventListener("scroll", () => { scrolledAt = performance.now(); }, quiet);
-  for (const el of document.querySelectorAll("[data-stage-tilt]")) {
-    const area = el.closest("[data-tilt-area]") ?? el;
-    let tx = 0, ty = 0, x = 0, y = 0, last = 0, frame = 0, seen = false;
-    const write = () => { el.style.setProperty("--tx", x.toFixed(4)); el.style.setProperty("--ty", y.toFixed(4)); };
-    const tick = (now) => {
-      frame = 0;
-      if (!seen || reduce.matches) return;
-      const k = 1 - Math.exp(-Math.min(64, now - last) / 140);
-      last = now;
-      if (now - scrolledAt > 120) { x += (tx - x) * k; y += (ty - y) * k; write(); }
-      if (Math.abs(tx - x) + Math.abs(ty - y) > 0.002) frame = requestAnimationFrame(tick);
-    };
-    const wake = () => { if (!frame && seen && !reduce.matches) { last = performance.now(); frame = requestAnimationFrame(tick); } };
-    const aim = (cx, cy) => {
-      const box = area.getBoundingClientRect();
-      tx = clamp(((cx - box.left) / box.width) * 2 - 1, -1, 1);
-      ty = clamp(((cy - box.top) / box.height) * 2 - 1, -1, 1);
-      wake();
-    };
-    const rest = () => { tx = ty = 0; wake(); };
-    area.addEventListener("pointermove", (e) => { if (finePointer.matches) aim(e.clientX, e.clientY); }, quiet);
-    area.addEventListener("pointerleave", rest);
-    area.addEventListener("focusin", (e) => {
-      if (!e.target.matches(":focus-visible")) return;
-      const box = e.target.getBoundingClientRect();
-      aim(box.left + box.width / 2, box.top + box.height / 2);
-    });
-    area.addEventListener("focusout", rest);
-    reduce.addEventListener("change", () => { x = y = tx = ty = 0; write(); });
-    new IntersectionObserver(([entry]) => { seen = entry.isIntersecting; wake(); }).observe(area);
-  }
 }
 
 /* One polite live region for the whole page. */
@@ -133,6 +165,8 @@ export async function copyText(text, button) {
   return ok;
 }
 export function initCopy() {
+  // Code blocks are static, so their buttons are ready now. A repo enables its other copy buttons itself.
+  for (const button of document.querySelectorAll("button.copy:disabled")) button.disabled = false;
   document.addEventListener("click", (event) => {
     const button = event.target.closest?.("[data-copy]");
     if (!button) return;
@@ -141,38 +175,44 @@ export function initCopy() {
   });
 }
 
-/* Demo index. Buttons carry data-value; the list fires "index:change" with { value }. */
-export function initIndex() {
-  for (const list of document.querySelectorAll("[data-index]")) {
-    const items = [...list.querySelectorAll("button[data-value]")];
-    list.addEventListener("click", (event) => {
+/* A row of choices. Buttons carry data-value; the row fires "tabs:change" with { value }. */
+export function initTabs() {
+  for (const row of document.querySelectorAll("[data-tabs]")) {
+    row.addEventListener("click", (event) => {
       const button = event.target.closest("button[data-value]");
       if (!button) return;
-      for (const item of items) item.setAttribute("aria-pressed", String(item === button));
-      list.dispatchEvent(new CustomEvent("index:change", { bubbles: true, detail: { value: button.dataset.value } }));
+      for (const item of row.querySelectorAll("button[data-value]")) item.setAttribute("aria-pressed", String(item === button));
+      row.dispatchEvent(new CustomEvent("tabs:change", { bubbles: true, detail: { value: button.dataset.value } }));
     });
   }
 }
 
-/* Reveal. Everything is visible until this runs, and everything is visible again after two seconds. */
+/* Reveal once. Only items still below the fold are hidden, and there is no timer that shows everything early. */
 export function initReveal() {
-  const items = [...document.querySelectorAll("[data-reveal]")];
-  const show = (el) => el.classList.add("is-visible");
-  if (reduce.matches || !("IntersectionObserver" in window)) return items.forEach(show);
-  for (const el of items) if (el.getBoundingClientRect().top < innerHeight) show(el);
+  if (reduce.matches || !("IntersectionObserver" in window)) return;
   const observer = new IntersectionObserver((entries) => {
-    for (const entry of entries) if (entry.isIntersecting) { show(entry.target); observer.unobserve(entry.target); }
+    for (const { isIntersecting, target } of entries) if (isIntersecting) { target.classList.add("is-in"); observer.unobserve(target); }
   }, { threshold: 0.05 });
-  items.forEach((el) => observer.observe(el));
-  setTimeout(() => { items.forEach(show); observer.disconnect(); }, 2000);
+  for (const el of document.querySelectorAll("[data-reveal]")) {
+    if (el.getBoundingClientRect().top > innerHeight) { el.classList.add("will-rise"); observer.observe(el); }
+  }
+}
+
+/* The footer panels close with Escape or a press outside them. */
+export function initFolds() {
+  const open = () => document.querySelectorAll(".end details[open]");
+  addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    for (const el of open()) { if (el.contains(document.activeElement)) el.querySelector("summary").focus(); el.open = false; }
+  });
+  addEventListener("pointerdown", (event) => { for (const el of open()) if (!el.contains(event.target)) el.open = false; }, quiet);
 }
 
 export function initFamily() {
-  if (matchMedia("(max-width: 860px)").matches) document.querySelector("[data-more]")?.removeAttribute("open");
   initReveal();
   html.classList.add("motion-ready");
-  initCover();
-  initTilt();
+  initScroll();
   initCopy();
-  initIndex();
+  initTabs();
+  initFolds();
 }

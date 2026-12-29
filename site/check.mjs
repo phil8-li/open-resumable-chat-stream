@@ -205,10 +205,13 @@ pass("css-units", "no 100vw, vh, or transition: all");
   for (const file of ["fonts/InstrumentSans-wdth-wght-latin.woff2", "fonts/FragmentMono-latin.woff2", "family-motion.js"]) {
     if (!fs.existsSync(path.join(SITE, file))) fail("scene", `missing ${file}`);
   }
-  for (const hook of [/\sdata-hero(?=[\s>])/g, /\sdata-paper(?=[\s>])/g, /id="footer-stage"/g]) {
+  for (const hook of [/\sdata-hero(?=[\s>])/g, /\sdata-paper(?=[\s>])/g, /\sdata-beat(?=[\s>])/g, /id="footer-stage"/g]) {
     if (html.match(hook)?.length !== 1) fail("scene", `expected one ${hook}`);
   }
-  if (!failures.length) pass("scene", "hero, paper, footer, fonts and motion");
+  const factsList = html.match(/<ul\b[^>]*\bid="facts"[^>]*>([\s\S]*?)<\/ul>/)?.[1] || "";
+  const factItems = factsList.match(/<li\b/g) || [];
+  if (factItems.length !== 4) fail("scene", `expected 4 items in #facts, got ${factItems.length}`);
+  if (!failures.length) pass("scene", "hero, paper, beat, four facts, footer, fonts and motion");
 }
 
 // 6. Privacy & public-hygiene check (hashed banned terms so terms never appear in source)
