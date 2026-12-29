@@ -167,7 +167,8 @@ function createBrowserDurableStore(stream, writeDelayMs = 8) {
       await delay(writeDelayMs, signal)
       signal?.throwIfAborted()
       committedMessages.set(frame.sequence, frame.data)
-      // Call ack() ONLY AFTER durable persistence completes.
+      // ack() only frees the in-memory queue slot and saves nothing on its own;
+      // call it ONLY AFTER durable state and cursor persistence completes.
       checkpoint = ack()
       return checkpoint
     },
@@ -210,7 +211,7 @@ export async function runBrowserExample() {
   })
   for await (const { frame, ack } of directStream) {
     directDelivered.push(frame.data)
-    ack()
+    ack() // only frees the in-memory queue slot; save state and cursor before calling ack()
   }
   assertCondition(directDelivered.length === 2, "direct readFrames delivered 2 frames")
   assertCondition(directDelivered[1] === payloads[1], "UTF-8 CJK + emoji preserved across 1-byte splits")
