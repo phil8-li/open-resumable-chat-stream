@@ -62,7 +62,21 @@ function isByteChunk(value: unknown): value is Uint8Array {
   )
 }
 
+/** What a refused HTTP response said. Only with `errorDetails` of `fetchFrames`. */
+export type HttpErrorDetails = {
+  status: number
+  /** What the body was. Only "json" and "text" can give a message. "unusable": cut, broken, binary, or not an error text. */
+  body: "json" | "text" | "html" | "empty" | "unusable"
+  /** For a person, from the server. Show it as text, never as HTML. */
+  message?: string
+  code?: string | number
+  type?: string
+  /** The body was longer than 16 KiB, and `message` is its beginning. */
+  truncated?: true
+}
+
 export class ChatProtocolError extends Error {
+  declare readonly http?: HttpErrorDetails
   constructor(message: string, readonly code: ChatErrorCode = "PROTOCOL_ERROR") {
     super(message)
     this.name = "ChatProtocolError"

@@ -1,8 +1,8 @@
-import { ChatProtocolError, type ChatErrorCode } from "./decoder.js"
+import { ChatProtocolError, type ChatErrorCode, type HttpErrorDetails } from "./decoder.js"
 import { eventIdOf } from "./protocol.js"
 import type { Frame } from "./wire.js"
 
-export type { ChatErrorCode } from "./decoder.js"
+export type { ChatErrorCode, HttpErrorDetails } from "./decoder.js"
 export type { Frame } from "./wire.js"
 
 export type SequenceState = {
@@ -58,6 +58,7 @@ export type StreamInterruptedCode = "CONNECT_TIMEOUT" | "HTTP_STATUS" | "IDLE_TI
 
 /** The connection ended early. Not a protocol error, so readers classify it as recoverable. */
 export class StreamInterruptedError extends Error {
+  declare readonly http?: HttpErrorDetails
   constructor(message: string, readonly code: StreamInterruptedCode, readonly retryAfterMs?: number) {
     super(message)
     this.name = "StreamInterruptedError"

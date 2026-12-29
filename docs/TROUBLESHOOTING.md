@@ -34,5 +34,6 @@ const stream = readResumableFrames(connect, {
 | `INVALID_ACK` after a break | The event belongs to an old connection | Use `keepDeliveries`, and store `delivery.cursor`, not the result of a late `ack()`. |
 | `cursor` is missing in a copied delivery | It is a getter, and `{ ...delivery }` does not copy it | Read `delivery.cursor`. |
 | Installation works, but an import fails | An old Node.js version, or an internal path | The package has ES modules only. Use an entry from [API.md](API.md). |
+| `error.http` or `error.http.message` is missing on an HTTP error | `errorDetails` is off by default, or the response was HTML, broken JSON, binary, or an unsupported `Content-Type` | Pass `errorDetails: true` to `fetchFrames`, inspect `error.http.body`, and fall back to a generic text when `message` is absent. |
 
 Cannot find it? [All error codes](LIMITS.md#errors). For a bug report, `node stress.mjs --emit-repro <file>` shows how a small case with raw bytes looks; a failing test with [`createMemoryTransport`](API.md#transport) is even better.

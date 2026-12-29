@@ -1,4 +1,5 @@
 import { CHAT_STREAM_MAX_FRAME_BYTES, ChatNdjsonDecoder, ChatProtocolError } from "./decoder.js"
+import { readHttpError, withHttp, type HttpErrorBody } from "./http-error.js"
 import {
   ReplayWindowExpiredError,
   StreamInterruptedError,
@@ -13,6 +14,7 @@ import {
   type Frame,
 } from "./wire.js"
 
+export type { HttpErrorDetails } from "./decoder.js"
 export type { Cursor, Frame } from "./wire.js"
 
 const UTF8_ENCODER = new TextEncoder()
@@ -122,6 +124,8 @@ function parseRetryAfterMs(header: string | null): number | undefined {
     if (!Number.isFinite(seconds)) return MAX_RETRY_AFTER_MS
     return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000)
   }
+  // Every RFC 9110 HTTP-date contains alphabetic day/month names; reject numeric-only forms like "-1".
+  if (!/[a-z]/i.test(trimmed)) return undefined
   const timestamp = Date.parse(trimmed)
   if (Number.isNaN(timestamp)) return undefined
   return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, timestamp - Date.now()))
@@ -305,6 +309,8 @@ export type FetchFramesOptions = {
   ) => FetchFramesRequest | Promise<FetchFramesRequest>
   fetch?: typeof globalThis.fetch
   maxBytes?: number
+  /** Read up to 16 KiB of a refused response and put what it says into `error.http` (default false). */
+  errorDetails?: boolean
 }
 
 /**
@@ -328,6 +334,10 @@ export function fetchFrames(
   ) {
     throw new ChatProtocolError("The chat frame limit maxBytes is invalid.", "INVALID_OPTIONS")
   }
+  if (options.errorDetails !== undefined && typeof options.errorDetails !== "boolean") {
+    throw new ChatProtocolError("Invalid errorDetails", "INVALID_OPTIONS")
+  }
+  const errorDetails = options.errorDetails === true
 
   return async (cursor: Cursor, signal?: AbortSignal): Promise<AsyncIterable<Uint8Array>> => {
     const req = await options.request(cursor, signal)
@@ -354,12 +364,24 @@ export function fetchFrames(
       const mediaType = contentType.split(";")[0].trim().toLowerCase()
       if (mediaType === "text/html") {
         const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"))
-        await cancelBody(response)
-        cleanup()
-        throw new StreamInterruptedError(
-          `HTTP ${status} returned text/html.`,
-          "HTTP_STATUS",
-          retryAfterMs,
+        let htmlDetails: HttpErrorBody | undefined
+        if (errorDetails) {
+          try {
+            htmlDetails = await readHttpError(response, mergedSignal)
+          } finally {
+            cleanup()
+          }
+        } else {
+          await cancelBody(response)
+          cleanup()
+        }
+        throw withHttp(
+          new StreamInterruptedError(
+            `HTTP ${status} returned text/html.`,
+            "HTTP_STATUS",
+            retryAfterMs,
+          ),
+          htmlDetails?.details,
         )
       }
       if (response.body === null) {
@@ -376,12 +398,28 @@ export function fetchFrames(
       return bytes
     }
 
-    if (status === 409 || status === 410) {
-      let prefix: string | undefined
+    const replayGone = status === 409 || status === 410
+    let http: HttpErrorBody | undefined
+    if (errorDetails) {
       try {
-        prefix = await readBodyPrefix(response, NOTICE_BODY_LIMIT_BYTES, mergedSignal)
+        http = await readHttpError(response, mergedSignal, replayGone)
       } finally {
         cleanup()
+      }
+    }
+
+    if (replayGone) {
+      let prefix: string | undefined
+      if (http !== undefined) {
+        // A notice is one line. A pretty-printed one is the whole text.
+        const line = http.text?.trimStart().split("\n", 1)[0]
+        prefix = line !== undefined && isCompleteLineOrNonJson(line) ? line : http.text
+      } else {
+        try {
+          prefix = await readBodyPrefix(response, NOTICE_BODY_LIMIT_BYTES, mergedSignal)
+        } finally {
+          cleanup()
+        }
       }
       let requested = cursor.afterSequence
       let earliest = 0
@@ -413,27 +451,36 @@ export function fetchFrames(
           // Ignore unparseable notice body; fall back to cursor and zeros.
         }
       }
-      throw new ReplayWindowExpiredError({
-        stream: cursor.stream,
-        requestedAfterSequence: requested,
-        earliestSequence: earliest,
-        latestSequence: latest,
-        message: `HTTP ${status}: replay window expired.`,
-        ...(reason !== undefined && { reason }),
-        ...(epoch !== undefined && { epoch }),
-      })
+      throw withHttp(
+        new ReplayWindowExpiredError({
+          stream: cursor.stream,
+          requestedAfterSequence: requested,
+          earliestSequence: earliest,
+          latestSequence: latest,
+          message: `HTTP ${status}: replay window expired.`,
+          ...(reason !== undefined && { reason }),
+          ...(epoch !== undefined && { epoch }),
+        }),
+        http?.details,
+      )
     }
 
     if (status === 408 || status === 425 || status === 429 || (status >= 500 && status < 600)) {
-      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"))
-      await cancelBody(response)
+      const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after")) ?? http?.retryAfterMs
+      if (http === undefined) await cancelBody(response)
       cleanup()
-      throw new StreamInterruptedError(`HTTP ${status} response.`, "HTTP_STATUS", retryAfterMs)
+      throw withHttp(
+        new StreamInterruptedError(`HTTP ${status} response.`, "HTTP_STATUS", retryAfterMs),
+        http?.details,
+      )
     }
 
-    await cancelBody(response)
+    if (http === undefined) await cancelBody(response)
     cleanup()
-    throw new ChatProtocolError(`HTTP ${status} request rejected.`, "REQUEST_REJECTED")
+    throw withHttp(
+      new ChatProtocolError(`HTTP ${status} request rejected.`, "REQUEST_REJECTED"),
+      http?.details,
+    )
   }
 }
 

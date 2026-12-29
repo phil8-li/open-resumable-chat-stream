@@ -369,7 +369,7 @@ function toSse(source: AsyncIterable<Uint8Array>): AsyncIterable<Uint8Array>
 function fromFrames<T>(frames: Iterable<Frame<T>> | AsyncIterable<Frame<T>>): AsyncIterable<Uint8Array>
 ```
 
-`FetchFramesOptions` is `{ request, fetch?, maxBytes? }`. `request(cursor, signal)` returns a `FetchFramesRequest`: `{ url, init? }`. `FromMessagesOptions` is `{ maxBufferedBytes?, signal? }`. `FromSseOptions` is `{ maxBytes? }`. `MessageSource` and `MessageEventLike` describe the parts of a `WebSocket`, `MessagePort` or `Worker` that are used. [Rules of each adapter](TRANSPORTS.md)
+`FetchFramesOptions` is `{ request, fetch?, maxBytes?, errorDetails? }`. `request(cursor, signal)` returns a `FetchFramesRequest`: `{ url, init? }`. With `errorDetails: true`, refused HTTP responses attach `HttpErrorDetails` to `error.http` (re-exported here, from `/decoder` and `/sequence`). `FromMessagesOptions` is `{ maxBufferedBytes?, signal? }`. `FromSseOptions` is `{ maxBytes? }`. `MessageSource` and `MessageEventLike` describe the parts of a `WebSocket`, `MessagePort` or `Worker` that are used. [Rules of each adapter](TRANSPORTS.md)
 
 ## `/events`
 
@@ -394,7 +394,19 @@ class ChatNdjsonDecoder {
   detach(): void
   readonly decodedBytes: number; readonly bufferedBytes: number; readonly lastLineBytes: number
 }
-class ChatProtocolError extends Error { constructor(message: string, code?: ChatErrorCode); readonly code: ChatErrorCode }
+type HttpErrorDetails = {
+  status: number
+  body: "json" | "text" | "html" | "empty" | "unusable"
+  message?: string
+  code?: string | number
+  type?: string
+  truncated?: true
+}
+class ChatProtocolError extends Error {
+  constructor(message: string, code?: ChatErrorCode)
+  readonly code: ChatErrorCode
+  readonly http?: HttpErrorDetails
+}
 const CHAT_STREAM_MAX_FRAME_BYTES = 8_388_608
 ```
 
@@ -410,7 +422,7 @@ class ReplayWindowExpiredError extends IncompleteChatStreamError {
 }
 class StreamInterruptedError extends Error {
   constructor(message: string, code: StreamInterruptedCode, retryAfterMs?: number)
-  readonly code: StreamInterruptedCode; readonly retryAfterMs?: number
+  readonly code: StreamInterruptedCode; readonly retryAfterMs?: number; readonly http?: HttpErrorDetails
 }
 type ReplayExpiryReason = "evicted" | "ahead" | "epoch"
 type StreamInterruptedCode = "CONNECT_TIMEOUT" | "HTTP_STATUS" | "IDLE_TIMEOUT" | "STREAM_INCOMPLETE"
