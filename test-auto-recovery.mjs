@@ -50,7 +50,18 @@ const mixedAfter = count => {
 
 /** Continues the run in `dir`, says what it found and what was confirmed, and dies at `step`. */
 async function crashChild({ dir, step, occurrence, total }) {
-  const say = message => writeSync(1, `${JSON.stringify(message)}\n`)
+  const say = message => {
+    let bytes = Buffer.from(`${JSON.stringify(message)}\n`)
+    while (bytes.length) {
+      try {
+        bytes = bytes.subarray(writeSync(1, bytes))
+      } catch (error) {
+        // The pipe is full until the parent reads.
+        if (error.code !== "EAGAIN") throw error
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)
+      }
+    }
+  }
   let seen = 0
   const at = name => {
     if (name !== step || ++seen < occurrence) return
