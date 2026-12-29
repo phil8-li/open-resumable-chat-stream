@@ -4,7 +4,7 @@ A server keeps one log (`createReplayBuffer`) for each stream and creates one se
 The sender holds a position, a limit and a priority for each stream, and no payload. When the connection can take bytes, it copies one page from the shared logs.
 
 - **Authorization is yours.** `resolve(stream)` runs for each `open`. Return `undefined` to refuse.
-- **Durable storage and snapshots are yours.** The log is in memory.
+- **Durable storage is yours.** `createReplayBuffer` is in memory. [`openDurableLog`](#recover-by-itself-opendurablelog) writes to your store and saves the state.
 - **A client that leaves does not stop the task.** Only `cancel` calls `onCancel(stream)`. Stop the producer there, and end its log.
 
 ## Quick start
@@ -107,7 +107,49 @@ For the same reason, do not answer 204 for a finished stream.
 
 A new process counts from 1 again. Without an `epoch`, a client at sequence 3 takes events 4 and 5 of the new run as the continuation of the old one, and nobody sees an error. So give every new run a new `epoch`. A client of the old run then gets `reason: "epoch"` and asks for a snapshot.
 
+### Recover by itself: `openDurableLog`
+
+You give a function for the state and a store. After a restart, the same call continues the same run:
+
+```js
+import { createFairSender, openDurableLog } from "@phil8-li/open-resumable-chat-stream"
+
+const task = await openDurableLog({
+  stream: "import-1",
+  store, // createFileLogStore(folder) of examples/file-durable-recovery.mjs, or five functions for your database
+  initial: () => ({ rows: 0 }),
+  apply: (state, { data }) => ({ rows: state.rows + data.rows }),
+})
+await task.append({ rows: 3 }) // stored first, then the senders have it
+const sender = createFairSender({ resolve: stream => (stream === "import-1" ? task.log : undefined) }) // check here who may read it
+const snapshot = task.checkpoint() // the answer for a client that was away for too long: { state, cursor }
+```
+
+- **A start** loads the saved state, applies only the lines after it, and fills the log in memory again, so a client that is a little behind needs no snapshot. A client that is further behind gets `reason: "evicted"`. Answer its [`snapshot`](RECOVERY.md#survive-a-crash-consumedurable) request with `checkpoint()`.
+- **An event** goes through `apply`, then into the store, then to the senders and into `checkpoint()`. If `apply` throws, `append` rejects, nothing is stored, and the log goes on. `apply` gets the event as a restart reads it: after JSON, without `undefined` fields.
+- **The state** is saved when half of `snapshotEveryFrames` or `snapshotEveryBytes` is reached. The appends go on beside it. If the save is slow, they wait at the full limit. So a restart applies at most `snapshotEveryFrames` lines, 4,096 by default.
+- **Calls that come during a write** go into the next one together. Do not await each `append` alone if you have many events.
+- **After a failed write or save,** every call rejects with that error, and nothing is tried again. Open the log again.
+- **After a crash, the log can have an event whose `append` never resolved.** The producer continues after `checkpoint().cursor` and does not add it again. Delivery to the clients is at least once, as always.
+- **One process owns a stream.** There is no lock. For a new run, use another name or delete what is stored.
+- **`close()`** saves the state before a planned stop. Without it, the next start only has more lines to apply.
+
+[examples/file-durable-recovery.mjs](../examples/file-durable-recovery.mjs) has the store on plain files. Copy it into your project. It uses `node:fs/promises` and `node:path` only:
+
+| The process dies | What is on the disk | The next start |
+| --- | --- | --- |
+| while it writes lines, before the fsync | lines without their closing empty line | cuts them off. That `append` never resolved. |
+| after the empty line, before the fsync | whole lines | keeps the event, and makes it durable first |
+| after the fsync, before the state in memory changes | whole lines | applies them |
+| while it writes the state, or before the rename | a temporary file | uses the old state and more lines, deletes the file |
+| after the rename | the new state and old lines | skips the lines that the state covers |
+| while it deletes old lines | some old files | deletes the rest |
+
+A damaged line in the middle always throws. The tests kill a real process with `SIGKILL` 192 times: 12 times at each step, and 48 times at any time. A power cut was tested only with a model of a disk in memory. If a disk writes the closing empty line of the last append and not the lines before it, the next start throws and does not guess.
+
 ### Continue the same run
+
+`openDurableLog` does this for you. Do it by hand only if you need another order.
 
 **WARNING: keep an epoch only if no client can have an event that is not in storage.** If a client received event 9 and storage lost it, the new process gives the number 9 to another event, and the client drops that one as a repeat. Nobody sees an error. If you cannot be sure, start with a new `epoch`.
 

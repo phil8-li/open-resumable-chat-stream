@@ -4,6 +4,7 @@ import { readResumableFrames, type FrameDelivery, type ResumableConnect, type Re
 import type { ReplayWindowExpiredError } from "./sequence.js"
 import { checkpointCursor, isStreamEnd, type Cursor, type Frame, type StreamEnd } from "./wire.js"
 
+export * from "./recovery.js"
 export type { FrameDelivery, ResumableConnect, ResumableFramesOptions } from "./reader.js"
 export type { Cursor, Frame, StreamEnd } from "./wire.js"
 

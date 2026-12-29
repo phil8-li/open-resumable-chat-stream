@@ -97,6 +97,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | `session.ts` | One connection that repairs itself, one iterator for each stream | `/session` |
 | `parts.ts` | Cuts a large value into lines | internal |
 | `replay.ts` | The log | `/replay` |
+| `recovery.ts` | `openDurableLog`: the log, your state and your store, in the right order | `/durable` |
 | `sender.ts` | The fair sender, `parseStreamRequest` | `/sender` |
 | `adapters.ts` | Transports to and from NDJSON bytes | `/adapters` |
 | `events.ts` | Optional event types. It imports nothing. | `/events` |
@@ -115,6 +116,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | A stream without room parks and opens again | To block everything stops 99 other tasks. To drop events loses data. |
 | Event types live in `data` | A reader of 0.1.0 removes unknown fields of the envelope. |
 | State and cursor are one write | Two writes lose or repeat an event when the process dies between them. |
+| `openDurableLog` stores the lines first and the state from time to time | To save a large state for each event is slow. Lines alone make every restart slower than the one before. Together, a restart has a limit. |
 | Two-phase acceptance is a wrapper above the reader | Transport breaks and external-effect outcomes need different policies. Separating `validate -> apply -> ack()` lets hosts persist `PendingEvent` and reconcile `unknown` outcomes without retrying consumer errors or changing 0.1.0 defaults. |
 | Replay verification is opt-in, bounded and reader-only | Comparing repeats requires bounded memory and a host-defined `eventId`. Keeping `createReplayCheck` opt-in preserves default overhead, and distinguishing `"evicted"` from `"duplicate"` avoids claiming equality after eviction or restart. |
 

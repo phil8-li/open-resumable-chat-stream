@@ -25,6 +25,8 @@ The times are from a very busy development machine. A free one is faster. `test:
 
 More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test test-tasks.mjs`. Each seed is another schedule of breaks, restarts and evictions, and the same seed gives the same schedule.
 
+More restarts on real files: `DURABLE_EVENTS=1000000 DURABLE_RESTARTS=1000 node --test test-auto-recovery.mjs`.
+
 ## Which file tests what
 
 | File | Subject | Method |
@@ -33,6 +35,7 @@ More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test t
 | [test-wire.mjs](../test-wire.mjs) | Scanner, encoder, events, adapters | The new scanner against a frozen copy of the old decoder: every cut of a corpus and 20,000 random changes |
 | [test-log.mjs](../test-log.mjs) | Log, parts, `restore`, sender | 50,000 random operations against a plain array |
 | [test-recovery.mjs](../test-recovery.mjs) | Receive rules, readers, retry, `consumeDurable` | Virtual clock for outages. 100 real `SIGKILL` at four points. |
+| [test-auto-recovery.mjs](../test-auto-recovery.mjs) | `openDurableLog` and the file store of [examples/file-durable-recovery.mjs](../examples/file-durable-recovery.mjs) | 1,000,000 events with 1,000 restarts on a disk in memory, 100,000 events with 100 restarts on real files, 192 real `SIGKILL` at 12 steps and at any time, power cuts in a model of a disk |
 | [test-two-phase.mjs](../test-two-phase.mjs) | Two-phase effects and bounded replay checks | Failures before and after a write, interrupted transports, snapshots, replay mismatches and callback rejections |
 | [test-adversarial.mjs](../test-adversarial.mjs) | Multi-stream epoch swaps, tail cuts, weather station faults and equivalence | Seeded fault schedules (10,000 events × 100 schedules), negative controls, and session abort checks; see also [examples/weather-two-phase.mjs](../examples/weather-two-phase.mjs) and [bench-two-phase.mjs](../bench-two-phase.mjs) |
 | [test-mux.mjs](../test-mux.mjs) | Multiplexer and session | 3,000 random schedules of 20 streams against a model. Compiles a strict consumer of 0.1.0. |

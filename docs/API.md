@@ -192,6 +192,47 @@ For each event:
 
 Stream errors are thrown; an error while closing the source after a stop does not hide the `rejected`, `unknown` or `stale` result. When the source finishes, `end` comes from the last frame or `source.ended` (even when no new event arrived). `PendingEvent` is plain JSON. Reconcile the effect **before reopening the same run**. `settlePending` returns a fresh copy of `pending.cursor` for `"applied"` or `pending.committed` for `"not_applied"`; it does not write to storage or check whether a new run has started. [Guide and failure table](RECOVERY.md#two-phase-consumption-without-a-database)
 
+### A log that survives a restart
+
+```ts
+function openDurableLog<T, S>(options: DurableLogOptions<T, S>): Promise<DurableLog<T, S>>
+type DurableLogStore<S> = CheckpointStore<S> & {
+  readLines(stream: string): Promise<Uint8Array>
+  appendLines(stream: string, lines: Uint8Array, through: number): Promise<void>
+  forgetLines(stream: string, through: number): Promise<void>
+}
+```
+
+The server side of `consumeDurable`: it stores each event, saves your state, and continues the same run after a restart. [Guide](SERVER.md#recover-by-itself-opendurablelog)
+
+| `DurableLogOptions` | Default | Meaning |
+| --- | --- | --- |
+| `stream`, `store` | required | The name, and your storage. |
+| `initial` | required | `() => state` before the first event. |
+| `apply` | required | `(state, frame) => next state`. Synchronous. Changes neither the old state nor the event. Runs again for some events after a restart. |
+| `snapshotEveryFrames` | 4,096 | The most lines that a restart applies. A save starts at half of them. |
+| `snapshotEveryBytes` | 64 MiB | The same for the bytes of these lines. |
+| `maxPendingBytes` | 32 MiB | Bytes given to `append` that the store does not have yet. |
+| `epoch` | a random UUID | The name of a new run. A stored run keeps its own. |
+| `maxFrames`, `maxBytes`, `maxFrameBytes`, `maxValueBytes` | as `/replay` | The log in memory. |
+
+| `DurableLog` | Meaning |
+| --- | --- |
+| `append(data, cursor?)`, `end(data, end?, cursor?)` | Resolve with the `Cursor` of the event when the store has it. Then the senders see it. Await them, or handle their errors. |
+| `log` | A `SenderLog` for `resolve` of a sender, or for `log.page()`. Only for reading. |
+| `checkpoint()` | `Checkpoint<S>`: the state and the cursor that it covers. Only stored events count. |
+| `stats()` | `DurableLogStats`: `restoredFrames` and `replayedFrames` of the last start, `unsavedFrames`, `unsavedBytes`, `pendingBytes`, `snapshots`. |
+| `close()` | Finishes the writes and saves the state. The next start then applies nothing. Throws the error of a write that failed. |
+
+| `DurableLogStore` | Must | May |
+| --- | --- | --- |
+| `load`, `save` | as a [`CheckpointStore`](RECOVERY.md#stores) | |
+| `readLines` | give all kept lines in order, without an append that a crash cut | |
+| `appendLines` | store all lines or none, and resolve when they survive a crash | use `through`, the last sequence, as a key: one row of a table for each call |
+| `forgetLines` | remove the lines up to `through`, the oldest first | keep more than asked |
+
+`save` can run beside the other calls. Nothing else overlaps.
+
 ## `/session`
 
 ```ts

@@ -1,0 +1,232 @@
+import { CHAT_STREAM_MAX_FRAME_BYTES, ChatProtocolError } from "./decoder.js";
+import { drained } from "./protocol.js";
+import { reader } from "./reader.js";
+import { createReplayBuffer } from "./replay.js";
+import { IncompleteChatStreamError } from "./sequence.js";
+import { checkpointCursor } from "./wire.js";
+function join(items) {
+    const joined = new Uint8Array(items.reduce((size, { lines }) => size + lines.byteLength, 0));
+    let offset = 0;
+    for (const { lines } of items) {
+        joined.set(lines, offset);
+        offset += lines.byteLength;
+    }
+    return joined;
+}
+/**
+ * A log that continues the same run after a restart. Each event is stored before a sender can see it. The state is
+ * saved from time to time, so a start loads it and applies only the lines after it.
+ * One process owns a stream. After a failed write, every later call fails with the same error: open the log again.
+ */
+export async function openDurableLog(options) {
+    const { store, initial, apply, snapshotEveryFrames = 4096, snapshotEveryBytes = 67_108_864, maxPendingBytes = 33_554_432, ...bufferOptions } = options ?? {};
+    createReplayBuffer(bufferOptions); // checks its options before the store is touched
+    for (const name of ["load", "save", "readLines", "appendLines", "forgetLines"]) {
+        if (typeof store?.[name] !== "function")
+            throw new ChatProtocolError(`Invalid store: it needs ${name}`, "INVALID_OPTIONS");
+    }
+    for (const [name, hook] of Object.entries({ initial, apply })) {
+        if (typeof hook !== "function")
+            throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS");
+    }
+    for (const [name, limit] of Object.entries({ snapshotEveryFrames, snapshotEveryBytes, maxPendingBytes })) {
+        if (!Number.isSafeInteger(limit) || limit < 1)
+            throw new ChatProtocolError(`Invalid ${name}`, "INVALID_OPTIONS");
+    }
+    const { stream, maxValueBytes = CHAT_STREAM_MAX_FRAME_BYTES } = bufferOptions;
+    function settled(state) {
+        if (drained(state))
+            throw new ChatProtocolError("Expected initial and apply to return a state, not a promise", "INVALID_CALLBACK");
+        return state;
+    }
+    // --- Start: the stored state, then the lines after it ---
+    const stored = await store.load(stream);
+    const lines = await store.readLines(stream);
+    const from = checkpointCursor(stored?.cursor ?? { stream, afterSequence: 0 });
+    if (from.stream !== stream)
+        throw new ChatProtocolError("The checkpoint belongs to another stream", "INVALID_CURSOR");
+    let state = stored == null ? settled(initial()) : stored.state;
+    // The reader has the receive rules: it drops the lines that the state covers, and finds a gap or another run.
+    const input = reader(from, value => value, Math.min(maxValueBytes, Number.MAX_SAFE_INTEGER));
+    input.push(lines, frame => { state = settled(apply(state, frame)); });
+    if (input.stats().bufferedBytes > 0)
+        throw new ChatProtocolError("The stored lines end inside an event", "INVALID_FRAME");
+    // A stored run keeps its name, or its clients would all need a snapshot.
+    const epoch = input.cursor().epoch ?? bufferOptions.epoch ?? globalThis.crypto?.randomUUID?.();
+    if (epoch === undefined)
+        throw new ChatProtocolError("This runtime cannot make an epoch. Pass epoch.", "INVALID_OPTIONS");
+    let cursor = { ...input.cursor(), epoch };
+    const limits = { ...bufferOptions, epoch };
+    const log = createReplayBuffer(lines.byteLength > 0 ? limits : { ...limits, after: cursor });
+    const { frames: restoredFrames } = log.restore(lines);
+    if (log.latestCursor().afterSequence !== cursor.afterSequence || (stored?.end !== undefined && log.ended === undefined)) {
+        throw new IncompleteChatStreamError("The stored lines end before the stored state");
+    }
+    const replayedFrames = cursor.afterSequence - from.afterSequence;
+    // --- Run ---
+    /** Makes the lines before anybody can see them. Empty between two calls. */
+    let staged = createReplayBuffer({ ...limits, after: cursor });
+    let nextState = state;
+    let applying = false;
+    let queue = [];
+    let pendingBytes = 0;
+    let unsavedFrames = replayedFrames;
+    let unsavedBytes = replayedFrames > 0 ? lines.byteLength : 0;
+    let snapshots = 0;
+    /** Lines up to here can go. A crash can come between a save and this step, so a start does it again. */
+    let covered = Math.min(from.afterSequence, log.evictedBefore() - 1);
+    let writing;
+    let saving;
+    let failure;
+    let closed = false;
+    const checkpoint = () => ({ state, cursor: { ...cursor }, ...(log.ended !== undefined && { end: log.ended }) });
+    function refuse(items, error) {
+        for (const { lines, reject } of items) {
+            pendingBytes -= lines.byteLength;
+            reject(error);
+        }
+    }
+    function fail(error) {
+        failure ??= { error };
+        refuse(queue, failure.error);
+        queue = [];
+    }
+    function save() {
+        if (saving !== undefined || failure !== undefined)
+            return;
+        const saved = checkpoint(), frames = unsavedFrames, bytes = unsavedBytes;
+        saving = Promise.resolve()
+            .then(() => store.save(stream, saved))
+            .then(() => {
+            snapshots++;
+            unsavedFrames -= frames;
+            unsavedBytes -= bytes;
+            // The lines in memory stay in the store too, so that a client that is a little behind needs no snapshot.
+            covered = Math.min(saved.cursor.afterSequence, log.evictedBefore() - 1);
+        })
+            .catch(fail)
+            .then(() => {
+            saving = undefined;
+            write();
+        });
+    }
+    /** What fits, so that the next start applies no more than the limits allow. One value always fits. */
+    function take() {
+        let frames = unsavedFrames, bytes = unsavedBytes, count = 0;
+        for (const item of queue) {
+            if (frames > 0 && (frames + item.frames > snapshotEveryFrames || bytes + item.lines.byteLength > snapshotEveryBytes))
+                break;
+            frames += item.frames;
+            bytes += item.lines.byteLength;
+            count++;
+        }
+        return queue.splice(0, count);
+    }
+    async function writeAll() {
+        while (failure === undefined) {
+            if (covered > 0) {
+                const through = covered;
+                covered = 0;
+                await store.forgetLines(stream, through);
+            }
+            if (2 * unsavedFrames >= snapshotEveryFrames || 2 * unsavedBytes >= snapshotEveryBytes)
+                save();
+            const batch = take();
+            const last = batch.at(-1);
+            if (last === undefined) {
+                if (queue.length === 0)
+                    return;
+                save();
+                await saving;
+                continue;
+            }
+            try {
+                await store.appendLines(stream, join(batch), last.cursor.afterSequence);
+            }
+            catch (error) {
+                refuse(batch, error);
+                throw error;
+            }
+            for (const item of batch) {
+                state = item.state;
+                cursor = item.cursor;
+                unsavedFrames += item.frames;
+                unsavedBytes += item.lines.byteLength;
+                pendingBytes -= item.lines.byteLength;
+                if (item.end === undefined)
+                    log.append(item.data, item.position);
+                else
+                    log.end(item.data, item.end, item.position);
+                item.resolve({ ...item.cursor });
+            }
+        }
+    }
+    function write() {
+        if (failure !== undefined)
+            return;
+        writing ??= writeAll().catch(fail).then(() => {
+            writing = undefined;
+            if (queue.length > 0 || covered > 0)
+                write();
+        });
+    }
+    function add(data, end, position) {
+        if (failure !== undefined)
+            throw failure.error;
+        if (closed)
+            throw new ChatProtocolError("The log is closed", "READER_CLOSED");
+        if (log.ended !== undefined)
+            throw new ChatProtocolError("The log has ended", "STREAM_ENDED");
+        if (applying)
+            throw new ChatProtocolError("Reentrant append from apply is not allowed");
+        const before = staged.latestCursor();
+        const { encoded, frame } = end === undefined ? staged.append(data, position) : staged.end(data, end, position);
+        let state, copy;
+        try {
+            if (pendingBytes + encoded.byteLength > maxPendingBytes) {
+                throw new ChatProtocolError("Too many bytes wait for the store", "QUEUE_BYTE_LIMIT");
+            }
+            // A copy of its own: what the senders get is what the store has, also if `apply` changes the event.
+            copy = structuredClone(frame.data);
+            applying = true;
+            state = settled(apply(nextState, frame));
+        }
+        catch (error) {
+            // Nothing is stored yet, so the event never happened.
+            staged = createReplayBuffer({ ...limits, after: before });
+            throw error;
+        }
+        finally {
+            applying = false;
+        }
+        const after = staged.latestCursor();
+        staged.truncate(after.afterSequence);
+        nextState = state;
+        pendingBytes += encoded.byteLength;
+        return new Promise((resolve, reject) => {
+            queue.push({
+                lines: encoded, frames: after.afterSequence - before.afterSequence, data: copy, end, position, cursor: after, state, resolve, reject,
+            });
+            write();
+        });
+    }
+    write(); // finishes what a crash left: old lines go, and a long tail is saved
+    return {
+        log,
+        append: async (data, position) => add(data, undefined, position),
+        end: async (data, end = "completed", position) => add(data, end, position),
+        checkpoint,
+        stats: () => ({ restoredFrames, replayedFrames, unsavedFrames, unsavedBytes, pendingBytes, snapshots }),
+        async close() {
+            closed = true;
+            while (writing ?? saving)
+                await (writing ?? saving);
+            if (unsavedFrames > 0)
+                save();
+            while (writing ?? saving)
+                await (writing ?? saving);
+            if (failure !== undefined)
+                throw failure.error;
+        },
+    };
+}
