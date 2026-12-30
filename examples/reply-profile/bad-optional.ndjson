@@ -1,0 +1,5 @@
+{"type":"attempt","sequence":1,"cursor":10,"attempt":1}
+{"type":"attempt","sequence":2,"cursor":20,"attempt":"two"}
+{"type":"text","sequence":3,"cursor":30,"delta":"Still here."}
+{"type":"surface.updated","sequence":4,"cursor":40,"data":[]}
+{"type":"done","sequence":5,"cursor":50,"data":{"text":"Still here."}}

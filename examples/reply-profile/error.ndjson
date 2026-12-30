@@ -1,0 +1,2 @@
+{"type":"text","sequence":1,"cursor":10,"delta":"Wind speed"}
+{"type":"error","sequence":2,"cursor":20,"error":"The reading is unavailable."}

@@ -1,0 +1,3 @@
+{"type":"status","sequence":1,"cursor":10,"text":"Counting sides"}
+{"type":"text","sequence":2,"cursor":25,"delta":"Three"}
+{"type":"done","sequence":3,"cursor":30,"data":{"text":"A triangle has three sides."}}

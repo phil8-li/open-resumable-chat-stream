@@ -1,0 +1,26 @@
+{
+  "plain": {},
+  "mixed": {},
+  "surface": {},
+  "unknown": {},
+  "bad-optional": {},
+  "resume": {
+    "resume": { "text": "The tide ", "lastSequence": 2, "lastCursor": 20 }
+  },
+  "repeated": {},
+  "gap": {},
+  "cut": {},
+  "error": {},
+  "withdrawal": {},
+  "resume-withdrawn": {
+    "resume": {
+      "text": "The path is open.",
+      "lastSequence": 4,
+      "lastCursor": 40,
+      "status": "Checking the path",
+      "attempt": 1,
+      "surface": { "type": "surface.started", "data": { "title": "Path" } }
+    }
+  },
+  "stop": { "stopped": true }
+}

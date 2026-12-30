@@ -1,0 +1,4 @@
+{"type":"text","sequence":1,"cursor":10,"delta":"Tap "}
+{"type":"text","sequence":1,"cursor":10,"delta":"Tap "}
+{"type":"text","sequence":2,"cursor":20,"delta":"twice."}
+{"type":"done","sequence":3,"cursor":30,"data":{"text":"Tap twice."}}
