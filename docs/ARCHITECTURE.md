@@ -117,7 +117,7 @@ Delivery is at least once. A state that is stored together with its cursor has t
 | Flow control says "you may send up to sequence N" | A lost, late or repeated message does no harm. A count of credits breaks after one lost message. |
 | A stream without room parks and opens again | To block everything stops 99 other tasks. To drop events loses data. |
 | Event types live in `data` | A reader of 0.1.0 removes unknown fields of the envelope. |
-| Refused HTTP bodies stay off by default and separate from `error.message` | Reading an error body costs extra work and risks leaking markup or payload into logs. Opt-in `errorDetails` caps reads at 16 KiB and 1 s, puts safe fields on `error.http`, and leaves `error.message`, stats and diagnostics unchanged. |
+| Refused HTTP bodies stay off by default and separate from `error.message` | Reading an error body costs extra work and risks leaking markup or payload into logs. Opt-in `errorDetails` keeps at most 16 KiB and waits up to 1 s, puts safe fields on `error.http`, and leaves `error.message`, stats and diagnostics unchanged. |
 | State and cursor are one write | Two writes lose or repeat an event when the process dies between them. |
 | `openDurableLog` stores the lines first and the state from time to time | To save a large state for each event is slow. Lines alone make every restart slower than the one before. Together, a restart has a limit. |
 | Two-phase acceptance is a wrapper above the reader | Transport breaks and external-effect outcomes need different policies. Separating `validate -> apply -> ack()` lets hosts persist `PendingEvent` and reconcile `unknown` outcomes without retrying consumer errors or changing 0.1.0 defaults. |

@@ -1,6 +1,6 @@
 import { CHAT_STREAM_MAX_FRAME_BYTES, ChatProtocolError } from "./decoder.js";
 import { advance, checkFrame, createLane, dropHeld, HELD, laneCheckpoint, laneCursor, noticeError, payloadOf, } from "./lane.js";
-import { drained } from "./protocol.js";
+import { drained, snapshotRevision } from "./protocol.js";
 import { FrameScanner } from "./scanner.js";
 import { classifyStreamError, StreamInterruptedError } from "./sequence.js";
 import { checkpointCursor } from "./wire.js";
@@ -195,6 +195,7 @@ function frameStream(connect, options, resumable) {
         framesDelivered: 0, duplicatesSuppressed: 0, bytesDecoded: 0, bufferedBytes: 0,
         queuedFrames: 0, queuedBytes: 0, peakQueuedFrames: 0, peakQueuedBytes: 0, reconnects: 0,
     };
+    let revision = 0;
     let committed;
     let lane;
     let scanner;
@@ -459,6 +460,8 @@ function frameStream(connect, options, resumable) {
             }
             const value = payloadOf(here, current, current.bytes, maxBytes);
             const frame = frameOf(current, stream, parsed(value));
+            if (current.parts !== undefined)
+                frame.parts = current.parts;
             if (replay !== undefined)
                 compare(current, frame, 0);
             const after = here.held === undefined ? here.sequence : here.heldAfter;
@@ -732,6 +735,7 @@ function frameStream(connect, options, resumable) {
                         checkOpen();
                         lane = createLane(start);
                         committed = start;
+                        revision++;
                         consumer = true;
                         if (drained(replay?.reset())) {
                             throw new ChatProtocolError("Expected a synchronous replay.reset", "INVALID_CALLBACK");
@@ -859,6 +863,7 @@ function frameStream(connect, options, resumable) {
         bufferedBytes: (scanner?.bufferedBytes ?? 0) + (lane?.heldBytes ?? 0),
     });
     gen.ended = () => lane?.end;
+    Object.defineProperty(gen, snapshotRevision, { get: () => revision });
     gen.committed = () => ({ ...(committed ?? checkpointCursor(options?.cursor)) });
     return gen;
 }

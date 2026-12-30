@@ -92,6 +92,13 @@ function isByteChunk(value) {
 function isNonNegSafeInt(value) {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
+const day = "(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)";
+const month = "(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)";
+const time = "(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]";
+const date = "(?:0[1-9]|[12][0-9]|3[01])";
+// Only HTTP dates with an unambiguous four-digit year.
+const HTTP_DATE = new RegExp(`^(?:${day}, ${date} ${month} [0-9]{4} ${time} GMT|` +
+    `${day} ${month} (?: [1-9]|${date}) ${time} [0-9]{4})$`);
 function parseRetryAfterMs(header, strict = false) {
     if (!header)
         return undefined;
@@ -104,12 +111,22 @@ function parseRetryAfterMs(header, strict = false) {
             return MAX_RETRY_AFTER_MS;
         return Math.min(MAX_RETRY_AFTER_MS, seconds * 1000);
     }
-    // Every RFC 9110 HTTP-date contains alphabetic day/month names; reject numeric-only forms like "-1" when strict.
-    if (strict && !/[a-z]/i.test(trimmed))
+    // Date.parse also accepts partial dates. With body hints enabled require an HTTP-date.
+    if (strict && !HTTP_DATE.test(trimmed))
         return undefined;
-    const timestamp = Date.parse(trimmed);
+    // asctime has no zone suffix. HTTP dates always use GMT.
+    const asctime = strict && !trimmed.includes(",");
+    const timestamp = Date.parse(asctime ? trimmed + " GMT" : trimmed);
     if (Number.isNaN(timestamp))
         return undefined;
+    if (strict) {
+        // Date.parse normalizes impossible dates into the following month.
+        const parts = trimmed.split(/[- ,]+/);
+        const parsed = new Date(timestamp);
+        if (parsed.getUTCDate() !== Number(parts[asctime ? 2 : 1]) ||
+            !parsed.toUTCString().startsWith(trimmed.slice(0, 3)))
+            return undefined;
+    }
     return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, timestamp - Date.now()));
 }
 async function cancelBody(response) {

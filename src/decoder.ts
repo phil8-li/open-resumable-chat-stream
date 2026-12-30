@@ -71,7 +71,7 @@ export type HttpErrorDetails = {
   message?: string
   code?: string | number
   type?: string
-  /** The body was longer than 16 KiB, and `message` is its beginning. */
+  /** Reading stopped at 16 KiB. An unusable prefix needs no further read to check for EOF. */
   truncated?: true
 }
 

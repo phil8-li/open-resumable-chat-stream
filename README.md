@@ -10,7 +10,7 @@ You stream answers, tool calls or progress of tasks that take seconds or hours. 
 
 | It does | It does not do |
 | --- | --- |
-| Continues after a break, a silent connection or a restart, without a missing or repeated event | Store your data. You bring the store; `openDurableLog` and `consumeDurable` say when and in which order. |
+| Continues from the saved cursor after a break, a silent connection or a restart. An unsaved event can repeat. | Store your data. You bring the store; `openDurableLog` and `consumeDurable` say when and in which order. |
 | Says when the history is gone, so that you load a snapshot | Authorize. `resolve(stream)` asks you. |
 | Shows a short stream as interrupted, never as finished | Share a log between server processes. A log is in memory. |
 | Carries many streams on one connection. A stopped reader or a 5 MB result delays nobody. | Merge edits of several people |

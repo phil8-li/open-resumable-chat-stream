@@ -8,10 +8,10 @@ export type HttpErrorBody = {
 };
 /** Adds the details to an error. Without them the error stays as it always was. */
 export declare function withHttp<E extends Error>(error: E, details: HttpErrorDetails | undefined): E;
-/** Errs on the side of "yes": a lost message is better than a page of markup in an interface. */
+/** Refuse even a partial or entity-escaped opening bracket. Before a space it opens no tag: "must be < 500". */
 export declare function looksLikeMarkup(text: string): boolean;
 /**
- * Reads at most 16 KiB of a refused response and takes out what a person can use. The status decides what happens
+ * Keeps at most 16 KiB of a refused response and takes out what a person can use. The status decides what happens
  * next; the body never does. Markup never becomes a message. `notice` reads the body whatever its type is.
  */
 export declare function readHttpError(response: Response, signal: AbortSignal | undefined, notice?: boolean): Promise<HttpErrorBody>;

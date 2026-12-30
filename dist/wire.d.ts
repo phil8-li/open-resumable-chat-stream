@@ -6,6 +6,8 @@ export type Frame<T> = {
     cursor?: number;
     /** Identity of the run that numbered this frame. Compared for equality only. */
     epoch?: string;
+    /** Number of wire parts joined into this delivery. Its sequence is the last part. */
+    parts?: number;
     /** Present on the last frame of a stream. */
     end?: StreamEnd;
     data: T;
@@ -19,7 +21,6 @@ export type Cursor = {
 /** Any line of the wire: an event, one part of a large event (`data` is JSON text), or a notice. */
 export type RawFrame = Frame<unknown> & {
     part?: number;
-    parts?: number;
     notice?: StreamNotice;
 };
 export declare function isEpoch(value: unknown): value is string;

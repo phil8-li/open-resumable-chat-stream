@@ -9,7 +9,7 @@ export type FetchFramesOptions = {
     request: (cursor: Cursor, signal?: AbortSignal) => FetchFramesRequest | Promise<FetchFramesRequest>;
     fetch?: typeof globalThis.fetch;
     maxBytes?: number;
-    /** Read up to 16 KiB of a refused response and put what it says into `error.http` (default false). */
+    /** Keep up to 16 KiB of a refused response and put what it says into `error.http` (default false). */
     errorDetails?: boolean;
 };
 /**
