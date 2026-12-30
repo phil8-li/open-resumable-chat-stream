@@ -34,7 +34,7 @@ export type DurableLogOptions<T, S> = Omit<ReplayBufferOptions, "after"> & {
   apply: (state: S, frame: Frame<T>) => S
   /**
    * Most lines that a restart applies (default 4,096). A save starts at half of them and runs beside the appends,
-   * which wait for it only at the limit.
+   * which wait for it only at the limit. One event can exceed the limit if it has more parts.
    */
   snapshotEveryFrames?: number
   /** The same for the bytes of these lines (default 64 MiB). One value always fits. */
@@ -119,9 +119,9 @@ export async function openDurableLog<T, S>(options: DurableLogOptions<T, S>): Pr
   // --- Start: the stored state, then the lines after it ---
 
   const stored = await store.load(stream)
-  const lines = await store.readLines(stream)
-  const from = checkpointCursor(stored?.cursor ?? { stream, afterSequence: 0 })
+  const from = checkpointCursor(stored == null ? { stream, afterSequence: 0 } : stored.cursor)
   if (from.stream !== stream) throw new ChatProtocolError("The checkpoint belongs to another stream", "INVALID_CURSOR")
+  const lines = await store.readLines(stream)
   let state = stored == null ? settled(initial()) : stored.state
   // The reader has the receive rules: it drops the lines that the state covers, and finds a gap or another run.
   const input = reader<T>(from, value => value as T, Math.min(maxValueBytes, Number.MAX_SAFE_INTEGER))

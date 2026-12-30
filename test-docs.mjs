@@ -427,3 +427,43 @@ test("each entry exports the types that its own signatures use", () => {
     assert.deepEqual(used.filter(name => typeof lib[name] !== "function" && ![...own, ...passed].includes(name)), [], `${entry} does not export these types`)
   }
 })
+
+test("valid payload corruption", () => {
+  assert.match(read("docs/SERVER.md").split("\n").find(line => line.includes("SIGKILL")), /no checksum/i)
+})
+
+test("restoring displayed rows", () => {
+  const guide = read("docs/RECOVERY.md").split("## Show, then save")[1].split("```js")[0]
+  assert.match(guide, /restore.*rows.*cursor/i)
+})
+
+test("delivery guarantees in examples", () => {
+  assert.doesNotMatch(read("README.md").split("## Concepts")[0].slice(0, 1500), /without a missing or repeated event/)
+  assert.match(read("site/index.html"), /at least once[^<]*crash/i)
+})
+
+test("snapshot line limit exception", () => {
+  for (const file of ["docs/API.md", "docs/SERVER.md", "CHANGELOG.md"]) {
+    const line = read(file).split("\n").find(line => line.includes("snapshotEveryFrames"))
+    assert.ok(/one event.*parts/i.test(line), file)
+  }
+})
+
+test("restore cannot detect valid payload changes", () => {
+  for (const data of [9, 0, -1, 2.5, null, false, true, "two", [2], { value: 2 }]) {
+    const log = lib.createReplayBuffer({ stream: "s" })
+    const bytes = lib.encodeBatch([1, data, 3].map((value, i) => ({ stream: "s", sequence: i + 1, data: value })))
+    const { frames, droppedBytes } = log.restore(bytes)
+    assert.deepEqual([frames, droppedBytes], [3, 0])
+    assert.deepEqual(log.page(0).bytes, bytes)
+  }
+  const restore = read("docs/SERVER.md").split("\n").find(line => line.startsWith("`restore()` checks"))
+  assert.match(restore, /no checksum/i)
+  assert.doesNotMatch(restore, /any other damage throws/i)
+})
+
+test("HTTP precedence distinguishes labels from messages", () => {
+  const table = read("docs/TRANSPORTS.md").split("#### Precedence")[1].split("\n\nIn JSON")[0]
+  assert.match(table, /labels.*`code`.*`type`.*comparisons.*event prefixes/i)
+  assert.doesNotMatch(table, /inside each JSON field/i)
+})

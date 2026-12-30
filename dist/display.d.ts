@@ -1,4 +1,4 @@
-import type { Retry } from "./protocol.js";
+import { type Retry } from "./protocol.js";
 import type { FrameDelivery } from "./reader.js";
 import { type Cursor, type Frame, type StreamEnd } from "./wire.js";
 export type { Retry } from "./protocol.js";

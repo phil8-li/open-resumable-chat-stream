@@ -420,9 +420,15 @@ test("a value in parts takes several numbers, and its position is that of the de
   assert.deepEqual([shown, result], [["last"], { cursor: log.latestCursor(), end: "completed" }])
 })
 
-test("the position of a delivery is its own cursor, not the number of its frame", async () => {
+test("a delivery saves its own cursor only at the frame sequence", async () => {
   const cursor = at(7, { cursor: 90, epoch: "r" }), saved = []
-  await consumeDisplayed([{ frame: { stream: "notes", sequence: 6, data: 0 }, cursor, ack: () => cursor }], { cursor: at(5), display() {}, save: c => { saved.push(c) } })
+  const frame = { stream: "notes", sequence: 6, data: 0 }
+  await assert.rejects(consumeDisplayed([{ frame, cursor, ack: assert.fail }], {
+    cursor: at(5), display: assert.fail, save: assert.fail,
+  }), code("SEQUENCE_GAP"))
+  await consumeDisplayed([{ frame: { ...frame, sequence: 7 }, cursor, ack: () => cursor }], {
+    cursor: at(6), display() {}, save: c => { saved.push(c) },
+  })
   assert.deepEqual(saved, [cursor])
 })
 
@@ -641,4 +647,288 @@ test("the example runs, and its wiring has at most 10 lines", { timeout: 60_000 
   const { status, stdout, stderr } = spawnSync(process.execPath, [file], { encoding: "utf8" })
   assert.equal(status, 0, stderr)
   assert.match(stdout, new RegExp(`${lines(before)} lines by hand, ${lines(wiring)} with consumeDisplayed`))
+})
+
+test("reader ahead of saved position", async () => {
+  const open = () => readFrames(connectTo(logOf(3))(at(2)), { cursor: at(2), parse })
+  const seen = []
+  await assert.rejects(consumeDisplayed(open, {
+    cursor: at(0), display: frame => seen.push(frame.sequence), save: cursor => seen.push(cursor.afterSequence),
+  }), code("INVALID_CURSOR"))
+  assert.deepEqual(seen, [])
+})
+
+test("delivery cursor identity", async () => {
+  const frame = { stream: "notes", sequence: 1, data: 0, epoch: "r" }
+  for (const cursor of [at(99, { stream: "other", epoch: "r" }), at(1, { epoch: "other" })]) {
+    await assert.rejects(consumeDisplayed([{ frame, cursor, ack: assert.fail }], {
+      cursor: at(0), display: assert.fail, save: assert.fail,
+    }), code("INVALID_CURSOR"))
+  }
+})
+
+test("delivery cursor cannot advance a repeated frame", async () => {
+  const frame = { stream: "notes", sequence: 1, data: 0 }
+  await assert.rejects(consumeDisplayed([{ frame, cursor: at(2), ack: assert.fail }], {
+    cursor: at(1), display: assert.fail, save: assert.fail,
+  }), code("INVALID_CURSOR"))
+})
+
+test("legacy delivery missing epoch", async () => {
+  const frame = { stream: "notes", sequence: 1, data: 0 }
+  await assert.rejects(consumeDisplayed([{ frame, ack: assert.fail }], {
+    cursor: at(0, { epoch: "r" }), display: assert.fail, save: assert.fail,
+  }), code("REPLAY_WINDOW_EXPIRED"))
+})
+
+test("mixed source overlap", async () => {
+  const frame = { stream: "notes", sequence: 1, data: 0 }
+  const shown = [], saved = []
+  await consumeDisplayed([{ frame, ack: () => at(1) }, { sequence: 1 }, { sequence: 2 }], {
+    cursor: at(0), display: event => shown.push(event.sequence), save: c => saved.push(c.afterSequence),
+  })
+  assert.deepEqual([shown, saved], [[1, 2], [1, 2]])
+})
+
+test("reader starting position", async () => {
+  for (const direct of [false, true]) {
+    for (const position of [101, 2, 11, 100, 102, 999, undefined]) {
+      const cursor = at(1, { cursor: 101 })
+      const open = () => readFrames((async function* () {
+        yield encode({ stream: "notes", sequence: 2, cursor: (position ?? 1) + 1, data: 0 })
+      })(), { cursor: at(1, { cursor: position }), parse })
+      const calls = []
+      const run = consumeDisplayed(direct ? open() : open, {
+        cursor, display: () => calls.push("shown"), save: c => calls.push(c.cursor),
+      })
+      if (position === 101) {
+        await run
+        assert.deepEqual(calls, ["shown", 102])
+      } else {
+        await assert.rejects(run, code("INVALID_CURSOR"))
+        assert.deepEqual(calls, [])
+      }
+    }
+  }
+})
+
+test("delivery position never regresses", async () => {
+  for (const legacy of [false, true]) {
+    for (const position of [102, 500, 11, 1, 2, 50, 99, 100]) {
+      const calls = []
+      const frame = { stream: "notes", sequence: 2, cursor: position, data: 0 }
+      const cursor = at(2, { cursor: position })
+      const run = consumeDisplayed([{ frame, cursor: legacy ? undefined : cursor, ack: () => calls.push("ack") }], {
+        cursor: at(1, { cursor: 101 }), display: () => calls.push("shown"), save: c => calls.push(c.cursor),
+      })
+      if (position > 101) {
+        await run
+        assert.deepEqual(calls, ["shown", position, "ack"])
+      } else {
+        await assert.rejects(run, code("INVALID_CURSOR"))
+        assert.deepEqual(calls, [])
+      }
+    }
+  }
+})
+
+test("reader updates cannot roll back a saved position within a run", async () => {
+  const cursor = at(5, { cursor: 101 })
+  for (const stale of [at(4, { cursor: 102 }), at(6, { cursor: 100 }), at(6)]) {
+    for (const empty of [false, true]) {
+      let current = cursor
+      const source = {
+        committed: () => current,
+        *[Symbol.iterator]() {
+          current = stale
+          if (!empty) yield { frame: { stream: "notes", sequence: 7, cursor: 103 }, ack() {} }
+        },
+      }
+      await assert.rejects(consumeDisplayed(source, { cursor, display() {}, save() {} }), code("INVALID_CURSOR"))
+    }
+  }
+})
+
+test("a snapshot introducing an epoch starts a new history", async () => {
+  for (const position of [3, 5, 12, 4, 8, 17, 24, 31, 75, 101]) {
+    for (const epoch of [undefined, "old"]) {
+      const cursor = at(position, { epoch, cursor: 100 + position })
+      const log = logOf(2, { epoch: "b" }), calls = []
+      const reader = readResumableFrames(from => {
+        if (from.epoch !== "b") throw new ReplayWindowExpiredError({
+          stream: "notes", requestedAfterSequence: position, earliestSequence: 1, latestSequence: 2, reason: "ahead",
+        })
+        return connectTo(log)(from)
+      }, { cursor, parse, onResync: () => at(1, { epoch: "b" }) })
+      const result = await consumeDisplayed(reader, {
+        display: frame => calls.push(frame.sequence), save: saved => calls.push(saved),
+      })
+      assert.deepEqual(calls, [2, log.latestCursor()])
+      assert.deepEqual(result, { cursor: log.latestCursor(), end: "completed" })
+    }
+  }
+})
+
+test("explicit delivery cursors must advance while omitted cursors can carry forward", async () => {
+  for (const position of [1, 2, 5, 9, 10, 20, 80, 100, 231, 1000]) {
+    const saved = position + 100
+    for (const legacy of [true, false]) {
+      for (const cursor of [saved, saved + 1, undefined]) {
+        const calls = [], sequence = position + 1
+        const frame = { stream: "notes", sequence, cursor, data: 0 }
+        const next = at(sequence, { cursor: cursor ?? saved })
+        const run = consumeDisplayed([{ frame, cursor: legacy ? undefined : next, ack: () => calls.push("ack") }], {
+          cursor: at(position, { cursor: saved }), display: () => calls.push("display"), save: c => calls.push(c),
+        })
+        if (cursor === saved) {
+          await assert.rejects(run, code("INVALID_CURSOR"))
+          assert.deepEqual(calls, [])
+        } else {
+          await run
+          assert.deepEqual(calls, ["display", next, "ack"])
+        }
+      }
+    }
+  }
+})
+
+test("a delivery introducing an epoch cannot reset the log cursor without a snapshot", async () => {
+  for (const position of [1, 2, 3, 5, 8, 10, 11, 12, 15, 40]) {
+    const frame = { stream: "notes", sequence: position + 1, epoch: "b", data: 0 }
+    const cursor = at(frame.sequence, { epoch: "b", cursor: position + 2 })
+    await assert.rejects(consumeDisplayed([{ frame, cursor, ack: assert.fail }], {
+      cursor: at(position, { cursor: position + 100 }), display: assert.fail, save: assert.fail,
+    }), code("INVALID_CURSOR"))
+  }
+})
+
+for (const queued of [false, true]) {
+  test(queued ? "queued deliveries cannot skip outstanding events" : "wrapped deliveries must follow the saved sequence", async () => {
+    const failures = []
+    for (const position of [0, 1, 2, 4, 7, 15, 23, 50, 100, 1000]) {
+      for (const skip of [0, 1, 2]) {
+        const cursor = at(position)
+        const reader = readFrames((async function* () {
+          for (let i = queued ? 1 : skip + 1; i <= skip + 1; i++) {
+            yield encode({ stream: "notes", sequence: position + i, data: i })
+          }
+        })(), { cursor: queued ? cursor : at(position + skip), parse, maxQueuedFrames: 3 })
+        if (queued) for (let i = 0; i < skip; i++) await reader.next()
+        const events = queued ? reader : (async function* () { yield* reader })()
+        const calls = []
+        const result = await consumeDisplayed(events, {
+          cursor, display: frame => calls.push(frame.sequence), save: next => calls.push(next.afterSequence),
+        }).catch(error => error.code)
+        if (skip === 0) {
+          assert.deepEqual(calls, [position + 1, position + 1])
+          assert.deepEqual(result.cursor, at(position + 1))
+        } else if (calls.length || result !== "SEQUENCE_GAP") failures.push({ position, skip, calls, result })
+      }
+    }
+    assert.deepEqual(failures, [])
+  })
+}
+
+test("multipart deliveries must start at the next unsaved part", async () => {
+  const failures = []
+  for (let count = 2; count <= 11; count++) {
+    for (const skip of [0, 1]) {
+      const chunks = []
+      if (skip) chunks.push(encode({ stream: "notes", sequence: 1, data: 0 }))
+      for (let part = 1; part <= count; part++) {
+        const line = { stream: "notes", sequence: skip + part, part, parts: count, text: part === 1 ? "1" : "0" }
+        chunks.push(new TextEncoder().encode(JSON.stringify(line) + "\n"))
+      }
+      const reader = readFrames((async function* () { yield* chunks })(), { cursor: at(0), parse, maxQueuedFrames: 3 })
+      if (skip) await reader.next()
+      const mux = lib.createStreamMultiplexer({ parse })
+      for (const chunk of chunks) mux.push(chunk)
+      for (const source of [reader, mux.drain("notes").slice(skip)]) {
+        const calls = []
+        const result = await consumeDisplayed(source, {
+          cursor: at(0), display: frame => calls.push(frame.sequence), save: c => calls.push(c.afterSequence),
+        }).catch(error => error.code)
+        if (!skip) assert.deepEqual([calls, result.cursor], [[count, count], at(count)])
+        else if (calls.length || result !== "SEQUENCE_GAP") failures.push({ count, calls, result })
+      }
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test("delivery checkpoints cannot skip later events", async () => {
+  const failures = []
+  for (const position of [0, 1, 2, 4, 8, 15, 31, 64, 100, 1000]) {
+    for (const jump of [0, 1, 2, 10]) {
+      const sequence = position + 1, cursor = at(sequence + jump)
+      const frame = { stream: "notes", sequence, data: 0 }
+      const calls = []
+      const result = await consumeDisplayed([{ frame, cursor, ack() { calls.push("ack"); return cursor } },
+        ...notes(2, sequence + 1)], {
+        cursor: at(position), display: e => calls.push(e.sequence), save: c => calls.push(c.afterSequence),
+      }).catch(error => error.code)
+      if (!jump) {
+        assert.deepEqual(calls, [sequence, sequence, "ack", sequence + 1, sequence + 1, sequence + 2, sequence + 2])
+        assert.deepEqual(result.cursor, at(sequence + 2))
+      } else if (calls.length || result !== "SEQUENCE_GAP") failures.push({ position, jump, calls, result })
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test("mapped multipart deliveries preserve their sequence range", async () => {
+  const failures = []
+  for (let n = 0; n < 10; n++) {
+    const log = createReplayBuffer({ stream: "notes", epoch: "r", maxFrameBytes: 1024 })
+    for (let i = 0; i < n; i++) log.append(i)
+    const text = "x".repeat(1500 + 1000 * n)
+    log.end(text)
+    const cursor = at(n, { epoch: "r" })
+    const chunks = connectTo(log, 2)(cursor)
+    const mux = lib.createStreamMultiplexer({ parse })
+    for await (const chunk of connectTo(log)(at(0))) mux.push(chunk)
+    const deliveries = mux.drain("notes")
+    for (const delivery of deliveries.splice(0, n)) delivery.ack()
+    for (const source of [readFrames(chunks, { cursor, parse }), deliveries]) {
+      async function* mapped() {
+        for await (const { frame, cursor, ack } of source) yield { frame: { ...frame, data: frame.data.length }, cursor, ack }
+      }
+      const calls = []
+      const result = await consumeDisplayed(mapped(), {
+        cursor, display: frame => calls.push(frame.data), save: c => calls.push(c),
+      }).catch(error => error.code)
+      if (result.end !== "completed") failures.push({ n, result })
+      else assert.deepEqual(calls, [text.length, log.latestCursor()])
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test("onResync replaces the display position with or without an epoch", async () => {
+  for (const [before, after] of [[undefined, undefined], ["a", "a"], ["a", undefined], [undefined, "b"], ["a", "b"]]) {
+    for (const position of [1, 3, 5]) {
+      for (const ended of [false, true]) {
+        const cursor = at(7, { ...(before && { epoch: before }), ...(position !== 1 && { cursor: 100 }) })
+        const snapshot = at(position, { ...(after && { epoch: after }), ...(position === 5 && { cursor: 10 }) })
+        const sequence = ended ? position : position + 1
+        const expected = { ...snapshot, afterSequence: sequence }
+        const calls = []
+        const connect = fetchFrames({
+          request: from => ({ url: "https://notes.example/" + from.afterSequence }),
+          fetch: async url => url.endsWith("/7")
+            ? new Response(JSON.stringify({ reason: "ahead" }), { status: 410 })
+            : new Response(encode({ stream: "notes", sequence, epoch: after, data: 1, end: "completed" })),
+        })
+        const reader = readResumableFrames(connect, { cursor, parse, onResync(error) {
+          assert.equal(error.reason, "ahead")
+          return snapshot
+        } })
+        const result = await consumeDisplayed(reader, {
+          display: frame => calls.push(frame.sequence), save: saved => calls.push(saved),
+        })
+        assert.deepEqual(calls, ended ? [] : [sequence, expected])
+        assert.deepEqual(result, { cursor: expected, end: "completed" })
+      }
+    }
+  }
 })

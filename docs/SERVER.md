@@ -127,7 +127,7 @@ const snapshot = task.checkpoint() // the answer for a client that was away for 
 
 - **A start** loads the saved state, applies only the lines after it, and fills the log in memory again, so a client that is a little behind needs no snapshot. A client that is further behind gets `reason: "evicted"`. Answer its [`snapshot`](RECOVERY.md#survive-a-crash-consumedurable) request with `checkpoint()`.
 - **An event** goes through `apply`, then into the store, then to the senders and into `checkpoint()`. If `apply` throws, `append` rejects, nothing is stored, and the log goes on. `apply` gets the event as a restart reads it: after JSON, without `undefined` fields.
-- **The state** is saved when half of `snapshotEveryFrames` or `snapshotEveryBytes` is reached. The appends go on beside it. If the save is slow, they wait at the full limit. So a restart applies at most `snapshotEveryFrames` lines, 4,096 by default.
+- **The state** is saved when half of `snapshotEveryFrames` or `snapshotEveryBytes` is reached. The appends go on beside it. If the save is slow, they wait at the full limit. A restart applies at most `snapshotEveryFrames` lines (4,096 by default), except when one event takes more parts than the limit. That event is applied whole.
 - **Calls that come during a write** go into the next one together. Do not await each `append` alone if you have many events.
 - **After a failed write or save,** every call rejects with that error, and nothing is tried again. Open the log again.
 - **After a crash, the log can have an event whose `append` never resolved.** The producer continues after `checkpoint().cursor` and does not add it again. Delivery to the clients is at least once, as always.
@@ -145,7 +145,7 @@ const snapshot = task.checkpoint() // the answer for a client that was away for 
 | after the rename | the new state and old lines | skips the lines that the state covers |
 | while it deletes old lines | some old files | deletes the rest |
 
-A damaged line in the middle always throws. The tests kill a real process with `SIGKILL` 192 times: 12 times at each step, and 48 times at any time. A power cut was tested only with a model of a disk in memory. If a disk writes the closing empty line of the last append and not the lines before it, the next start throws and does not guess.
+Invalid frames and sequence gaps stop recovery. There is no checksum. A changed value that still forms a valid event can silently change the recovered state. The tests kill a real process with `SIGKILL` 192 times: 12 times at each step, and 48 times at any time. A power cut was tested only with a model of a disk in memory. If a disk writes the closing empty line of the last append and not the lines before it, the next start throws and does not guess.
 
 ### Continue the same run
 
@@ -181,7 +181,7 @@ function append(event, end) {
 - Do not change an event after you gave it to `append()`.
 - One write for each event limits the speed. To store several together, collect their `encoded` lines, write once, and then add all of them to `log`.
 
-`restore()` checks the name, the epoch, the order and the parts before it takes anything. It drops a last line without a line feed, and the parts of an unfinished value, and tells you in `droppedBytes`. Any other damage throws and leaves the log empty. The limits of the log still apply, except `maxValueBytes`.
+`restore()` checks the name, the epoch, the order and the parts before it takes anything. It drops a last line without a line feed, and the parts of an unfinished value, and tells you in `droppedBytes`. A failed check throws and leaves the log empty. There is no checksum, so a changed payload that still forms a valid event can pass all checks. The limits of the log still apply, except `maxValueBytes`.
 
 If you have a snapshot and no lines, start after it: `createReplayBuffer({ stream, epoch, after: snapshot.cursor })`. The same warning applies.
 

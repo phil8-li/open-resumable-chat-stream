@@ -334,20 +334,20 @@ test("JSON formats, field precedence, code/type rules, and safe plain text fixtu
       body: "  " + JSON.stringify({ detail: "Draining node" }),
       expected: { status: 503, body: "json", message: "Draining node" },
     },
-    // Safe plain text including angle brackets that are not HTML
+    // Even comparisons and type names can hide markup
     {
-      name: "plain text with < 10 stays text",
+      name: "a less-than sign before a space stays text",
       status: 400,
       contentType: "text/plain",
       body: "value must be < 10 and > 0",
       expected: { status: 400, body: "text", message: "value must be < 10 and > 0" },
     },
     {
-      name: "plain text with generics stays text",
+      name: "refuse a generic type name",
       status: 422,
       contentType: "text/plain; charset=utf-8",
       body: "Missing <id> in List<string>",
-      expected: { status: 422, body: "text", message: "Missing <id> in List<string>" },
+      expected: { status: 422, body: "html" },
     },
     {
       name: "plain text with tabs and newlines collapses whitespace runs",
@@ -1044,7 +1044,7 @@ test("self-contained 1,000-response labeled HTTP error classification suite (0 F
     })
   }
 
-  // 150 safe plain text cases (including harmless angle brackets, UTF-8, and > 16 KiB truncation)
+  // 150 plain text cases (including refused angle brackets, UTF-8, and > 16 KiB truncation)
   for (let i = 0; i < 150; i++) {
     const status = i % 2 === 0 ? retryStatuses[i % retryStatuses.length] : rejectStatuses[i % rejectStatuses.length]
     const action = retryStatuses.includes(status) ? "retry" : "reject"
@@ -1061,11 +1061,11 @@ test("self-contained 1,000-response labeled HTTP error classification suite (0 F
       headers: i % 4 === 0 ? {} : { "content-type": "text/plain; charset=utf-8" },
       body: text,
       action,
-      expectedBody: "text",
-      expectMessage: true,
-      expectedMessage: oversized ? text.slice(0, 16_384) : text,
+      expectedBody: /<\S/.test(text) ? "html" : "text",
+      expectMessage: !/<\S/.test(text),
+      expectedMessage: /<\S/.test(text) ? undefined : oversized ? text.slice(0, 16_384) : text,
       expectedTruncated: oversized ? true : undefined,
-      isHtml: false,
+      isHtml: /<\S/.test(text),
     })
   }
 
@@ -1325,10 +1325,10 @@ test("markup fragments anywhere in text or JSON fields are never surfaced as err
     )
     assert.equal(jsonErr.http?.message, undefined, `json message: ${fragment}`)
   }
-  for (const safe of ["value must be < 10", "Missing <id> in List<string>", "a<b and b>c"]) {
-    const okErr = await callFetch(new Response(safe, { status: 400, headers: { "content-type": "text/plain" } }), { errorDetails: true })
-    assert.equal(okErr.http?.body, "text", `safe text: ${safe}`)
-    assert.equal(okErr.http?.message, safe, `safe message: ${safe}`)
+  for (const text of ["Missing <id> in List<string>", "a<b and b>c"]) {
+    const err = await callFetch(new Response(text, { status: 400, headers: { "content-type": "text/plain" } }), { errorDetails: true })
+    assert.equal(err.http?.body, "html", `body: ${text}`)
+    assert.equal(err.http?.message, undefined, `message: ${text}`)
   }
 })
 
@@ -1381,4 +1381,234 @@ test("409/410 with errorDetails stops on complete replay notice line and tolerat
   assert.equal(badErr.earliestSequence, 5)
   assert.equal(badErr.latestSequence, 9)
   assert.equal(badErr.reason, "evicted")
+})
+
+test("markup fragments with optional attributes", async () => {
+  for (const text of ["<p hidden>busy", "<code>busy", "&lt;data hidden&gt;busy"]) {
+    const error = await callFetch(new Response(text, { status: 503 }), { errorDetails: true })
+    assert.deepEqual(error.http, { status: 503, body: "html" })
+  }
+})
+
+test("payload lines in error fields", async () => {
+  for (const text of ["error\rdata: private", JSON.stringify({ message: "data: private" })]) {
+    const error = await callFetch(new Response(text, { status: 503 }), { errorDetails: true })
+    assert.doesNotMatch(JSON.stringify(error.http), /private/)
+  }
+  const labels = { code: "event: private", type: "data: private" }
+  const error = await refused({ message: "data: private", ...labels })
+  assert.deepEqual(error.http, { status: 503, body: "json", ...labels })
+  assert.doesNotMatch(error.message, /private/)
+})
+
+test("partial retry date", async () => {
+  const response = new Response('{"retry_after":12}', { status: 503, headers: { "Retry-After": "Jan 1" } })
+  assert.equal((await callFetch(response, { errorDetails: true })).retryAfterMs, 12000)
+})
+
+test("preview boundary reads", async () => {
+  const limit = 16_384
+  for (const prefix of ["\0", "<html>", "data: private", '{"message":"', " ", "busy"]) {
+    for (const extra of [0, 1, 80, 9000, 1 << 20]) {
+      const preview = prefix === "busy"
+      const chunks = [prefix.padEnd(limit, prefix === " " ? " " : "x")]
+      if (extra) chunks.push(new Uint8Array(extra))
+      const { response, stats } = makeTrackedResponse(chunks)
+      const { http } = await callFetch(response, { errorDetails: true })
+      assert.equal(stats().pulls, preview ? 2 : 1, JSON.stringify({ prefix, extra }))
+      assert.equal(stats().cancels, preview && !extra ? 0 : 1)
+      assert.equal(http.message, preview ? chunks[0] : undefined)
+      if (preview) assert.equal(http.truncated, extra ? true : undefined)
+    }
+  }
+})
+
+test("inline markup refusal", async () => {
+  for (const tag of ["a hidden", "b hidden", "A disabled", "B inert", "custom-item", "custom", "x:tag", "foo checked",
+    "a href=x", "svg", "script", "i", "input disabled", "/b", "!DOCTYPE html"]) {
+    for (const message of [`Oops<${tag}>denied`, `Oops&lt;${tag}&gt;denied`]) {
+      for (const body of [message, JSON.stringify({ error: { message } })]) {
+        const { http } = await callFetch(new Response(body, { status: 503 }), { errorDetails: true })
+        assert.equal(http.message, undefined, message)
+      }
+    }
+  }
+})
+
+test("embedded payload refusal", async () => {
+  const frame = { stream: "x", sequence: 17, data: "private" }
+  for (const message of [JSON.stringify(frame, null, 2), JSON.stringify(frame), JSON.stringify({ nested: frame }),
+    '[{"value":"private"}]', '{"value":"private"}', 'warning: {"private":1}', 'reason: ["private"]',
+    'failed: data: private', 'warning event: private', 'failed:\ndata: private', 'warning\nevent: private',
+    "data: private", "event: private", '"private"', "null", "true", "123"]) {
+    const inline = message === "failed: data: private" || message === "warning event: private"
+    for (const body of [message, JSON.stringify({ message }), JSON.stringify({ error: { message } }),
+      JSON.stringify({ errors: [{ detail: message }] })]) {
+      const { http } = await callFetch(new Response(body, { status: 503 }), { errorDetails: true })
+      assert.equal(http.message, inline ? message : undefined, body)
+    }
+  }
+})
+
+test("Retry-After calendar", async () => {
+  for (const [day, valid] of [["31 Feb 2023", false], ["29 Feb 2023", false], ["29 Feb 1900", false],
+    ["30 Feb 2000", false], ["31 Apr 2022", false], ["31 Jun 2021", false], ["31 Sep 2020", false],
+    ["31 Nov 2019", false], ["29 Feb 2000", true], ["29 Feb 2024", true], ["30 Apr 2022", true], ["31 Dec 2023", true]]) {
+    const [d, m, y] = day.split(" ")
+    const weekday = new Date(`${day} 12:00:00 GMT`).toUTCString().slice(0, 3)
+    const full = { Sun: "Sunday", Mon: "Monday", Tue: "Tuesday", Wed: "Wednesday", Thu: "Thursday", Fri: "Friday", Sat: "Saturday" }
+    const headers = [`${weekday}, ${day} 12:00:00 GMT`, `${weekday} ${m} ${d} 12:00:00 ${y}`]
+    if (y !== "1900") headers.push(`${full[weekday]}, ${d}-${m}-${y.slice(-2)} 12:00:00 GMT`)
+    for (const header of headers) {
+      const response = new Response('{"retry_after":12}', { status: 503, headers: { "Retry-After": header } })
+      assert.equal((await callFetch(response, { errorDetails: true })).retryAfterMs, valid && !header.includes("-") ? 0 : 12000, header)
+    }
+  }
+})
+
+test("nested events invalidate the enclosing error", async () => {
+  const event = { stream: "x", sequence: 2, data: "private" }
+  for (const nested of [{ context: [event] }, { error: { cause: event } }, { errors: [{}, event] }]) {
+    const body = JSON.stringify({ message: "private", ...nested })
+    const { http } = await callFetch(new Response(body, { status: 503 }), { errorDetails: true })
+    assert.equal(http.message, undefined)
+  }
+})
+
+test("comparisons and type references follow the same rule as tags", async () => {
+  for (const message of ["x<y", "a<b and b>c", "x<y or y>z", "count < 12", "Expected List<string>",
+    "Missing <field> in Set<number>", "Missing <id> in List<string>", "Try later", "Quota exceeded", "Error 503"]) {
+    const { http } = await callFetch(new Response(message, { status: 503 }), { errorDetails: true })
+    assert.equal(http.message, /<\S/.test(message) ? undefined : message)
+  }
+  for (const message of ["Oops<script> in Set<number>", "Error <a> in List<string>", "List<script>", "Oops<b hidden>"]) {
+    const { http } = await callFetch(new Response(message, { status: 503 }), { errorDetails: true })
+    assert.equal(http.message, undefined)
+  }
+})
+
+test("a less-than sign that no space follows suppresses the message", async () => {
+  for (const text of ["E<p and hidden0>service offline", "X<b or disabled>busy", "a<b", "count <10",
+    "List<string>", "Error<", "<div>busy", "x<y and y>z", "a<0", "A<i and hidden>offline", "Try <again>"]) {
+    for (const body of [text, JSON.stringify({ message: text })]) {
+      const { http } = await callFetch(new Response(body, { status: 503 }), { errorDetails: true })
+      assert.equal(http.message, undefined, text)
+    }
+  }
+})
+
+test("error messages require a letter and reject each JSON line", async () => {
+  for (const text of ["92001\n80012\n", "503 !!!", "🌍", "0.1\r-1", "busy\n0", "true\r\nretry",
+    "later\rnull", "offline\n 1e-3 \nretry", 'error\n"private"', "false\nend", "busy\n-0.1", "wait\n[1]",
+    "wait\n{}", "retry\ndata: 1", "event: failed"]) {
+    for (const body of [text, JSON.stringify({ message: text })]) {
+      const { http } = await callFetch(new Response(body, { status: 503 }), { errorDetails: true })
+      assert.equal(http.message, undefined, text)
+    }
+  }
+  for (const text of ["busy", "503 unavailable", "offline\nretry", "Échec", "中", "Δ", "Try again!", "Error 42",
+    "timeout", "503 > limit"]) {
+    const { http } = await callFetch(new Response(text, { status: 503 }), { errorDetails: true })
+    assert.equal(http.message, text.replace("\n", " "))
+  }
+})
+
+test("two-digit Retry-After years yield to body hints", async () => {
+  for (const year of [2000, 2001, 2010, 2020, 2024, 2030, 2049, 2050, 2055, 2099]) {
+    const day = new Date(Date.UTC(year, 3, 1)).toLocaleString("en-US", { weekday: "long", timeZone: "UTC" })
+    const header = `${day}, 01-Apr-${String(year).slice(-2)} 00:00:00 GMT`
+    const response = new Response('{"retry_after":12}', { status: 503, headers: { "Retry-After": header } })
+    assert.equal((await callFetch(response, { errorDetails: true })).retryAfterMs, 12000, header)
+  }
+})
+
+async function refused(body) {
+  return callFetch(new Response(typeof body === "string" ? body : JSON.stringify(body), { status: 503 }), { errorDetails: true })
+}
+
+test("cut previews refuse possible JSON lines", async () => {
+  const failures = []
+  for (const prefix of ["", " ", "maintenance\n", "busy\r", "later\r\n ", "a\nb\n", "offline\n\t", "é\r ", "retry\n  ", "wait\r\n"]) {
+    for (const start of ['"', "{", "[", "ordinary"]) {
+      const body = prefix + start + "x".repeat(16400) + '"'
+      const { http } = await refused(body)
+      assert.equal(http.truncated, true)
+      if ((http.message !== undefined) !== (start === "ordinary")) failures.push({ prefix, start })
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test("structured labels retain numeric strings", async () => {
+  const actual = [], expected = []
+  for (const code of ["429", "0", "001", "-1", "1.5", "1e3", "1002", "500", "99999999999999999999", "42", "busy"]) {
+    const type = code === "busy" ? "quota" : "1002"
+    const fields = { code, type, message: "Quota hit" }
+    for (const body of [fields, { error: fields }, { errors: [fields] }]) {
+      const { http } = await refused(body)
+      actual.push([http.code, http.type, http.message])
+      expected.push([code, type, fields.message])
+    }
+  }
+  assert.deepEqual(actual, expected)
+})
+
+test("nested events preserve independent retry hints and labels", async () => {
+  const actual = [], expected = []
+  const event = { stream: "s", sequence: 1, data: "private" }
+  for (const [key, factor] of [["retry_after", 1000], ["retryAfter", 1000], ["retry_after_ms", 1], ["retryAfterMs", 1]]) {
+    for (const value of [12, 0, 1.25]) {
+      for (const context of [undefined, event, [event], { cause: event }]) {
+        const { http, retryAfterMs } = await refused({ [key]: value, context, code: "busy", type: "quota" })
+        actual.push([retryAfterMs, http.code, http.type])
+        expected.push([Math.ceil(value * factor), "busy", "quota"])
+      }
+    }
+  }
+  assert.deepEqual(actual, expected)
+})
+
+test("event prefixes count only at line starts", async () => {
+  const actual = [], expected = []
+  for (const key of ["data", "event", "id"]) {
+    for (const prefix of ["", " ", "bad\n", "bad\r", "bad\r\n  ", "Invalid meta", "Unknown ", "Missing ", "Failed ", "Check ", "Invalid "]) {
+      const text = prefix + key + ": field 7 is required"
+      for (const body of [text, { message: text }]) {
+        actual.push((await refused(body)).http.message)
+        expected.push(prefix.trim() && !/[\r\n]/.test(prefix) ? text : undefined)
+      }
+    }
+  }
+  assert.deepEqual(actual, expected)
+})
+
+test("preview lookahead skips empty chunks until bytes or EOF", async () => {
+  const failures = []
+  for (const prefix of ["", " ", "service unavailable\n", "busy\r", "later\r\n ", "a\nb\n", "offline\n\t", "retry\r ", "wait\n  ", "wait\r\n"]) {
+    for (const quoted of [false, true]) {
+      const preview = (prefix + (quoted ? '"confidential' : "offline")).padEnd(16_384, "x")
+      for (const tail of [[], ['more"']]) {
+        const { response } = makeTrackedResponse([preview, ...Array(1 + prefix.length % 4).fill(""), ...tail])
+        const { http } = await callFetch(response, { errorDetails: true })
+        const cut = tail.length > 0
+        const expected = cut && quoted ? undefined : preview.trim().replace(/\s+/g, " ")
+        if (http.message !== expected || Boolean(http.truncated) !== cut) failures.push({ prefix, quoted, cut })
+      }
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
+test("structured labels retain comparisons and event prefixes but reject markup", async () => {
+  const failures = []
+  for (const label of ["QUOTA<60", "id:limit-0", "event:busy", "data:503", "a<b", "count < 3", "List<string>",
+    "429", "x&lt;5", "[quota]", "true", "retry", "<script>", "&lt;div&gt;", "<a href=x>", "</custom>"]) {
+    const expected = label.startsWith("<") || label.startsWith("&lt;") ? undefined : label
+    const fields = { code: label, type: label }
+    for (const body of [fields, { error: fields }, { errors: [fields] }]) {
+      const { http } = await refused(body)
+      if (http.code !== expected || http.type !== expected) failures.push({ label, code: http.code, type: http.type })
+    }
+  }
+  assert.deepEqual(failures, [])
 })

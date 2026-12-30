@@ -183,7 +183,7 @@ const store = {
 
 ## Show, then save
 
-An interface often needs no stored state. It shows each event, and it must know where to continue. The rule is simple and easy to get wrong: the position may move only after the display worked. `consumeDisplayed` keeps it, for a reader of this package and for any stream of `{ sequence }` events that you have already.
+A cursor alone cannot rebuild a screen after a refresh. Restore the displayed rows before resuming from the saved cursor. The examples below assume you can do that. If the rows exist only in memory, save them and the cursor in one write with `consumeDurable`, or replay from the beginning if the history is still available. The rule is simple and easy to get wrong: the position may move only after the display worked. `consumeDisplayed` keeps it, for a reader of this package and for any stream of `{ sequence }` events that you have already.
 
 This is the whole client. `showNote` is your own function, and it can return a promise:
 
