@@ -25,8 +25,8 @@ function walkFiles(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) walkFiles(full, out);
-    else out.push(full);
+    if (entry.isDirectory() && !["node_modules", ".build", ".git"].includes(entry.name)) walkFiles(full, out);
+    else if (entry.isFile()) out.push(full);
   }
   return out;
 }
@@ -223,58 +223,55 @@ pass("css-units", "no 100vw, vh, or transition: all");
     "9918f0455cefecd7", "a87019a8f194cdb9", "b77e09445a1212b7", "c99ecf72ed1f1ac7",
     "ce60c1041aa07a78", "e1e487c249d6054d",
   ]);
-  const findBannedTerms = (text) => {
+  const findBannedTerm = (text) => {
     const h = (t) => crypto.createHash("sha256").update(t).digest("hex").slice(0, 16);
-    const hits = new Set();
-    const checkHash = (t) => {
-      const d = h(t);
-      if (BANNED_TERM_HASHES.has(d)) hits.add(d);
-    };
-    const raw = String(text).toLowerCase().match(/[a-z0-9]+(?:[.-][a-z0-9]+)*/g) || [];
+    const raw = [...text.matchAll(/[a-z0-9]+(?:[.-][a-z0-9]+)*/gi)];
     for (let i = 0; i < raw.length; i += 1) {
-      checkHash(raw[i]);
-      if (i + 1 < raw.length) checkHash(`${raw[i]} ${raw[i + 1]}`);
-      const sub = raw[i].match(/[a-z0-9]+|[.-]/g) || [];
+      const word = raw[i][0].toLowerCase();
+      // Public commit addresses can contain a token that would be private in isolation.
+      if (word === "users.noreply.github.com") continue;
+      if (BANNED_TERM_HASHES.has(h(word))) return raw[i];
+      if (i + 1 < raw.length && BANNED_TERM_HASHES.has(h(`${word} ${raw[i + 1][0].toLowerCase()}`))) return raw[i];
+      if (!/[.-]/.test(word)) continue;
+      const sub = word.match(/[a-z0-9]+|[.-]/g);
       for (let j = 0; j < sub.length; j += 2) {
         let acc = sub[j];
-        checkHash(acc);
+        if (BANNED_TERM_HASHES.has(h(acc))) return raw[i];
         for (let k = j + 2; k < sub.length && k <= j + 6; k += 2) {
           acc += sub[k - 1] + sub[k];
-          checkHash(acc);
+          if (BANNED_TERM_HASHES.has(h(acc))) return raw[i];
         }
       }
     }
-    return [...hits];
   };
-  const FORBIDDEN = [
-    /\/(?:home|Users)\/[A-Za-z0-9_.-]+/,
-    /\/google\/src\//,
-    /\bhttps?:\/\/go\/[A-Za-z0-9_-]+/i,
-  ];
+  // Match local home and source roots, not paths within public URLs.
+  const localPath = /(?<![\w./-])(?:file:\/\/)?\/(?:[\w.-]+\/src\/|(?:[\w.-]+\/)*(?:home|Users)\/[\w.-]+)/;
+  const shortLink = /\bhttps?:\/\/(?!localhost\/)[a-z][\w-]*\/[\w-]+/i;
+  const email = /(?<![\w.+-])[\w.+-]+@([\w-]+(?:\.[\w-]+)+)\b/gi;
+  const publicDomains = new Set(["users.noreply.github.com", "example.com", "example.test"]);
   const scanFiles = [
-    ...walkFiles(SITE).filter((f) => /\.(html|css|js|mjs|md|txt|xml|json|svg)$/i.test(f)),
-    path.join(ROOT, "DESIGN.md"),
-    path.join(ROOT, "CONTRIBUTING.md"),
-    path.join(ROOT, "README.md"),
-    path.join(ROOT, ".github/workflows/pages.yml"),
-  ].filter((f) => fs.existsSync(f));
+    ...["site", "docs", "src", "dist", "examples", "scripts", ".github"].flatMap((dir) => walkFiles(path.join(ROOT, dir))),
+    ...fs.readdirSync(ROOT, { withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => path.join(ROOT, entry.name)),
+  ].filter((f) => /\.(html|css|js|mjs|ts|swift|md|txt|xml|json|ndjson|svg|ya?ml|sh|gitignore)$/i.test(f) || path.basename(f) === "LICENSE");
 
   let hits = 0;
   for (const abs of scanFiles) {
     const rel = path.relative(ROOT, abs);
     const text = fs.readFileSync(abs, "utf8");
-    for (const re of FORBIDDEN) {
-      const m = text.match(re);
-      if (m) {
-        fail("hygiene", `${rel} matches forbidden pattern ${re}: "${m[0]}"`);
-        hits++;
-      }
-    }
-    const banned = findBannedTerms(text);
-    if (banned.length) {
-      fail("hygiene", `${rel} matched banned term hash(es): ${banned.join(", ")}`);
+    // Report the location, never the private text itself.
+    const report = (kind, match) => {
+      const line = text.slice(0, match.index).split("\n").length;
+      fail("hygiene", `${rel}:${line} contains a ${kind}`);
       hits++;
+    };
+    const local = text.match(localPath), link = text.match(shortLink);
+    if (local) report("local path", local);
+    if (link) report("single-label host link", link);
+    for (const match of text.matchAll(email)) {
+      if (!publicDomains.has(match[1].toLowerCase())) report("non-public email address", match);
     }
+    const banned = findBannedTerm(text);
+    if (banned) report("banned term", banned);
   }
   if (hits === 0) pass("hygiene", `${scanFiles.length} files clean`);
 }
