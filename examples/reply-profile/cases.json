@@ -22,5 +22,17 @@
       "surface": { "type": "surface.started", "data": { "title": "Path" } }
     }
   },
-  "stop": { "stopped": true }
+  "stop": { "stopped": true },
+  "crlf-and-blanks": {},
+  "emoji-and-utf8": {},
+  "partial-tail": {},
+  "unknown-then-gap": {},
+  "post-terminal-trailing": {},
+  "max-safe-int": {
+    "resume": {
+      "text": "Edge ",
+      "lastSequence": 9007199254740990,
+      "lastCursor": 9007199254740990
+    }
+  }
 }
