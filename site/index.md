@@ -50,7 +50,7 @@ Open-source (MIT) dependency-free TypeScript library v0.2.1 (@phil8-li/open-resu
 ## Quickstart
 
 ```sh
-npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/4f89cb235c0fb94fb821bf3cb3652a76b9d20f4e
+npm install https://codeload.github.com/phil8-li/open-resumable-chat-stream/tar.gz/06d1169f1bc73265b241fea585497fd9351ff9d6
 ```
 
 The [README](https://github.com/phil8-li/open-resumable-chat-stream/blob/main/README.md) has a program that you can run at once.
