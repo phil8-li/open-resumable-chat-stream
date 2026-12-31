@@ -1,9 +1,10 @@
 /// Layer B: consumes a byte-chunk stream into one `ReplyTurn`, calling `onUpdate` as the reply grows.
 ///
 /// - Terminal `resume` turns return immediately without touching `chunks`.
-/// - Sequence gaps and transport/source errors return `.needsResume` (or `.unfinished` when `stopped` is true).
+/// - Sequence gaps always return `.needsResume` (even when `stopped` is true).
+/// - Transport/source errors and EOF before a terminal event return `.needsResume` (or `.unfinished` when `stopped` is true).
 /// - Malformed UTF-8, invalid JSON, invalid required fields, cursor regressions, and oversized lines throw `ReplyError`.
-/// - Task cancellation throws `CancellationError` and never reports `.complete`.
+/// - Cancellation before a terminal line throws `CancellationError`. Once a terminal line is applied, its turn is returned.
 public func readReply<Bytes: AsyncSequence>(
     from chunks: Bytes,
     resume: ReplyTurn? = nil,
@@ -15,6 +16,7 @@ where Bytes.Element: Sequence<UInt8> {
     guard maxLineBytes >= 1 else {
         throw ReplyError.invalidOptions(reason: "maxLineBytes must be at least 1.")
     }
+    try Task.checkCancellation()
     if let saved = resume, saved.isTerminal {
         return saved
     }
@@ -37,6 +39,9 @@ where Bytes.Element: Sequence<UInt8> {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             // Dropped connection / transport error: keep last complete lines and ask to resume.
             turn.position = processor.position
             turn.skipped = processor.skipped
@@ -44,6 +49,7 @@ where Bytes.Element: Sequence<UInt8> {
             return turn
         }
 
+        try Task.checkCancellation()
         guard let chunk = nextChunk else {
             // Unterminated partial bytes at EOF are discarded without decoding.
             turn.position = processor.position
@@ -80,6 +86,7 @@ where Bytes.Element == UInt8 {
     guard maxLineBytes >= 1 else {
         throw ReplyError.invalidOptions(reason: "maxLineBytes must be at least 1.")
     }
+    try Task.checkCancellation()
     if let saved = resume, saved.isTerminal {
         return saved
     }
@@ -102,12 +109,16 @@ where Bytes.Element == UInt8 {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             turn.position = processor.position
             turn.skipped = processor.skipped
             turn.state = stopped ? .unfinished : .needsResume
             return turn
         }
 
+        try Task.checkCancellation()
         guard let byte = nextByte else {
             turn.position = processor.position
             turn.skipped = processor.skipped
@@ -164,6 +175,7 @@ private func applyProcessedLine(
         turn.skipped = processor.skipped
         turn.status = text
         await onUpdate?(turn)
+        try Task.checkCancellation()
         return nil
 
     case .text(let delta):
@@ -171,6 +183,7 @@ private func applyProcessedLine(
         turn.skipped = processor.skipped
         turn.text += delta
         await onUpdate?(turn)
+        try Task.checkCancellation()
         return nil
 
     case .attempt(let attemptNumber):
@@ -178,6 +191,7 @@ private func applyProcessedLine(
         turn.skipped = processor.skipped
         turn.attempt = attemptNumber
         await onUpdate?(turn)
+        try Task.checkCancellation()
         return nil
 
     case .surface(let surface):
@@ -185,6 +199,7 @@ private func applyProcessedLine(
         turn.skipped = processor.skipped
         turn.surface = surface
         await onUpdate?(turn)
+        try Task.checkCancellation()
         return nil
 
     case .done(let fullText):

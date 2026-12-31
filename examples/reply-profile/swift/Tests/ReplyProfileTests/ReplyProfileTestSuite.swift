@@ -77,6 +77,103 @@ private actor UpdateRecorder {
     func all() -> [(Int64, Int64, ReplyState, [UInt8], String?, Int64?, ReplySurface?)] { items }
 }
 
+private actor SuspendGate {
+    private var entered = false
+    private var released = false
+    private var enterWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func signalEnteredAndWaitRelease() async {
+        entered = true
+        enterWaiter?.resume()
+        enterWaiter = nil
+        if released { return }
+        await withCheckedContinuation { cont in
+            releaseWaiter = cont
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enterWaiter = cont
+        }
+    }
+
+    func waitUntilReleased() async {
+        if released { return }
+        await withCheckedContinuation { cont in
+            releaseWaiter = cont
+        }
+    }
+
+    func release() {
+        released = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
+private struct GatedChunkSequence: AsyncSequence, Sendable {
+    typealias Element = [UInt8]
+    let gate: SuspendGate
+    let payload: [UInt8]?
+    let throwErrorOnRelease: Bool
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        let gate: SuspendGate
+        let payload: [UInt8]?
+        let throwErrorOnRelease: Bool
+        var sent = false
+
+        mutating func next() async throws -> [UInt8]? {
+            if sent { return nil }
+            sent = true
+            await gate.signalEnteredAndWaitRelease()
+            if throwErrorOnRelease {
+                throw SimulatedTransportError()
+            }
+            return payload
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        AsyncIterator(gate: gate, payload: payload, throwErrorOnRelease: throwErrorOnRelease)
+    }
+}
+
+private struct GatedByteSequence: AsyncSequence, Sendable {
+    typealias Element = UInt8
+    let gate: SuspendGate
+    let payload: [UInt8]
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        let gate: SuspendGate
+        let payload: [UInt8]
+        var index = 0
+
+        mutating func next() async throws -> UInt8? {
+            if index == 0 {
+                await gate.signalEnteredAndWaitRelease()
+            }
+            guard index < payload.count else { return nil }
+            let b = payload[index]
+            index += 1
+            return b
+        }
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        AsyncIterator(gate: gate, payload: payload)
+    }
+}
+
+private actor TaskCancelBox {
+    var task: Task<ReplyTurn, any Error>?
+    func set(_ t: Task<ReplyTurn, any Error>) { task = t }
+    func cancel() { task?.cancel() }
+}
+
 private struct CaseSpec {
     let name: String
     let resume: ReplyTurn?
@@ -380,6 +477,35 @@ public enum ReplyProfileTestSuite {
         try expectEqual(gapTurn.position, ReplyPosition(lastSequence: 2, lastCursor: 20), "readReply gap position")
         try expectEqual(gapTurn.skipped, 1, "readReply gap skipped")
 
+        // Gap still returns .needsResume even when stopped == true.
+        let gapStoppedTurn = try await readReply(from: chunkStream([Array(unknownThenGap.utf8)]), stopped: true)
+        try expectEqual(gapStoppedTurn.state, .needsResume, "gap with stopped=true still returns needsResume")
+
+        // skipped saturates at Int.max without trapping on repeat or unknown events.
+        let satPayload = Array(
+            ("{\"type\":\"text\",\"sequence\":1,\"cursor\":10,\"delta\":\"A\"}\n" +
+             "{\"type\":\"palette\",\"sequence\":2,\"cursor\":20}\n" +
+             "{\"type\":\"done\",\"sequence\":3,\"cursor\":30,\"data\":{\"text\":\"Ok\"}}\n").utf8
+        )
+        let satResume = ReplyTurn(
+            state: .needsResume,
+            text: "A",
+            position: ReplyPosition(lastSequence: 1, lastCursor: 10),
+            skipped: Int.max
+        )
+        let satTurn = try await readReply(from: chunkStream([satPayload]), resume: satResume)
+        try expectEqual(satTurn.state, .complete, "Int.max skipped completes without trap")
+        try expectEqual(satTurn.skipped, Int.max, "Int.max skipped saturates")
+
+        let satTracker = ReplyStreamState()
+        for try await _ in replyEvents(
+            from: chunkStream([satPayload]),
+            startingAt: ReplyPosition(lastSequence: 1, lastCursor: 10),
+            initialSkipped: Int.max,
+            tracker: satTracker
+        ) {}
+        try expectEqual(satTracker.skipped, Int.max, "replyEvents Int.max skipped saturates")
+
         // 5. Unknown event or withdrawal arriving over a gap is STILL a gap!
         let withdrawOverGap =
             "{\"type\":\"text\",\"sequence\":1,\"cursor\":10,\"delta\":\"Draft\"}\n" +
@@ -522,7 +648,14 @@ public enum ReplyProfileTestSuite {
         }
         try expect(threwDepth, "Expected invalidJSON for excessive nesting depth")
 
-        // Composed vs decomposed UTF-8 bytes preserved strictly (never conflated).
+        // Composed vs decomposed UTF-8 bytes preserved strictly in string values;
+        // Swift Dictionary keys follow Unicode canonical equivalence (documented Swift/JS difference).
+        guard case .object(let canonObj) = try StrictJSON.parse("{\"\\u00e9\":1,\"e\\u0301\":2}") else {
+            throw TestFailure("expected object for canonical key test")
+        }
+        try expectEqual(canonObj.count, 1, "Swift String keys collapse canonically equivalent forms")
+        try expectEqual(canonObj["\u{00E9}"], .integer(2), "last value wins for canonically equivalent key")
+
         let composed = "{\"type\":\"done\",\"sequence\":1,\"cursor\":10,\"data\":{\"text\":\"caf\\u00e9\"}}\n"
         let decomposed = "{\"type\":\"done\",\"sequence\":1,\"cursor\":10,\"data\":{\"text\":\"cafe\\u0301\"}}\n"
         let t1 = try await readReply(from: chunkStream([Array(composed.utf8)]))
@@ -721,37 +854,145 @@ public enum ReplyProfileTestSuite {
         }
         try expect(layerAThrewTransport, "replyEvents propagates transport error")
 
-        // 4. Task cancellation throws CancellationError and NEVER reports .complete.
-        let task = Task<ReplyTurn, any Error> {
-            let slowStream = AsyncStream<[UInt8]> { continuation in
-                continuation.yield(Array("{\"type\":\"text\",\"sequence\":1,\"cursor\":10,\"delta\":\"Hi\"}\n".utf8))
-                // Never finishes; awaits cancellation.
-            }
-            return try await readReply(from: slowStream)
+        // 4. Deterministic two-iterator concurrent consumer guard on replyEvents (chunked & single-byte).
+        let doneBytes = Array("{\"type\":\"done\",\"sequence\":1,\"cursor\":10,\"data\":{\"text\":\"ok\"}}\n".utf8)
+        let chunkGate = SuspendGate()
+        let sharedChunkEvents = replyEvents(
+            from: GatedChunkSequence(gate: chunkGate, payload: doneBytes, throwErrorOnRelease: false)
+        )
+        var cIter1 = sharedChunkEvents.makeAsyncIterator()
+        var cIter2 = sharedChunkEvents.makeAsyncIterator()
+        let firstChunkPull = Task<ReplyEvent?, any Error> {
+            try await cIter1.next()
         }
-        try await Task.sleep(nanoseconds: 5_000_000)
-        task.cancel()
+        await chunkGate.waitUntilEntered()
+        var chunkConcurrentThrew = false
         do {
-            let cancelledTurn = try await task.value
-            try expect(cancelledTurn.state != .complete, "Cancelled readReply must never report .complete")
-        } catch is CancellationError {
-            // Expected structured cancellation outcome.
+            _ = try await cIter2.next()
+        } catch ReplyError.concurrentConsumer {
+            chunkConcurrentThrew = true
         }
+        try expect(chunkConcurrentThrew, "overlapping chunk iterator pull must throw concurrentConsumer")
+        await chunkGate.release()
+        let firstChunkEvent = try await firstChunkPull.value
+        try expectEqual(firstChunkEvent, ReplyEvent(sequence: 1, cursor: 10, kind: .done(text: "ok")), "first chunk pull completes cleanly")
 
-        // Pre-cancelled task reading a complete buffer must still never report .complete.
-        let preCancelled = Task<ReplyTurn, any Error> {
-            try await Task.sleep(nanoseconds: 20_000_000)
-            return try await readReply(from: chunkStream([Array("{\"type\":\"done\",\"sequence\":1,\"cursor\":10,\"data\":{\"text\":\"done\"}}\n".utf8)]))
+        let byteGate = SuspendGate()
+        let sharedByteEvents = replyEvents(
+            from: GatedByteSequence(gate: byteGate, payload: doneBytes)
+        )
+        var bIter1 = sharedByteEvents.makeAsyncIterator()
+        var bIter2 = sharedByteEvents.makeAsyncIterator()
+        let firstBytePull = Task<ReplyEvent?, any Error> {
+            try await bIter1.next()
         }
+        await byteGate.waitUntilEntered()
+        var byteConcurrentThrew = false
+        do {
+            _ = try await bIter2.next()
+        } catch ReplyError.concurrentConsumer {
+            byteConcurrentThrew = true
+        }
+        try expect(byteConcurrentThrew, "overlapping byte iterator pull must throw concurrentConsumer")
+        await byteGate.release()
+        let firstByteEvent = try await firstBytePull.value
+        try expectEqual(firstByteEvent, ReplyEvent(sequence: 1, cursor: 10, kind: .done(text: "ok")), "first byte pull completes cleanly")
+
+        // 5. Deterministic task cancellation tests (NEVER reports .complete or masks cancellation as .needsResume).
+        // (a) Task ALREADY cancelled before entering readReply on a complete buffer.
+        let preCancelGate = SuspendGate()
+        let preCancelled = Task<ReplyTurn, any Error> {
+            await preCancelGate.signalEnteredAndWaitRelease()
+            return try await readReply(from: chunkStream([doneBytes]))
+        }
+        await preCancelGate.waitUntilEntered()
         preCancelled.cancel()
-        var threwCancel = false
+        await preCancelGate.release()
+        var threwPreCancel = false
         do {
             let result = try await preCancelled.value
-            try expect(result.state != .complete, "Pre-cancelled task must never return .complete")
+            throw TestFailure("Pre-cancelled readReply returned \(result.state) instead of throwing CancellationError")
         } catch is CancellationError {
-            threwCancel = true
+            threwPreCancel = true
         }
-        try expect(threwCancel, "Pre-cancelled task should throw CancellationError")
+        try expect(threwPreCancel, "Pre-cancelled readReply must throw CancellationError")
+
+        // (b) Cancelled while suspended in iterator.next() when source returns nil (as AsyncStream does on cancel).
+        let nilCancelGate = SuspendGate()
+        let nilCancelTask = Task<ReplyTurn, any Error> {
+            try await readReply(from: GatedChunkSequence(gate: nilCancelGate, payload: nil, throwErrorOnRelease: false))
+        }
+        await nilCancelGate.waitUntilEntered()
+        nilCancelTask.cancel()
+        await nilCancelGate.release()
+        var threwNilCancel = false
+        do {
+            let result = try await nilCancelTask.value
+            throw TestFailure("Cancelled nil-return readReply returned \(result.state) instead of throwing CancellationError")
+        } catch is CancellationError {
+            threwNilCancel = true
+        }
+        try expect(threwNilCancel, "Cancelled nil-return readReply must throw CancellationError")
+
+        // (c) Cancelled while suspended in iterator.next() when source throws a transport error.
+        let errCancelGate = SuspendGate()
+        let errCancelTask = Task<ReplyTurn, any Error> {
+            try await readReply(from: GatedChunkSequence(gate: errCancelGate, payload: doneBytes, throwErrorOnRelease: true))
+        }
+        await errCancelGate.waitUntilEntered()
+        errCancelTask.cancel()
+        await errCancelGate.release()
+        var threwErrCancel = false
+        do {
+            let result = try await errCancelTask.value
+            throw TestFailure("Cancelled transport-error readReply returned \(result.state) instead of throwing CancellationError")
+        } catch is CancellationError {
+            threwErrCancel = true
+        }
+        try expect(threwErrCancel, "Cancelled transport-error readReply must throw CancellationError")
+
+        // (d) Cancelled INSIDE non-terminal onUpdate before done -> throws CancellationError, never returns .complete.
+        let midBox = TaskCancelBox()
+        let midReady = SuspendGate()
+        let midThenDone = Array(
+            ("{\"type\":\"text\",\"sequence\":1,\"cursor\":10,\"delta\":\"Part\"}\n" +
+             "{\"type\":\"done\",\"sequence\":2,\"cursor\":20,\"data\":{\"text\":\"Finished\"}}\n").utf8
+        )
+        let midCancelTask = Task<ReplyTurn, any Error> {
+            await midReady.waitUntilReleased()
+            return try await readReply(from: chunkStream([midThenDone])) { update in
+                if update.lastSequence == 1 {
+                    await midBox.cancel()
+                }
+            }
+        }
+        await midBox.set(midCancelTask)
+        await midReady.release()
+        var threwMidCancel = false
+        do {
+            let result = try await midCancelTask.value
+            throw TestFailure("readReply cancelled in non-terminal onUpdate returned \(result.state)")
+        } catch is CancellationError {
+            threwMidCancel = true
+        }
+        try expect(threwMidCancel, "readReply cancelled before terminal line must throw CancellationError")
+
+        // (e) Cancelled INSIDE terminal .done onUpdate -> terminal line was already applied, so .complete is returned.
+        let doneBox = TaskCancelBox()
+        let doneReady = SuspendGate()
+        let doneCancelTask = Task<ReplyTurn, any Error> {
+            await doneReady.waitUntilReleased()
+            return try await readReply(from: chunkStream([doneBytes])) { update in
+                if update.state == .complete {
+                    await doneBox.cancel()
+                }
+            }
+        }
+        await doneBox.set(doneCancelTask)
+        await doneReady.release()
+        let appliedTerminal = try await doneCancelTask.value
+        try expectEqual(appliedTerminal.state, .complete, "applied terminal turn is returned even if onUpdate cancels")
+        try expectEqualUTF8(appliedTerminal.text, "ok", "applied terminal turn text")
     }
 
     public static func runAll(

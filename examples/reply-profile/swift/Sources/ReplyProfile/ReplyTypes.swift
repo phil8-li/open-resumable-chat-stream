@@ -176,4 +176,5 @@ public enum ReplyError: Error, Sendable, Equatable {
     case invalidOptions(reason: String)
     case cursorDidNotAdvance(lastCursor: Int64, received: Int64)
     case sequenceGap(expected: Int64, received: Int64, position: ReplyPosition, skipped: Int)
+    case concurrentConsumer
 }

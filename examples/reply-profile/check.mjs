@@ -240,13 +240,42 @@ assert.deepEqual(updates, [[1, "Part 1"]])
 // Withdrawal passes scrubbed turn to onUpdate.
 const withdrawUpdates = []
 const withdrawnTurn = await readReplyBytes([readBytes("withdrawal.ndjson")], {
-  onUpdate: t => withdrawUpdates.push({ ...t }),
+  onUpdate: t => withdrawUpdates.push(t),
 })
 assert.equal(withdrawnTurn.state, "withdrawn")
 const lastUpdate = withdrawUpdates.at(-1)
 assert.equal(lastUpdate.state, "withdrawn")
 assert.equal(lastUpdate.text, "")
 checkWithdrawn(lastUpdate)
+
+// onUpdate receives independent snapshots (retaining or mutating them cannot alias or corrupt the reader).
+const retained = []
+const snapshotLines = enc.encode(
+  '{"type":"surface.started","sequence":1,"cursor":10,"data":{"title":"Sky"}}\n' +
+  '{"type":"text","sequence":2,"cursor":20,"delta":"A"}\n' +
+  '{"type":"text","sequence":3,"cursor":30,"delta":"B"}\n' +
+  '{"type":"done","sequence":4,"cursor":40,"data":{"text":"AB!"}}\n',
+)
+const snapTurn = await readReplyBytes([snapshotLines], {
+  onUpdate(t) {
+    retained.push({ seq: t.lastSequence, text: t.text, state: t.state, title: t.surface?.data?.title })
+    t.lastSequence = 99
+    t.text = "corrupted"
+    if (t.surface) t.surface.data.title = "mutated"
+  },
+})
+assert.deepEqual(retained, [
+  { seq: 1, text: "", state: "needs-resume", title: "Sky" },
+  { seq: 2, text: "A", state: "needs-resume", title: "Sky" },
+  { seq: 3, text: "AB", state: "needs-resume", title: "Sky" },
+  { seq: 4, text: "AB!", state: "complete", title: "Sky" },
+])
+assert.deepEqual(summary(snapTurn), { state: "complete", text: "AB!", lastSequence: 4, lastCursor: 40, skipped: 0 })
+assert.equal(snapTurn.surface.data.title, "Sky")
+
+// Known JS behavior: JSON object keys are UTF-16 code-unit sequences (composed vs decomposed stay 2 keys; Swift normalizes to 1).
+const canonKeys = JSON.parse('{"\\u00e9":1,"e\\u0301":2}')
+assert.equal(Object.keys(canonKeys).length, 2)
 
 console.log(
   `Checked ${Object.keys(cases).length} chat replies (${singleByteSplits} byte splits, ` +

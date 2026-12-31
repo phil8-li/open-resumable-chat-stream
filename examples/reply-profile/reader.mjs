@@ -132,6 +132,14 @@ async function closeIterator(iterator) {
   }
 }
 
+function snapshotTurn(turn) {
+  const copy = { ...turn }
+  if (copy.surface !== undefined) {
+    copy.surface = { type: copy.surface.type, data: structuredClone(copy.surface.data) }
+  }
+  return copy
+}
+
 export async function readReplyBytes(
   chunks,
   { resume, stopped = false, maxLineBytes = MAX_REPLY_LINE_BYTES, onUpdate } = {},
@@ -140,7 +148,11 @@ export async function readReplyBytes(
     throw new TypeError("Invalid maxLineBytes.")
   }
   if (TERMINAL_STATES.has(resume?.state)) return resume
-  const turn = { text: "", lastSequence: 0, lastCursor: 0, skipped: 0, ...resume, state: "needs-resume" }
+  const turn = {
+    text: "", lastSequence: 0, lastCursor: 0, skipped: 0,
+    ...(resume ? snapshotTurn(resume) : undefined),
+    state: "needs-resume",
+  }
   const iterator = getIterator(chunks)
   let buf = null
   let bufLen = 0
@@ -209,11 +221,11 @@ export async function readReplyBytes(
         const parsed = JSON.parse(text)
         const outcome = applyReplyLine(turn, parsed)
         if (outcome.kind === "stop") {
-          if (outcome.event && onUpdate) await onUpdate(outcome.turn)
+          if (outcome.event && onUpdate) await onUpdate(snapshotTurn(outcome.turn))
           await closeIterator(iterator)
           return outcome.turn
         }
-        if (outcome.kind === "event" && onUpdate) await onUpdate(turn)
+        if (outcome.kind === "event" && onUpdate) await onUpdate(snapshotTurn(turn))
       } catch (error) {
         await closeIterator(iterator)
         throw error

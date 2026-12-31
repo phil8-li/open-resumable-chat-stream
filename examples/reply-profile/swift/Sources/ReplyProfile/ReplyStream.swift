@@ -4,24 +4,19 @@ import os
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#else
+#error("Unsupported platform: no lock primitive available for ReplyProfile.")
 #endif
 
-/// Thread-safe, iOS 15+/macOS 12+/Linux compatible tracker for live stream position and skip count.
-public final class ReplyStreamState: @unchecked Sendable {
-    private struct Storage {
-        var position: ReplyPosition
-        var skipped: Int
-    }
-
+/// Heap-allocated synchronous lock written for iOS 15+, macOS 12+, and Linux.
+internal final class SimpleLock: @unchecked Sendable {
     #if canImport(os)
     private let lock: UnsafeMutablePointer<os_unfair_lock>
     #elseif canImport(Glibc) || canImport(Musl)
     private let lock: UnsafeMutablePointer<pthread_mutex_t>
     #endif
-    private var storage: Storage
 
-    public init(position: ReplyPosition = .zero, skipped: Int = 0) {
-        self.storage = Storage(position: position, skipped: skipped)
+    init() {
         #if canImport(os)
         self.lock = .allocate(capacity: 1)
         self.lock.initialize(to: os_unfair_lock())
@@ -43,7 +38,7 @@ public final class ReplyStreamState: @unchecked Sendable {
         #endif
     }
 
-    private func withLock<R>(_ body: (inout Storage) -> R) -> R {
+    func withLock<R>(_ body: () throws -> R) rethrows -> R {
         #if canImport(os)
         os_unfair_lock_lock(lock)
         defer { os_unfair_lock_unlock(lock) }
@@ -51,25 +46,37 @@ public final class ReplyStreamState: @unchecked Sendable {
         pthread_mutex_lock(lock)
         defer { pthread_mutex_unlock(lock) }
         #endif
-        return body(&storage)
+        return try body()
+    }
+}
+
+/// Thread-safe tracker for live stream position and skip count (written for iOS 15+, macOS 12+, and Linux).
+public final class ReplyStreamState: @unchecked Sendable {
+    private let lock = SimpleLock()
+    private var _position: ReplyPosition
+    private var _skipped: Int
+
+    public init(position: ReplyPosition = .zero, skipped: Int = 0) {
+        self._position = position
+        self._skipped = skipped
     }
 
     public var position: ReplyPosition {
-        withLock { $0.position }
+        lock.withLock { _position }
     }
 
     public var skipped: Int {
-        withLock { $0.skipped }
+        lock.withLock { _skipped }
     }
 
     public func snapshot() -> (position: ReplyPosition, skipped: Int) {
-        withLock { ($0.position, $0.skipped) }
+        lock.withLock { (_position, _skipped) }
     }
 
     internal func update(position: ReplyPosition, skipped: Int) {
-        withLock {
-            $0.position = position
-            $0.skipped = skipped
+        lock.withLock {
+            _position = position
+            _skipped = skipped
         }
     }
 }
@@ -129,6 +136,12 @@ internal struct ReplyLineProcessor {
         position = ReplyPosition(lastSequence: sequence, lastCursor: cursor)
     }
 
+    private mutating func incrementSkipped() {
+        if skipped < Int.max {
+            skipped += 1
+        }
+    }
+
     mutating func processLine(_ line: String) throws -> ReplyEvent? {
         let parsed = try StrictJSON.parse(line)
         guard case .object(let obj) = parsed else {
@@ -146,7 +159,7 @@ internal struct ReplyLineProcessor {
 
         // 1. Repeat: skip without checking cursor order or type-specific fields.
         if sequence <= position.lastSequence {
-            skipped += 1
+            incrementSkipped()
             syncTracker()
             return nil
         }
@@ -225,7 +238,7 @@ internal struct ReplyLineProcessor {
                 syncTracker()
                 return ReplyEvent(sequence: sequence, cursor: cursor, kind: .attempt(attemptNumber))
             }
-            skipped += 1
+            incrementSkipped()
             syncTracker()
             return nil
 
@@ -239,14 +252,14 @@ internal struct ReplyLineProcessor {
                     kind: .surface(ReplySurface(type: surfaceType, data: data))
                 )
             }
-            skipped += 1
+            incrementSkipped()
             syncTracker()
             return nil
 
         default:
             // Unknown event type: advance position and count as skipped.
             commit(sequence: sequence, cursor: cursor)
-            skipped += 1
+            incrementSkipped()
             syncTracker()
             return nil
         }
@@ -255,6 +268,8 @@ internal struct ReplyLineProcessor {
 
 private final class ChunkEventPuller<Iterator: AsyncIteratorProtocol>: @unchecked Sendable
 where Iterator.Element: Sequence<UInt8> {
+    private let guardLock = SimpleLock()
+    private var inFlight = false
     private var iterator: Iterator
     private var framer: NDJSONLineFramer
     private var processor: ReplyLineProcessor
@@ -283,6 +298,18 @@ where Iterator.Element: Sequence<UInt8> {
     }
 
     func next() async throws -> ReplyEvent? {
+        let acquired = guardLock.withLock { () -> Bool in
+            if inFlight { return false }
+            inFlight = true
+            return true
+        }
+        guard acquired else {
+            throw ReplyError.concurrentConsumer
+        }
+        defer {
+            guardLock.withLock { inFlight = false }
+        }
+
         if !validatedOptions {
             try validateStreamOptions(
                 position: initialPosition,
@@ -302,7 +329,9 @@ where Iterator.Element: Sequence<UInt8> {
                 }
                 continue
             }
-            guard let chunk = try await iterator.next() else {
+            let nextChunk = try await iterator.next()
+            try Task.checkCancellation()
+            guard let chunk = nextChunk else {
                 // Unterminated trailing bytes at EOF are discarded without decoding.
                 return nil
             }
@@ -313,6 +342,8 @@ where Iterator.Element: Sequence<UInt8> {
 
 private final class ByteEventPuller<Iterator: AsyncIteratorProtocol>: @unchecked Sendable
 where Iterator.Element == UInt8 {
+    private let guardLock = SimpleLock()
+    private var inFlight = false
     private var iterator: Iterator
     private var framer: NDJSONLineFramer
     private var processor: ReplyLineProcessor
@@ -341,6 +372,18 @@ where Iterator.Element == UInt8 {
     }
 
     func next() async throws -> ReplyEvent? {
+        let acquired = guardLock.withLock { () -> Bool in
+            if inFlight { return false }
+            inFlight = true
+            return true
+        }
+        guard acquired else {
+            throw ReplyError.concurrentConsumer
+        }
+        defer {
+            guardLock.withLock { inFlight = false }
+        }
+
         if !validatedOptions {
             try validateStreamOptions(
                 position: initialPosition,
@@ -354,7 +397,9 @@ where Iterator.Element == UInt8 {
         }
         while true {
             try Task.checkCancellation()
-            guard let byte = try await iterator.next() else {
+            let nextByte = try await iterator.next()
+            try Task.checkCancellation()
+            guard let byte = nextByte else {
                 return nil
             }
             if let line = try framer.pushByte(byte) {
@@ -366,10 +411,11 @@ where Iterator.Element == UInt8 {
     }
 }
 
-/// Layer A: pull-based typed event stream over byte-chunk `AsyncSequence`s.
+/// Layer A: pull-based, single-consumer typed event stream over byte-chunk `AsyncSequence`s.
 ///
 /// Uses `AsyncThrowingStream(unfolding:)` so the producer never runs ahead of the consumer,
 /// never buffers unboundedly, and never decodes bytes after a terminal event.
+/// Single-consumer: overlapping calls from multiple iterators fail with `ReplyError.concurrentConsumer`.
 public func replyEvents<Bytes: AsyncSequence & Sendable>(
     from chunks: Bytes,
     startingAt initial: ReplyPosition = .zero,
@@ -390,7 +436,7 @@ where Bytes.Element: Sequence<UInt8> & Sendable {
     }
 }
 
-/// Layer A overload for single-byte `AsyncSequence`s (`Element == UInt8`).
+/// Layer A single-consumer overload for single-byte `AsyncSequence`s (`Element == UInt8`).
 public func replyEvents<Bytes: AsyncSequence & Sendable>(
     from bytes: Bytes,
     startingAt initial: ReplyPosition = .zero,
