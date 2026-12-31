@@ -48,7 +48,7 @@ sequence starts at 1 and grows by 1 for each event of a stream. The checkpoint t
 
 ### Can I use it in the browser as well as Node.js?
 
-Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A session and a durable consumer with IndexedDB were checked in headless Chromium 153. Firefox, Safari and phones were not tested.
+Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A four-stream HTTP session and a durable consumer with IndexedDB were checked once on Linux with Playwright builds of Chromium, Firefox and WebKit. Safari and phones were not tested.
 
 ### When should I use another tool instead?
 
@@ -60,7 +60,7 @@ The package is not published on the npm registry. Install v0.2.1 from the pinned
 
 ### Which transports and runtimes have been verified?
 
-Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; Chromium 153 with IndexedDB and WebSocket disconnects were checked once. Firefox, Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested.
+Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; IndexedDB and WebSocket disconnects were checked once in Chromium 153 on macOS. Loopback HTTP and IndexedDB were checked once in Playwright builds of Chromium, Firefox and WebKit on Linux. Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested.
 
 ### How does multiplexing keep a slow consumer or large payload from blocking other streams?
 

@@ -125,7 +125,7 @@ Next: [save the state and survive a crash](docs/RECOVERY.md#survive-a-crash-cons
 - One event is at most 8 MiB. Send files as references.
 - `longRunning()` gives up after 60 minutes without one byte.
 - Without `longRunning()` and `isolate`, the defaults are those of version 0.1.0: three reconnects, and a clean close means "done".
-- Tested on Node.js 22, 24 and 26 on macOS, and checked once in Chromium. Not tested: Firefox, Safari, phones, real networks. [Details](docs/COMPATIBILITY.md)
+- Tested on Node.js 22, 24 and 26 on macOS. Checked once on Linux with Playwright builds of Chromium, Firefox and WebKit. Not tested: Safari, phones, real networks. [Details](docs/COMPATIBILITY.md)
 
 [All limits and error codes](docs/LIMITS.md)
 

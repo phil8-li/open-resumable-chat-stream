@@ -8,7 +8,7 @@ What exists is in the [changelog](../CHANGELOG.md). This page has what does not.
 | --- | --- | --- |
 | Numbers from a quiet machine | The present ones were taken under load | Run the commands in [PERFORMANCE.md](PERFORMANCE.md#measure-it-yourself) alone, on 0.1.0 and on `main` in turn |
 | Growth of the resident memory in long runs | The heap is flat, but 30 minutes are too short to exclude a slow growth | A run of several hours with `process.memoryUsage()` each minute |
-| Firefox, Safari, phones, sleep, background tabs | No test ran there | Open the [project page](https://phil8-li.github.io/open-resumable-chat-stream/) and run the lab, then a session against `examples/task-server.mjs` |
+| Stock Firefox, Safari, phones, sleep, background tabs | The [Linux browser check](COMPATIBILITY.md#browser-check-on-linux) used Playwright builds | Open the [project page](https://phil8-li.github.io/open-resumable-chat-stream/) and run the lab, then a session against `examples/task-server.mjs` |
 | Energy | Never measured. macOS gives power values only to an administrator, and a phone was not at hand | `sudo powermetrics --samplers tasks` during a soak, and the energy log of a real phone |
 | Real networks, TLS, proxies | All tests use loopback or memory | A server behind a real proxy, with a break of the network by hand |
 | CPU time of the multiplexer for short text | 0.68 of 0.1.0, the goal was 0.6 | Profile `push` after the scanner: frame, queue entry, position |

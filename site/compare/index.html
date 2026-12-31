@@ -199,7 +199,7 @@
           "name": "Can I use it in the browser as well as Node.js?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A session and a durable consumer with IndexedDB were checked in headless Chromium 153. Firefox, Safari and phones were not tested."
+            "text": "Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A four-stream HTTP session and a durable consumer with IndexedDB were checked once on Linux with Playwright builds of Chromium, Firefox and WebKit. Safari and phones were not tested."
           }
         },
         {
@@ -223,7 +223,7 @@
           "name": "Which transports and runtimes have been verified?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; Chromium 153 with IndexedDB and WebSocket disconnects were checked once. Firefox, Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested."
+            "text": "Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; IndexedDB and WebSocket disconnects were checked once in Chromium 153 on macOS. Loopback HTTP and IndexedDB were checked once in Playwright builds of Chromium, Firefox and WebKit on Linux. Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested."
           }
         },
         {
@@ -345,13 +345,13 @@
       <h3>What is the difference between sequence and cursor?</h3>
       <p>sequence starts at 1 and grows by 1 for each event of a stream. The checkpoint that you store is called a cursor and holds the stream, the last sequence and the epoch. It can also hold a number of your own log, which may skip.</p>
       <h3>Can I use it in the browser as well as Node.js?</h3>
-      <p>Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A session and a durable consumer with IndexedDB were checked in headless Chromium 153. Firefox, Safari and phones were not tested.</p>
+      <p>Yes. The modules use standard Web APIs only. The tests run on Node.js 22, 24 and 26. A four-stream HTTP session and a durable consumer with IndexedDB were checked once on Linux with Playwright builds of Chromium, Firefox and WebKit. Safari and phones were not tested.</p>
       <h3>When should I use another tool instead?</h3>
       <p>Use EventSource if you only need notifications from a server to a browser. Use a message broker if several services read one durable log. This package covers the way between one server process and its clients.</p>
       <h3>How do I install Open Resumable Chat Stream v0.2.1?</h3>
       <p>The package is not published on the npm registry. Install v0.2.1 from the pinned GitHub tarball URL listed in README.md and setup.md using Node.js 22+ or any ES-module browser; it ships 11 entry points with zero runtime dependencies.</p>
       <h3>Which transports and runtimes have been verified?</h3>
-      <p>Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; Chromium 153 with IndexedDB and WebSocket disconnects were checked once. Firefox, Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested.</p>
+      <p>Node.js 22, 24, and 26 on macOS and Linux, TypeScript 5.9 strict mode, loopback HTTP, SSE, and MessageChannel are tested; IndexedDB and WebSocket disconnects were checked once in Chromium 153 on macOS. Loopback HTTP and IndexedDB were checked once in Playwright builds of Chromium, Firefox and WebKit on Linux. Safari, mobile browsers, Windows, Bun, Deno, TLS/HTTP/2 proxies, and power usage have not been tested.</p>
       <h3>How does multiplexing keep a slow consumer or large payload from blocking other streams?</h3>
       <p>Each stream has its own cursor, queue cap (64 frames by default), and priority lane in createFairSender. In bench-isolation.mjs, 100% of events for 98 active streams arrived while one consumer was stopped with 0 lost events, and a ready chat event waited at most 41,749 bytes behind a 5.8 MB result.</p>
       <h3>What are the default frame, replay, and silence limits?</h3>

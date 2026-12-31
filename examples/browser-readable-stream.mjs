@@ -1,5 +1,5 @@
 // Platform-decoupled Web Standards example (zero `node:*` imports, no `Buffer`).
-// Runs identically in modern browsers (including Safari), Workers, Deno, Bun, and Node 22+.
+// Uses only Web APIs. See docs/COMPATIBILITY.md for the runtimes checked.
 import {
   encode,
   readFrames,
@@ -53,8 +53,7 @@ function delay(ms, signal) {
 
 /**
  * Platform-neutral bridge from a WHATWG `ReadableStream<Uint8Array>` to an
- * `AsyncIterable<Uint8Array>`. Works across all browsers including Safari
- * versions without `ReadableStream.prototype[Symbol.asyncIterator]`.
+ * `AsyncIterable<Uint8Array>`. Does not need `ReadableStream.prototype[Symbol.asyncIterator]`.
  */
 export async function* readableStreamToAsyncIterable(readable) {
   const reader = readable.getReader()
