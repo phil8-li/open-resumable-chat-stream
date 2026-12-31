@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "updatedDate": "2026-12-30",
+  "updatedDate": "2026-12-31",
   "name": "Open Resumable Chat Stream",
   "packageName": "@phil8-li/open-resumable-chat-stream",
   "siteName": "Open Resumable Chat Stream",
@@ -43,11 +43,11 @@
   },
   "counts": {
     "runtimeDependencies": 0,
-    "tests": 372,
+    "tests": 415,
     "entryPoints": 11,
     "runtimeExports": 43,
     "packedFiles": 45,
-    "packedSizeKb": 108,
+    "packedSizeKb": 110,
     "defaultMaxFrameBytes": 8388608,
     "defaultReplayMaxFrames": 1024,
     "defaultMaxStreams": 1024,

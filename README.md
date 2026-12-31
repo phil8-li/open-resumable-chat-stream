@@ -144,6 +144,7 @@ Each one is a program in a clone. It checks its own result.
 | `node site/serve.mjs --root .` → [examples/browser-readable-stream.html](examples/browser-readable-stream.html) | Open-and-view browser page ([live demo](https://phil8-li.github.io/open-resumable-chat-stream/examples/browser-readable-stream.html)): live Web Streams, network drops, slow-store backpressure, and `AbortController` resume |
 | `node examples/task-server.mjs --self-test` | An HTTP server for several tasks. Without the option it listens on port 8081. |
 | `node examples/reply-profile/check.mjs` | Recorded chat replies, including a break, a stop and a withdrawal |
+| `sh examples/reply-profile/swift/run-tests.sh` | [Swift Concurrency reader](examples/reply-profile/swift/README.md) for the same reply recordings, zero dependencies, checked across every byte split and 100,000 random cuts |
 
 ## Documentation
 
