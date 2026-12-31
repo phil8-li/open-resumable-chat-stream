@@ -60,7 +60,7 @@ query parameters.
 > its Darwin `os_unfair_lock` branch) nor the Apple `URLSession.shared.bytes(for:)`
 > snippet above was compiled or run on iOS or macOS. The runnable executable in
 > `Sources/ReplyProfileExample/ReplyProfileExample.swift` exercises the same
-> `readReply` growing-reply flow (15 nonblank lines including `import`) over byte
+> `readReply` growing-reply flow (16 nonblank lines including `import`) over byte
 > chunks and compiles and runs on Linux.
 
 ## Build and test

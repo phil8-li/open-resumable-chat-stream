@@ -1,6 +1,6 @@
 import ReplyProfile
 
-// Core growing-reply function (15 nonblank lines including `import ReplyProfile` above):
+// Core growing-reply function (16 nonblank lines including `import ReplyProfile` above):
 // skips already-terminal saved turns, streams live updates, and clears cached state on withdrawal.
 func showReply<Bytes: AsyncSequence>(
     from chunks: Bytes,
