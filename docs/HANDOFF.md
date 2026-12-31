@@ -43,7 +43,7 @@ A bug in a random test prints its seed. Run it again with that seed.
 1. Set `version` in `package.json`, `package-lock.json` and `site/entity.json`, and write the section in [CHANGELOG.md](../CHANGELOG.md).
 2. Run the [commands](TESTING.md#commands) on Node.js 22, 24 and 26. Commit `dist/`.
 3. Update the counts in `site/entity.json`, run `node site/aeo-gen.mjs`, and run the [site checks](TESTING.md#site). Commit.
-4. Set the install address, in one commit after all others: `node site/set-install-pin.mjs <40-character commit id>`. A commit cannot name itself, so it names the commit before.
-5. After the push, wait for both workflows. Install the address in an empty folder and run the quick start of the README.
+4. Run `npm run test:front-door -- --local`. Set the install address with `node site/set-install-pin.mjs $(git rev-parse HEAD)` and commit the pin separately. A commit cannot name itself, so it names the commit before. Run `npm run test:front-door -- --offline-pin` before pushing both commits together.
+5. After the push, wait for both workflows. `npm run test:front-door` checks the [README install](TESTING.md#readme-install) from GitHub in an empty folder.
 
-To take a release back, set the install address to an older commit. Users who installed a commit are not affected by later ones.
+To take a release back, restore the earlier package, examples and matching documentation, then repeat the pin and install checks. Users who installed a commit are not affected by later ones.

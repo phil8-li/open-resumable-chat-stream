@@ -59,6 +59,7 @@
     "test": "npm run build && node --test test*.mjs",
     "test:smoke": "npm run build && node --test test.mjs",
     "test:regression": "npm test",
+    "test:front-door": "node scripts/test-front-door.mjs",
     "test:integration": "npm run build && node example.mjs && node examples/browser-readable-stream.mjs && node examples/node-async-consumer.mjs && node examples/task-server.mjs --self-test && node examples/multi-agent.mjs && node examples/weather-two-phase.mjs && node examples/display-confirmed.mjs && node examples/http-errors.mjs && node examples/file-durable-recovery.mjs && node examples/reply-profile/check.mjs && sh test-pack.sh",
     "test:compatibility": "npm run build && node --test --test-name-pattern=compat test-wire.mjs",
     "test:performance": "npm run build && node bench.mjs && node bench-isolation.mjs",

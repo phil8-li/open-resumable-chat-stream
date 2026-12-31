@@ -16,6 +16,7 @@ npm run test:integration
 | `npm run test:smoke` | `test.mjs` alone: decoder, readers, log, multiplexer as in 0.1.0 | 5 to 60 s |
 | `npm test`, `npm run test:regression` | builds, then every `test*.mjs` | 2 to 4 min |
 | `npm run test:integration` | ten examples, then the packed archive in an empty project: strict types, every entry point, size limit, and the quick start of the README | 30 s to 4 min |
+| `npm run test:front-door` | [Install the commit in the README](#readme-install) and check it against this checkout | Depends on GitHub |
 | `npm run test:compatibility` | wire lines and cursors of 0.1.0 | 5 to 60 s |
 | `npm run test:performance` | `bench.mjs` and `bench-isolation.mjs`. It prints numbers and has no limit. | 10 to 40 s |
 | `npm run stress`, `npm run test:stress` | 100,000 events, 100 streams, 1,000 breaks, a slow consumer, limits of the log | 5 to 30 s |
@@ -26,6 +27,15 @@ The times are from a very busy development machine. A free one is faster. `test:
 More cases for the whole-stack test: `TASK_SEEDS=500 TASK_FIRST=21 node --test test-tasks.mjs`. Each seed is another schedule of breaks, restarts and evictions, and the same seed gives the same schedule.
 
 More restarts on real files: `DURABLE_EVENTS=1000000 DURABLE_RESTARTS=1000 node --test test-auto-recovery.mjs`.
+
+## README install
+
+`npm run test:front-door` installs the GitHub address from the README in an empty directory. It runs the quick start as printed, compares every line of output, and checks the installed exports, display checkpoints, HTTP error details and durable recovery. In a Git checkout it also checks the README commands at the pinned commit and compares `src/`, `dist/`, `package.json` and `examples/` with `HEAD`. Use a full clone for that comparison.
+
+- `npm run test:front-door -- --offline-pin` installs a Git archive of that same commit without contacting GitHub.
+- `npm run test:front-door -- --local` runs `npm pack` on your changes instead. It tests the proposed package without requiring a new pin. Run `npm ci` first for the build.
+
+CI uses `--local` on pull requests and the GitHub install on pushes to `main`. Neither `npm test` nor the integration tests need the GitHub install.
 
 ## Which file tests what
 
