@@ -398,7 +398,7 @@ test("docs: links, headings, commands and files exist", () => {
       const target = path ? normalize(join(dirname(file), path)) : file
       if (!existsSync(join(root, target)) || (anchor && !anchors(target).has(anchor))) wrong.push(`${file}: ${link}`)
     }
-    for (const [, name] of text.matchAll(/npm run ([\w:]+)/g)) if (!scripts[name]) wrong.push(`${file}: npm run ${name}`)
+    for (const [, name] of text.matchAll(/npm run ([\w:-]+)/g)) if (!scripts[name]) wrong.push(`${file}: npm run ${name}`)
     for (const [, path] of text.matchAll(/node (?:--[\w-]+ )*([\w/.-]+\.mjs)/g)) if (path !== "quickstart.mjs" && !existsSync(join(root, path))) wrong.push(`${file}: node ${path}`)
   }
   assert.deepEqual(wrong, [])

@@ -3,6 +3,25 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  front-door:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # compare the pinned commit with HEAD
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+        if: github.event_name == 'pull_request'
+      - name: Check the proposed package
+        if: github.event_name == 'pull_request'
+        run: npm run test:front-door -- --local
+      - name: Check the README install from GitHub
+        if: github.event_name == 'push'
+        run: npm run test:front-door
   typescript:
     strategy:
       fail-fast: false

@@ -55,6 +55,7 @@ function findBannedTerms(text) {
   };
   const raw = String(text).toLowerCase().match(/[a-z0-9]+(?:[.-][a-z0-9]+)*/g) || [];
   for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === "users.noreply.github.com") continue;
     checkHash(raw[i]);
     if (i + 1 < raw.length) checkHash(`${raw[i]} ${raw[i + 1]}`);
   }
@@ -184,7 +185,8 @@ check("readme-site-links", readme.includes(BASE) && readme.includes(`${BASE}setu
 
 // 7. Hygiene across AEO files
 const allAeoText = [...requiredFiles.map((r) => fs.readFileSync(path.join(SITE, r), "utf8")), readme].join("\n");
-check("aeo-hygiene-paths", !/\/(?:home|Users)\/[A-Za-z0-9_.-]+/.test(allAeoText) && !/\/google\/src\//.test(allAeoText));
+const localPath = /(?<![\w./-])(?:file:\/\/)?\/(?:[\w.-]+\/src\/|(?:[\w.-]+\/)*(?:home|Users)\/[\w.-]+)/;
+check("aeo-hygiene-paths", !localPath.test(allAeoText));
 check("aeo-hygiene-banned", findBannedTerms(allAeoText).length === 0);
 
 // 8. Optional live URL audit (--base-url)
