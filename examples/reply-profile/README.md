@@ -90,16 +90,23 @@ of the withdrawn turn instead. Keep the saved draft hidden while checking.
 ## Run the recordings
 
 From the repository root, run `node examples/reply-profile/check.mjs`.
-[The reader](reader.mjs) takes parsed lines and the options for one case.
-[The check](check.mjs) also tests bad required fields and the text before
-`done`.
+[The reader](reader.mjs) exports `readReply` for parsed lines and `readReplyBytes`
+for byte chunks. [The check](check.mjs) verifies all recorded replies across
+every byte split, truncate-and-resume boundary, random multi-chunk cuts, and
+invalid fields. A zero-dependency Swift Concurrency implementation sharing the
+same recordings lives in [swift/](swift/README.md).
 
 To test a reader in any language, use [cases.json](cases.json) as a list of
 names and inputs. All examples are invented.
 
 1. For each name, load `resume` if present. Otherwise start fresh.
-2. Read `NAME.ndjson` in order. Stop at the first terminal line or gap.
-   At the end of the file, `stopped: true` means a user stop.
+2. Read `NAME.ndjson` as UTF-8 bytes framed by LF (`0x0A`), stripping an optional
+   preceding CR (`0x0D`) and at most one leading UTF-8 BOM (`0xEF 0xBB 0xBF`)
+   per line. Skip blank lines containing only space, tab, or CR. Discard any
+   unterminated bytes after the last LF at EOF without decoding them. Stop
+   immediately at the first terminal line or gap without parsing further bytes.
+   At EOF without a terminal line, `stopped: true` means a user stop (`unfinished`);
+   otherwise return `needs-resume`.
 3. Compare these five fields with `NAME.expected.json` as JSON values.
    `state` is the outcome, `text` is just the answer, and `lastSequence`
    and `lastCursor` are the last accepted position. `skipped` counts repeats,
