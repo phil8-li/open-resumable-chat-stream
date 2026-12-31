@@ -20,6 +20,8 @@ Three states: **tested** by the test suite or a repeated check, **checked once**
 
 ## Browser check on Linux
 
+WebKit did not start until its missing libraries (ICU 76, `libxml2.so.2` and `libevent-2.1.so.7`) were supplied separately.
+
 The three headless browsers in Playwright 1.66.1 gave the same protocol results over loopback HTTP:
 
 - The [browser lab](../examples/browser-readable-stream.html) passed all seven checks. It committed six notes over two connections and dropped one repeat. With the slow store and a manual drop, Stop held the cursor at 2. Resume finished at 6, with five backpressure waits in all.
